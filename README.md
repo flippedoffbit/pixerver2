@@ -1,0 +1,195 @@
+# pixerver2
+
+A multi-tenant image conversion service in Nim. Clients upload one image
+with a JSON request; the service decodes it, applies EXIF orientation and
+transformers, renders every requested resolution in every requested format,
+and writes the results to the tenant's storage backends. Jobs are
+asynchronous: poll for the result or receive a callback.
+
+It ships as **one fully static binary**: every codec, TLS included, comes
+from vendored sources in `vendor/`. The container image is `FROM scratch`.
+
+| | |
+|---|---|
+| Input | JPEG, PNG, WebP, AVIF, JPEG XL, HEIF/HEIC (detected by content) |
+| Output | JPEG, PNG, WebP, AVIF, JPEG XL |
+| Storage | local directory, HTTP endpoint, S3 and S3-compatible APIs, GCS, Azure Blob |
+| Transformers | crop, rotate, watermark |
+
+## Build and run
+
+```sh
+git submodule update --init --recursive
+make codecs          # build the vendored static libraries once (build/vendor)
+nimble test
+make release         # ./pixerver2, optimized
+make static          # fully static Linux (musl) binary
+make image           # scratch container image (docker build)
+
+PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
+```
+
+### Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PIXERVER_HOST` | `0.0.0.0` | listen address |
+| `PIXERVER_PORT` | `8080` | listen port |
+| `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
+| `PIXERVER_ADMIN_TOKEN` | unset | enables `/admin/v1` (at least 24 characters) |
+| `PIXERVER_TENANTS_FILE` | unset | JSON file seeding tenants at startup |
+| `PIXERVER_WORKERS` | CPU count | processing threads |
+| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload |
+| `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
+| `PIXERVER_JOB_RETENTION_MIN` | `1440` | minutes a finished job stays pollable |
+| `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
+
+`pixerver2 healthcheck` exits 0 when `/health` answers, which is useful in
+images without a shell. `pixerver2 version` prints the version.
+
+Tenants, keys and job state live **in memory**. Changes made through the
+admin API are lost on restart; use `PIXERVER_TENANTS_FILE` for a durable
+setup. Run a single replica, or route each tenant to a fixed replica.
+
+## Tenants and keys
+
+Each tenant has a bearer token and its own key map. A request refers to
+configuration and secrets by key name only, so credentials never travel
+with uploads. Key values are strings; JSON objects are stored as JSON text.
+
+```sh
+ADMIN="Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+curl -X PUT localhost:8080/admin/v1/tenants/acme -H "$ADMIN" \
+  -d '{"token": "acme-token-0123456789abcdefgh", "allowedHosts": ["*.acme.com", "*.amazonaws.com"]}'
+curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/s3-public -H "$ADMIN" \
+  -d '{"value": {"bucket": "acme-media", "region": "eu-west-1", "prefix": "img"}}'
+curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/s3-creds -H "$ADMIN" \
+  -d '{"value": {"accessKeyId": "AKIA...", "secretAccessKey": "..."}}'
+```
+
+| Route | |
+|---|---|
+| `PUT /admin/v1/tenants/:tenant` | create the tenant, or rotate its token: `{"token", "allowedHosts"?}` |
+| `GET /admin/v1/tenants/:tenant` | allowed hosts and key count |
+| `DELETE /admin/v1/tenants/:tenant` | remove the tenant |
+| `GET /admin/v1/tenants/:tenant/keys` | key names (never values) |
+| `PUT /admin/v1/tenants/:tenant/keys/:key` | `{"value": ...}`, up to 1 MiB |
+| `DELETE /admin/v1/tenants/:tenant/keys/:key` | |
+
+`allowedHosts` restricts where callbacks and network backends may connect,
+for example `["hooks.acme.com", "*.blob.core.windows.net"]`. An empty list
+allows any public host. Regardless of the allowlist, outbound requests never
+go to loopback, private, link-local or cloud-metadata addresses (unless
+`PIXERVER_ALLOW_PRIVATE_NETWORKS` is set), and they never follow redirects.
+
+The tenants file has the same shape:
+
+```json
+{"tenants": {"acme": {"token": "acme-token-0123456789abcdefgh",
+                      "allowedHosts": ["*.acme.com"],
+                      "keys": {"dir": {"path": "out"}, "cb-token": "secret"}}}}
+```
+
+## Jobs
+
+```sh
+curl localhost:8080/v1/jobs -H "Authorization: Bearer acme-token-0123456789abcdefgh" \
+  -F file=@photo.jpg -F request=@request.json
+# 202 {"jobId": "01mahc...", "status": "queued", "statusUrl": "/v1/jobs/01mahc..."}
+curl localhost:8080/v1/jobs/01mahc... -H "Authorization: Bearer acme-token-..."
+```
+
+A request:
+
+```json
+{
+  "backends": {
+    "s3:public": {"configKey": "s3-public", "credentialsKey": "s3-creds"},
+    "directory": {"configKey": "dir"}
+  },
+  "transformers": {"crop:square": "square-crop", "watermark": "logo"},
+  "resolutions": {
+    "thumbnail": {"width": 160, "height": 160, "fit": "cover"},
+    "large": {"width": 1600}
+  },
+  "keepOriginal": {"keep": true, "destinationBackend": "directory"},
+  "conversionJobs": [
+    {"type": "avif", "resolutions": ["thumbnail", "large"],
+     "transformers": ["watermark"], "destinationBackends": ["s3:public"],
+     "settings": {"quality": 60}},
+    {"type": "webp", "name": "square", "resolutions": ["thumbnail"],
+     "transformers": ["crop:square"], "destinationBackends": ["s3:public", "directory"]}
+  ],
+  "callbackUrl": "https://hooks.acme.com/images",
+  "callbackCredentialsKey": "cb-token"
+}
+```
+
+- **Object keys** are `{jobId}/{name}/{resolution}.{ext}`. The name defaults
+  to the output type; the original goes to `{jobId}/original.{ext}`.
+- **Resolutions** take `width` and/or `height` (0 means "derive from the
+  aspect ratio"), plus:
+  - `fit`: `inside` (default), `cover` or `fill`.
+  - `filter`: `lanczos3` (default) or `linear`.
+  - `enlarge`: default false.
+- **Output settings**, per type:
+  - jpeg: `quality`, `subsampling` (444/422/420/gray), `progressive`,
+    `optimize`, `background`, `strip`.
+  - png: `compressionLevel`, `alpha` (auto/keep/drop), `strip`.
+  - webp: `quality`, `lossless`, `method`, `alphaQuality`, `exact`.
+  - avif: `quality`, `speed`/`effort`, `lossless`, `pixelFormat`,
+    `alphaQuality`.
+  - jxl: `quality` or `distance`, `effort`, `lossless`.
+- **Transformer settings** live in the referenced key:
+  - crop: `{"x", "y", "width", "height"}` or `{"aspectRatio": "1:1"}`.
+  - rotate: `{"degrees": 90|180|270, "flip": "horizontal"|"vertical"}`.
+  - watermark: `{"image": "<base64>", "position": "bottom-right",
+    "opacity": 0.5, "width": 0.2, "margin": 0.02}`. `width` and `margin`
+    are fractions of the image size.
+
+The job status, which is also the callback body, reports every write
+separately:
+
+```json
+{"jobId": "...", "status": "partial",
+ "source": {"type": "jpeg", "width": 4032, "height": 3024, "orientation": 6},
+ "outputs": [{"job": "avif", "resolution": "large", "width": 1600, "height": 1200,
+              "destinations": [{"backend": "s3:public", "key": "...", "status": "stored",
+                                "location": "https://acme-media.s3.eu-west-1.amazonaws.com/img/..."}]}],
+ "summary": {"succeeded": 5, "failed": 1}}
+```
+
+`status` is `queued`, `processing`, `succeeded`, `partial` or `failed`.
+A callback is a POST with the tenant's `callbackCredentialsKey` value as a
+bearer token and an `X-Pixerver-Job` header. It is retried after 1 s, 5 s
+and 30 s, and its delivery state appears under `callback` when polling.
+
+## Storage backends
+
+The backend kind is the part of the name before `:`. Each backend reads
+its config and credentials from the keys it names.
+
+| Kind | Config | Credentials |
+|---|---|---|
+| `directory` | `{"path": "sub/dir"}` under `$PIXERVER_DATA_DIR/tenants/<tenant>/` | none |
+| `http` | `{"url": "https://host/base/" or ".../{key}", "method": "PUT"/"POST", "headers": {}}` | bearer token string, `{"bearer"}`, `{"basic": {"username", "password"}}` or `{"header", "value"}` |
+| `s3` | `{"bucket", "region", "endpoint"?, "pathStyle"?, "prefix"?, "acl"?, "cacheControl"?, "storageClass"?, "publicBaseUrl"?}` | `{"accessKeyId", "secretAccessKey", "sessionToken"?}` |
+| `gcs` | same as s3; the endpoint defaults to `storage.googleapis.com` | GCS HMAC key, same shape |
+| `azure` | `{"account", "container", "endpoint"?, "prefix"?, "cacheControl"?, "publicBaseUrl"?}` | `{"accountKey"}` (Shared Key) or `{"sasToken"}` |
+
+Set `endpoint` to use S3-compatible stores such as R2, MinIO or Wasabi.
+Backend configs are validated when a job is submitted, so mistakes return
+400 instead of failing later. `ftp` is accepted in specs but not
+implemented yet.
+
+## Layout
+
+- `src/pixerver2/`:
+  - HTTP layer: `server`, `router`, `context`, `multipart`.
+  - Image layer: `imagecodecs` (and `codecs/` raw bindings), `imageops`.
+  - Service layer: `service`, `api`, `tenants`, `spec`, `jobs`,
+    `pipeline`, `storage` (and `backends/`), `netpolicy`, `httpout`,
+    `crypto`.
+- `examples/demo.nim`: router and middleware usage.
+- `tests/`: unit tests plus end-to-end tests against local fake servers.

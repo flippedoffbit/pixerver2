@@ -16,6 +16,8 @@ Core modules live in `src/pixerver2/`:
 - `context.nim`: request/response helpers, body/form parsing, context values
 - `multipart.nim`: multipart parser and upload support
 - `types.nim`: shared types and exceptions
+- service layer: `service`, `api`, `tenants`, `spec`, `jobs`, `pipeline`,
+  `storage` + `backends/`, `netpolicy`, `httpout`, `crypto` (see README.md)
 
 Tests live in `tests/`.
 
