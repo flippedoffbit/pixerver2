@@ -36,7 +36,7 @@ proc sqlite3_exec(db: ptr Sqlite3; sql: cstring; cb: pointer; arg: pointer;
                   err: ptr cstring): cint {.importc, header: "<sqlite3.h>".}
 proc sqlite3_busy_timeout(db: ptr Sqlite3; ms: cint): cint {.importc, header: "<sqlite3.h>".}
 proc sqlite3_prepare_v2(db: ptr Sqlite3; sql: cstring; n: cint; stmt: var ptr Stmt;
-                        tail: ptr cstring): cint {.importc, header: "<sqlite3.h>".}
+                        tail: pointer): cint {.importc, header: "<sqlite3.h>".}
 proc sqlite3_bind_text(s: ptr Stmt; i: cint; v: cstring; n: cint; d: Destructor): cint
   {.importc, header: "<sqlite3.h>".}
 proc sqlite3_bind_blob(s: ptr Stmt; i: cint; v: pointer; n: cint; d: Destructor): cint
@@ -146,6 +146,7 @@ proc openStateDb*(path: string): StateDb =
   result.exec("PRAGMA journal_mode=WAL")
   result.exec("PRAGMA synchronous=NORMAL")
   result.exec("PRAGMA foreign_keys=ON")
+  result.exec("PRAGMA temp_store=MEMORY") # a scratch image has no /tmp
   var version = 0
   for row in result.rows("PRAGMA user_version"):
     version = sqlite3_column_int64(row, 0).int

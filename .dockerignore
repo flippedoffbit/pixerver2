@@ -10,10 +10,11 @@ tests
 # Large test assets of vendored libraries (their tests are not built).
 vendor/libjxl/testdata
 vendor/libavif/tests
-vendor/aom/test
+vendor/aom/test/*
+# included by aom's CMake even with tests disabled
+!vendor/aom/test/*.cmake
 vendor/libyuv/unit_test
 vendor/curl/tests
-vendor/curl/docs
 vendor/libssh2/tests
 vendor/sqlite/test
 vendor/sqlite/doc

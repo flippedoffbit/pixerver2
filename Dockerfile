@@ -34,7 +34,9 @@ FROM toolchain AS codecs
 WORKDIR /src
 COPY Makefile ./
 COPY vendor ./vendor
-RUN make codecs BUILD_TYPE=Release
+# Limit parallel compiles on shared or small machines with --build-arg JOBS=4.
+ARG JOBS=
+RUN make codecs BUILD_TYPE=Release ${JOBS:+JOBS=$JOBS}
 
 # ---------------------------------------------------------------- binary
 FROM codecs AS build
@@ -44,7 +46,8 @@ RUN make static \
  && if readelf -d build/pixerver2 | grep -q NEEDED; then \
       echo "build/pixerver2 is not fully static" >&2; exit 1; fi \
  && ./build/pixerver2 version \
- && (PIXERVER_PORT=18080 PIXERVER_DATA_DIR=/tmp/smoke ./build/pixerver2 & pid=$!; \
+ && (export PIXERVER_PORT=18080 PIXERVER_DATA_DIR=/tmp/smoke; \
+     ./build/pixerver2 & pid=$!; \
      sleep 2; ./build/pixerver2 healthcheck; rc=$?; kill $pid; exit $rc) \
  && mkdir -p /out/data && cp build/pixerver2 /out/pixerver2
 

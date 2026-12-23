@@ -11,6 +11,8 @@ BUILD := $(ROOT)/build/vendor
 .PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl sqlite clean-codecs release static image
 
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+# cmake --build is serial unless told otherwise.
+export CMAKE_BUILD_PARALLEL_LEVEL ?= $(JOBS)
 
 NIM ?= nim
 DOCKER ?= docker

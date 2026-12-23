@@ -169,7 +169,7 @@ separately:
  "summary": {"succeeded": 5, "failed": 1}}
 ```
 
-`status` is `queued`, `processing`, `succeeded`, `partial` or `failed`.
+`status` is `queued`, `running`, `succeeded`, `partial` or `failed`.
 A callback is a POST with the tenant's `callbackCredentialsKey` value as a
 bearer token and an `X-Pixerver-Job` header. It is retried after 1 s, 5 s
 and 30 s, and its delivery state appears under `callback` when polling.
@@ -226,6 +226,13 @@ Environment proxy variables are ignored.
   - EXIF orientation;
   - SIGTERM, then a restart on the same database;
   - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off.
+
+`scripts/image-test.sh IMAGE` tests a built container image on any Linux host
+with Docker: a locked-down run, conversions, outbound HTTPS, the
+private-network refusal and a restart. It removes everything it creates.
+
+On a shared machine, limit the image build's parallel compiles with
+`docker build --build-arg JOBS=4 -t pixerver2 .`
 
 ## Layout
 
