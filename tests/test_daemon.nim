@@ -1,0 +1,327 @@
+## Black-box end-to-end test of the real daemon: builds src/pixerver2.nim,
+## starts it as a separate process configured only through environment
+## variables (as in the container), and drives it over HTTP like a client:
+## admin provisioning, upload, polling, callback delivery and every storage
+## backend (directory, HTTP, S3, Azure, FTPS, and SFTP when sshd exists),
+## then SIGTERM, restart with the same state database, and the outbound
+## network policy with private networks disallowed.
+
+import std/[asyncdispatch, asynchttpserver, base64, httpclient, json, os, osproc,
+            streams, strtabs, strutils, tables]
+import std/[exitprocs, net]
+import unittest
+
+import ./fakes
+import ./ftpfake
+
+const
+  DaemonPort = 18760
+  HookPort = 18761
+  StorePort = 18762
+  FtpsPort = 18763
+  SshPort = 18764
+  Base = "http://127.0.0.1:" & $DaemonPort
+  StoreBase = "http://127.0.0.1:" & $StorePort
+  AdminToken = "admin-token-0123456789abcdef"
+  AcmeToken = "acme-token-0123456789abcdefgh"
+  AzureKey = "azure-test-account-key-0123456789"
+
+let root = currentSourcePath().parentDir().parentDir()
+let work = getTempDir() / ("pixerver-daemon-" & $getCurrentProcessId())
+removeDir(work)
+createDir(work)
+let dataDir = work / "data"
+let binary = root / "tests" / "pixerver2_daemon"
+writeFile(work / "cert.pem", TestCert)
+writeFile(work / "key.pem", TestKey)
+
+# ---------------------------------------------------------------------------
+# Build and run the daemon
+
+block build:
+  let (output, code) = execCmdEx("nim c --hints:off --path:src -d:NimblePkgVersion=e2e-test -o:" &
+                                 quoteShell(binary) & " " &
+                                 quoteShell(root / "src" / "pixerver2.nim"),
+                                 workingDir = root)
+  if code != 0:
+    echo output
+    quit("could not build the daemon", 1)
+
+proc daemonEnv(allowPrivate: bool): StringTableRef =
+  result = newStringTable()
+  for k, v in envPairs():
+    result[k] = v
+  result["PIXERVER_HOST"] = "127.0.0.1"
+  result["PIXERVER_PORT"] = $DaemonPort
+  result["PIXERVER_DATA_DIR"] = dataDir
+  result["PIXERVER_ADMIN_TOKEN"] = AdminToken
+  result["PIXERVER_WORKERS"] = "2"
+  result["SSL_CERT_FILE"] = work / "cert.pem" # trust the FTPS test server
+  if allowPrivate:
+    result["PIXERVER_ALLOW_PRIVATE_NETWORKS"] = "true"
+  elif result.hasKey("PIXERVER_ALLOW_PRIVATE_NETWORKS"):
+    result.del("PIXERVER_ALLOW_PRIVATE_NETWORKS")
+
+proc call(meth: HttpMethod; path, token: string; body = ""): (int, JsonNode) =
+  let client = newAsyncHttpClient()
+  try:
+    client.headers = newHttpHeaders({"Authorization": "Bearer " & token,
+                                     "Content-Type": "application/json"})
+    let resp = waitFor client.request(Base & path, meth, body)
+    let text = waitFor resp.body
+    (resp.code.int, if text.len > 0: parseJson(text) else: newJNull())
+  finally:
+    client.close()
+
+proc healthy(): bool =
+  let client = newAsyncHttpClient()
+  try:
+    let resp = waitFor client.get(Base & "/health")
+    resp.code == Http200
+  except CatchableError:
+    false
+  finally:
+    client.close()
+
+proc startDaemon(allowPrivate: bool): Process =
+  result = startProcess(binary, workingDir = work, env = daemonEnv(allowPrivate),
+                        options = {poStdErrToStdOut})
+  for _ in 0 ..< 200:
+    if healthy(): return
+    waitFor sleepAsync(25)
+  echo result.outputStream.readAll()
+  quit("the daemon did not become healthy", 1)
+
+proc stopDaemon(p: Process): (int, string) =
+  p.terminate() # SIGTERM
+  let code = p.waitForExit(5000)
+  let output = p.outputStream.readAll()
+  p.close()
+  (code, output)
+
+proc submit(image: string; spec: JsonNode): (int, JsonNode) =
+  let client = newAsyncHttpClient()
+  try:
+    client.headers = newHttpHeaders({"Authorization": "Bearer " & AcmeToken})
+    var form = newMultipartData()
+    form.add("file", image, "photo.jpg", "image/jpeg", useStream = false)
+    form["request"] = $spec
+    let resp = waitFor client.post(Base & "/v1/jobs", multipart = form)
+    (resp.code.int, parseJson(waitFor resp.body))
+  finally:
+    client.close()
+
+proc settle(id: string): JsonNode =
+  ## Polls until the job and its callback are final; the event loop keeps
+  ## serving the fake backends meanwhile.
+  for _ in 0 ..< 600:
+    let (code, body) = call(HttpGet, "/v1/jobs/" & id, AcmeToken)
+    doAssert code == 200, $body
+    if body["status"].getStr() notin ["queued", "running"] and
+        (not body.hasKey("callback") or body["callback"]["status"].getStr() != "pending"):
+      return body
+    waitFor sleepAsync(50)
+  raise newException(AssertionDefect, "job did not settle")
+
+# ---------------------------------------------------------------------------
+# Fake backends (served by this process's event loop)
+
+let (hookServer, hooks) = startHookServer(HookPort)
+let (storeServer, store) = startStoreServer(StorePort)
+let ftps = newFakeFtp("acme", "ftp-pass-123",
+                      newContext(certFile = work / "cert.pem", keyFile = work / "key.pem",
+                                 verifyMode = CVerifyNone), requireTls = true)
+asyncCheck ftps.serve(FtpsPort)
+
+# SFTP: a throwaway OpenSSH server with key-only auth, when available.
+var sshd: Process = nil
+var sftpKey, sftpFingerprint: string
+let sftpDir = work / "sftp"
+block sftpSetup:
+  let sshdPath = if fileExists("/usr/sbin/sshd"): "/usr/sbin/sshd" else: findExe("sshd")
+  let keygen = findExe("ssh-keygen")
+  if sshdPath.len == 0 or keygen.len == 0:
+    break sftpSetup
+  for name in ["host", "client"]:
+    discard execProcess(keygen, args = ["-q", "-t", "ed25519", "-N", "", "-C", "t",
+                                        "-f", work / name], options = {poUsePath})
+  copyFile(work / "client.pub", work / "authorized_keys")
+  writeFile(work / "sshd_config", ("Port $1\nListenAddress 127.0.0.1\nHostKey $2/host\n" &
+    "AuthorizedKeysFile $2/authorized_keys\nPasswordAuthentication no\n" &
+    "KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n" &
+    "Subsystem sftp internal-sftp\nPidFile $2/sshd.pid\n") % [$SshPort, work])
+  sshd = startProcess(sshdPath, args = ["-D", "-e", "-f", work / "sshd_config"],
+                      options = {poStdErrToStdOut})
+  sftpKey = readFile(work / "client")
+  sftpFingerprint = execProcess(keygen, args = ["-lf", work / "host.pub"],
+                                options = {poUsePath}).splitWhitespace()[1]
+  waitFor sleepAsync(300)
+let haveSftp = sshd != nil and sshd.running
+echo "  sftp backend: ", (if haveSftp: "covered (local sshd)" else: "skipped (no sshd)")
+
+# ---------------------------------------------------------------------------
+
+proc fullSpec(): JsonNode =
+  result = %*{
+    "backends": {
+      "directory": {"configKey": "dir"},
+      "http": {"configKey": "http-store", "credentialsKey": "http-secret"},
+      "s3": {"configKey": "s3-store", "credentialsKey": "s3-secret"},
+      "azure": {"configKey": "azure-store", "credentialsKey": "azure-secret"},
+      "ftp:secure": {"configKey": "ftps-store", "credentialsKey": "ftps-secret"}},
+    "transformers": {"crop:square": "square"},
+    "resolutions": {"small": {"width": 32}, "thumb": {"width": 16, "height": 16, "fit": "cover"}},
+    "keepOriginal": {"keep": true, "destinationBackend": "directory"},
+    "conversionJobs": [
+      {"type": "avif", "resolutions": ["small"],
+       "destinationBackends": ["directory", "http", "s3", "azure", "ftp:secure"]},
+      {"type": "webp", "name": "square", "resolutions": ["thumb"],
+       "transformers": ["crop:square"], "destinationBackends": ["directory"]}],
+    "callbackUrl": "http://127.0.0.1:" & $HookPort & "/done",
+    "callbackCredentialsKey": "cb"}
+  if haveSftp:
+    result["backends"]["sftp"] = %*{"configKey": "sftp-store", "credentialsKey": "sftp-secret"}
+    result["conversionJobs"][0]["destinationBackends"].add %"sftp"
+
+var daemon: Process
+var firstJob: string
+
+# Clean up on every exit path, including a crash or a failed quit().
+addExitProc(proc () =
+  for p in [daemon, sshd]:
+    if p != nil:
+      try:
+        if p.running:
+          p.terminate()
+          discard p.waitForExit(3000)
+      except CatchableError, OSError: discard
+  try: removeFile(binary) except OSError: discard
+  try: removeDir(work) except OSError: discard)
+
+suite "daemon end to end":
+  test "version and healthcheck subcommands":
+    let (version, vcode) = execCmdEx(quoteShell(binary) & " version")
+    check vcode == 0
+    check "e2e-test" in version
+    daemon = startDaemon(allowPrivate = true)
+    let env = daemonEnv(true)
+    let hc = startProcess(binary, args = ["healthcheck"], env = env)
+    check hc.waitForExit(5000) == 0
+    hc.close()
+
+  test "a job reaches every backend and the callback":
+    for (key, value) in [
+        ("dir", %*{"path": "out"}),
+        ("cb", %"hook-secret-1"),
+        ("square", %*{"aspectRatio": "1:1"}),
+        ("http-store", %*{"url": StoreBase & "/upload/"}),
+        ("http-secret", %"http-bearer-xyz"),
+        ("s3-store", %*{"bucket": "media", "endpoint": StoreBase, "region": "eu-west-1"}),
+        ("s3-secret", %*{"accessKeyId": "AKIDEXAMPLE", "secretAccessKey": "s3-secret-key"}),
+        ("azure-store", %*{"account": "acmestore", "container": "images",
+                           "endpoint": StoreBase & "/acmestore"}),
+        ("azure-secret", %*{"accountKey": base64.encode(AzureKey)}),
+        ("ftps-store", %*{"host": "127.0.0.1", "port": FtpsPort, "path": "media"}),
+        ("ftps-secret", %*{"username": "acme", "password": "ftp-pass-123"}),
+        ("sftp-store", %*{"host": "127.0.0.1", "port": SshPort, "path": sftpDir,
+                          "hostKeySha256": sftpFingerprint}),
+        ("sftp-secret", %*{"username": getEnv("USER", getEnv("LOGNAME")),
+                           "privateKey": sftpKey})]:
+      if key.startsWith("sftp") and not haveSftp: continue
+      if key == "dir":
+        check call(HttpPut, "/admin/v1/tenants/acme", AdminToken,
+                   $(%*{"token": AcmeToken}))[0] == 201
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+
+    # 48x32 pixels stored with EXIF orientation 6: displayed as 32x48.
+    let (code, accepted) = submit(gradientJpeg(48, 32, orientation = 6), fullSpec())
+    check code == 202
+    firstJob = accepted["jobId"].getStr()
+    let done = settle(firstJob)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    check done["source"]["orientation"].getInt() == 6
+    check done["summary"]["failed"].getInt() == 0
+    let avif = done["outputs"][0]
+    check avif["width"].getInt() == 32
+    check avif["height"].getInt() == 48
+    check avif["destinations"].len == (if haveSftp: 6 else: 5)
+    for d in avif["destinations"]:
+      check d["status"].getStr() == "stored"
+    check done["callback"]["status"].getStr() == "delivered"
+
+    let key = firstJob & "/avif/small.avif"
+    check fileExists(dataDir / "tenants" / "acme" / "out" / firstJob / "avif" / "small.avif")
+    check fileExists(dataDir / "tenants" / "acme" / "out" / firstJob / "original.jpg")
+    check fileExists(dataDir / "tenants" / "acme" / "out" / firstJob / "square" / "thumb.webp")
+    var paths: seq[string]
+    for r in store.requests:
+      paths.add r.path
+      check r.headers["content-type"] == "image/avif"
+      if r.path.startsWith("/media/"):
+        check r.headers.joined("authorization", ",").startsWith("AWS4-HMAC-SHA256 ")
+      elif r.path.startsWith("/acmestore/"):
+        check r.headers["authorization"].startsWith("SharedKey acmestore:")
+      else:
+        check r.headers["authorization"] == "Bearer http-bearer-xyz"
+    check ("/media/" & key) in paths
+    check ("/acmestore/images/" & key) in paths
+    check ("/upload/" & key) in paths
+    check ("/media/" & key) in ftps.files
+    check "AUTH TLS" in ftps.commands
+    if haveSftp:
+      check fileExists(sftpDir / firstJob / "avif" / "small.avif")
+
+    var delivered = 0
+    for h in hooks.hooks:
+      if firstJob in h.body:
+        inc delivered
+        check h.auth == "Bearer hook-secret-1"
+    check delivered == 1
+    for secret in ["s3-secret-key", "http-bearer-xyz", "ftp-pass-123", "hook-secret-1"]:
+      check secret notin $done
+
+  test "SIGTERM stops it cleanly and state survives a restart":
+    let (code, output) = stopDaemon(daemon)
+    checkpoint(output)
+    check code == 0
+    check not healthy()
+    let hc = startProcess(binary, args = ["healthcheck"], env = daemonEnv(true))
+    check hc.waitForExit(5000) == 1
+    hc.close()
+    check fileExists(dataDir / "pixerver.db")
+
+    daemon = startDaemon(allowPrivate = false)
+    let (pcode, polled) = call(HttpGet, "/v1/jobs/" & firstJob, AcmeToken)
+    check pcode == 200
+    check polled["status"].getStr() == "succeeded"
+    check polled["callback"]["status"].getStr() == "delivered"
+    let (tcode, tenant) = call(HttpGet, "/admin/v1/tenants/acme", AdminToken)
+    check tcode == 200
+    check tenant["keys"].getInt() >= 11
+
+  test "without PIXERVER_ALLOW_PRIVATE_NETWORKS, local destinations are refused":
+    var spec = fullSpec()
+    spec["conversionJobs"] = %*[{"type": "png", "resolutions": ["thumb"],
+                                 "destinationBackends": ["directory", "http"]}]
+    spec.delete("keepOriginal")
+    let before = store.requests.len
+    let hooksBefore = hooks.hooks.len
+    let (code, accepted) = submit(gradientJpeg(20, 20), spec)
+    check code == 202
+    let done = settle(accepted["jobId"].getStr())
+    checkpoint($done)
+    check done["status"].getStr() == "partial"
+    for d in done["outputs"][0]["destinations"]:
+      if d["backend"].getStr() == "http":
+        check "non-public" in d["error"].getStr()
+      else:
+        check d["status"].getStr() == "stored"
+    check done["callback"]["status"].getStr() == "failed"
+    check "non-public" in done["callback"]["error"].getStr()
+    check store.requests.len == before
+    check hooks.hooks.len == hooksBefore
+
+hookServer.close()
+storeServer.close()

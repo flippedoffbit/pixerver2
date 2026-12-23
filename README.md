@@ -206,6 +206,27 @@ All outbound connections (callbacks and every network backend) go through
 libcurl and connect only to the addresses the network policy checked.
 Environment proxy variables are ignored.
 
+## Testing
+
+`nimble test` runs every suite against the vendored libraries (run `make codecs` first):
+
+- `test1`, `test_imageops`, `test_signing`, `test_crypto_net`, `test_tenants`,
+  `test_statedb`: unit tests, including the AWS SigV4 documentation vectors and
+  network policy edge cases.
+- `test_service`: the app in-process over real HTTP, with fake S3/Azure/HTTP
+  stores, a fake FTP server with explicit TLS, HTTPS callbacks with a trusted
+  and an untrusted certificate, retries, tenant isolation and the state
+  database.
+- `test_sftp`: the SFTP backend against a throwaway OpenSSH server on
+  127.0.0.1 with key-only login. Skipped when `sshd` isn't installed.
+- `test_daemon`: a black-box test of the real binary. It builds
+  `src/pixerver2.nim` and runs it as its own process, configured only through
+  environment variables. It then covers:
+  - one job reaching every backend, and the callback;
+  - EXIF orientation;
+  - SIGTERM, then a restart on the same database;
+  - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off.
+
 ## Layout
 
 - `src/pixerver2/`:

@@ -54,6 +54,9 @@ that.
   `examples/demo.nim`; it doubles as a usage example.
 - For parser changes, add focused tests in `tests/test1.nim` or split tests only
   when a new file improves clarity.
+- Service behavior is covered in-process by `tests/test_service.nim` and
+  against the real binary by `tests/test_daemon.nim`; shared fakes live in
+  `tests/fakes.nim` and `tests/ftpfake.nim`.
 
 ## Repository Hygiene
 
