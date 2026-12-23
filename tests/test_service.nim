@@ -1,7 +1,7 @@
 ## End-to-end tests: admin provisioning, upload, async processing, polling,
 ## directory storage and callbacks, over real HTTP on localhost.
 
-import std/[asyncdispatch, asynchttpserver, asyncnet, base64, httpclient, json, net, os, strutils]
+import std/[asyncdispatch, asynchttpserver, asyncnet, base64, httpclient, json, net, os, strutils, tables]
 
 proc base64Encode(s: string): string = base64.encode(s)
 import unittest
@@ -14,6 +14,7 @@ import pixerver2/api
 import pixerver2/ids
 import pixerver2/crypto
 import pixerver2/backends/[sigv4, azure]
+import ./ftpfake
 
 const
   ApiPort = 18741
@@ -21,6 +22,8 @@ const
   TlsHookPort = 18743
   UntrustedTlsPort = 18744
   StorePort = 18745
+  FtpsPort = 18746
+  FtpPort = 18747
   StoreBase = "http://127.0.0.1:" & $StorePort
   AdminToken = "admin-token-0123456789abcdef"
   AcmeToken = "acme-token-0123456789abcdefgh"
@@ -403,9 +406,11 @@ suite "service end to end":
     check found
 
   test "an unavailable backend gives a partial result":
+    check call(HttpPut, "/admin/v1/tenants/acme/keys/dead-endpoint", AdminToken,
+               $(%*{"value": {"url": "http://127.0.0.1:9/upload/"}}))[0] == 204
     var spec = baseSpec()
-    spec["backends"]["ftp"] = newJObject()
-    spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "ftp"]
+    spec["backends"]["http:down"] = %*{"configKey": "dead-endpoint"}
+    spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "http:down"]
     let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
     check code == 202
     let done = waitForJob(accepted["jobId"].getStr(), AcmeToken)
@@ -414,9 +419,9 @@ suite "service end to end":
     var s3Errors = 0
     for o in done["outputs"]:
       for d in o["destinations"]:
-        if d["backend"].getStr() == "ftp":
+        if d["backend"].getStr() == "http:down":
           check d["status"].getStr() == "failed"
-          check "not available" in d["error"].getStr()
+          check "request failed" in d["error"].getStr()
           inc s3Errors
     check s3Errors == 2
     check "secret" notin $done
@@ -639,6 +644,80 @@ suite "service end to end":
       (img.data[o].int, img.data[o + 1].int, img.data[o + 2].int)
     check at(38, 30) == (255, 0, 0) # inside the 10x10 logo at the corner
     check at(5, 5) != (255, 0, 0)
+
+  test "outputs are uploaded over FTPS and plain FTP":
+    let tlsCtx = newContext(certFile = dataDir / "test-cert.pem",
+                            keyFile = dataDir / "test-key.pem", verifyMode = CVerifyNone)
+    let ftps = newFakeFtp("acme", "ftp-pass-123", tlsCtx, requireTls = true)
+    asyncCheck ftps.serve(FtpsPort)
+    let plain = newFakeFtp("acme", "ftp-pass-456")
+    asyncCheck plain.serve(FtpPort)
+    for (key, value) in [
+        ("ftps-store", %*{"host": "127.0.0.1", "port": FtpsPort, "path": "media/in",
+                          "publicBaseUrl": "https://cdn.acme.test/media"}),
+        ("ftps-secret", %*{"username": "acme", "password": "ftp-pass-123"}),
+        ("ftp-store", %*{"host": "127.0.0.1", "port": FtpPort, "tls": "none"}),
+        ("ftp-secret", %*{"username": "acme", "password": "ftp-pass-456"}),
+        ("ftp-default", %*{"host": "127.0.0.1", "port": FtpPort})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+    var spec = baseSpec()
+    spec["backends"]["ftp:secure"] = %*{"configKey": "ftps-store", "credentialsKey": "ftps-secret"}
+    spec["backends"]["ftp:plain"] = %*{"configKey": "ftp-store", "credentialsKey": "ftp-secret"}
+    spec["conversionJobs"] = %*[{"type": "png", "resolutions": ["thumbnail", "small"],
+                                 "destinationBackends": ["ftp:secure", "ftp:plain"]}]
+    spec.delete("keepOrginal")
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
+    check code == 202
+    let id = accepted["jobId"].getStr()
+    let done = waitForJob(id, AcmeToken)
+    checkpoint($done)
+    checkpoint($ftps.commands)
+    check done["status"].getStr() == "succeeded"
+    check ("/media/in/" & id & "/png/small.png") in ftps.files
+    check ("/" & id & "/png/thumbnail.png") in plain.files
+    check ftps.files.len == 2
+    check plain.files.len == 2
+    let stored = ftps.files["/media/in/" & id & "/png/small.png"]
+    check decode(codecPng, stored.toOpenArrayByte(0, stored.high)).width == 32
+    for path in ftps.files.keys:
+      check ".part-" notin path
+    # Explicit TLS: AUTH before credentials, encrypted data channel.
+    check ftps.commands[0] == "AUTH TLS"
+    check "PROT P" in ftps.commands
+    check "AUTH TLS" notin plain.commands
+    var locations: seq[string]
+    for o in done["outputs"]:
+      for d in o["destinations"]:
+        locations.add d["location"].getStr()
+    check ("https://cdn.acme.test/media/" & id & "/png/small.png") in locations
+    check ("ftp://127.0.0.1:" & $FtpPort & "/" & id & "/png/small.png") in locations
+    check "ftp-pass" notin $done
+
+    # Without "tls": "none" the backend insists on TLS and the plain server
+    # (which has no AUTH TLS) is refused instead of receiving a password.
+    var spec2 = baseSpec()
+    spec2["backends"]["ftp"] = %*{"configKey": "ftp-default", "credentialsKey": "ftp-secret"}
+    spec2["conversionJobs"] = %*[{"type": "png", "resolutions": ["thumbnail"],
+                                  "destinationBackends": ["ftp"]}]
+    spec2.delete("keepOrginal")
+    let before = plain.commands.len
+    let (_, accepted2) = submit(AcmeToken, gradientJpeg(20, 20), spec2)
+    let failed = waitForJob(accepted2["jobId"].getStr(), AcmeToken)
+    checkpoint($failed)
+    check failed["status"].getStr() == "failed"
+    for c in plain.commands[before .. ^1]:
+      check not c.startsWith("PASS")
+
+  test "sftp backends require a host key fingerprint":
+    check call(HttpPut, "/admin/v1/tenants/acme/keys/sftp-nokey", AdminToken,
+               $(%*{"value": {"host": "sftp.example.com"}}))[0] == 204
+    var spec = baseSpec()
+    spec["backends"]["sftp"] = %*{"configKey": "sftp-nokey", "credentialsKey": "ftp-secret"}
+    spec["conversionJobs"][0]["destinationBackends"] = %*["sftp"]
+    let (code, body) = submit(AcmeToken, gradientJpeg(8, 8), spec)
+    check code == 400
+    check "hostKeySha256" in body["error"].getStr()
 
   test "invalid specs are rejected before queueing":
     var missingKey = baseSpec()

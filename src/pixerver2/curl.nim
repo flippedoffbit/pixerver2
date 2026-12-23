@@ -27,7 +27,9 @@ const
   CURL_GLOBAL_DEFAULT = 3.clong
   CURL_ERROR_SIZE = 256
   CURLUSESSL_ALL* = 3.clong
+  CURLFTPAUTH_TLS* = 2.clong
   CURLFTP_CREATE_DIR_RETRY* = 2.clong
+  CURLSSH_AUTH_PUBLICKEY* = 1.clong
   CURLSSH_AUTH_PASSWORD* = 2.clong
   CURLSSH_AUTH_KEYBOARD* = 8.clong
 
@@ -58,12 +60,16 @@ var
   CURLOPT_USERNAME* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_PASSWORD* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_USE_SSL* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_FTPSSLAUTH* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_FTP_CREATE_MISSING_DIRS* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_POSTQUOTE* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_FTP_USE_EPSV* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_FTP_SKIP_PASV_IP* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_SSH_AUTH_TYPES* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_SSH_PRIVATE_KEYFILE* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_SSH_PUBLIC_KEYFILE* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_KEYPASSWD* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLINFO_RESPONSE_CODE* {.importc, header: "<curl/curl.h>".}: CurlInfo
 
 proc curl_global_init(flags: clong): CurlCode {.importc, header: "<curl/curl.h>".}

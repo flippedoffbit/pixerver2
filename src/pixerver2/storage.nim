@@ -5,7 +5,7 @@
 ##   http       PUT/POST to a tenant endpoint        (backends/http.nim)
 ##   s3, gcs    S3 API with SigV4                    (backends/s3.nim)
 ##   azure      Azure Blob Put Blob                  (backends/azure.nim)
-##   ftp        accepted in specs, not implemented
+##   ftp, sftp  FTP / FTPS / SFTP via libcurl         (backends/ftp.nim)
 ##
 ## Network backends go through the outbound network policy and never follow
 ## redirects. The directory backend validates every path segment so a
@@ -16,7 +16,7 @@ import std/[json, os, strutils]
 import pixerver2/ids
 import pixerver2/netpolicy
 import pixerver2/spec
-import pixerver2/backends/[common, http, s3, azure]
+import pixerver2/backends/[common, http, s3, azure, ftp]
 
 export common
 
@@ -79,8 +79,9 @@ proc validateBackends*(plan: JobPlan) =
         checkUrlShape(policy, url, what & " endpoint")
     of backendAzure:
       checkUrlShape(policy, parseAzure(target).endpoint, what & " endpoint")
-    of backendFtp:
-      discard
+    of backendFtp, backendSftp:
+      checkUrlShape(policy, serverUrl(parseFtp(target)), what & " host",
+                    ["ftp", "ftps", "sftp"])
 
 proc store*(plan: JobPlan; backendName, key: string; data: openArray[uint8];
             contentType: string): StoredObject =
@@ -95,5 +96,5 @@ proc store*(plan: JobPlan; backendName, key: string; data: openArray[uint8];
     putS3(policyFor(plan), target, key, data, contentType)
   of backendAzure:
     putAzure(policyFor(plan), target, key, data, contentType)
-  of backendFtp:
-    raise newException(StorageError, "backend type 'ftp' is not available in this build yet")
+  of backendFtp, backendSftp:
+    putFtp(policyFor(plan), target, key, data)

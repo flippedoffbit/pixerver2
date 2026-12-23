@@ -29,6 +29,7 @@ type
     backendGcs = "gcs"
     backendAzure = "azure"
     backendFtp = "ftp"
+    backendSftp = "sftp"
 
   BackendTarget* = object
     name*: string        ## e.g. "s3:public"
