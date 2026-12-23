@@ -22,7 +22,9 @@ import pixerver2/ids
 import pixerver2/jobs
 import pixerver2/router
 import pixerver2/server
+import pixerver2/netpolicy
 import pixerver2/spec
+import pixerver2/storage
 import pixerver2/tenants
 import pixerver2/types
 
@@ -33,11 +35,16 @@ type
     adminToken*: string
     dataDir*: string
     maxUploadBytes*: int
+    allowPrivateNetworks*: bool
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
-             maxUploadBytes = 100 * 1024 * 1024): App =
+             maxUploadBytes = 100 * 1024 * 1024; allowPrivateNetworks = false): App =
+  ## `allowPrivateNetworks` lets callbacks and network backends reach private
+  ## and loopback addresses (for local development and tests).
+  jobs.allowPrivateNetworks = allowPrivateNetworks
   App(tenants: newTenantStore(), jobs: jobs, adminToken: adminToken,
-      dataDir: dataDir, maxUploadBytes: maxUploadBytes)
+      dataDir: dataDir, maxUploadBytes: maxUploadBytes,
+      allowPrivateNetworks: allowPrivateNetworks)
 
 proc bearerToken(ctx: Context): string =
   let value = ctx.header("authorization").strip()
@@ -124,9 +131,11 @@ proc mountApi*(s: Server; app: App) =
     var callback: CallbackPlan
     try:
       (plan, callback) = buildPlan(tenant, specJson, jobId, app.dataDir, hint,
-                                   allowHttpsCallbacks = defined(ssl))
-    except SpecError as e:
-      await ctx.fail(Http400, e.msg)
+                                   allowHttpsCallbacks = defined(ssl),
+                                   allowPrivateNetworks = app.allowPrivateNetworks)
+      validateBackends(plan)
+    except SpecError, StorageError, NetPolicyError:
+      await ctx.fail(Http400, getCurrentExceptionMsg())
       return
     try:
       discard app.jobs.submit(plan, callback, upload.data)
@@ -152,15 +161,36 @@ proc mountApi*(s: Server; app: App) =
   admin.put("/tenants/:tenant") do (ctx: Context) {.async.}:
     let body = ctx.bodyObject()
     if body == nil or not body.hasKey("token") or body["token"].kind != JString:
-      await ctx.fail(Http400, "body must be {\"token\": \"...\"}")
+      await ctx.fail(Http400, "body must be {\"token\": \"...\", \"allowedHosts\": [...]}")
       return
+    var hosts: seq[string]
+    if body.hasKey("allowedHosts"):
+      if body["allowedHosts"].kind != JArray:
+        await ctx.fail(Http400, "allowedHosts must be an array of host patterns")
+        return
+      for h in body["allowedHosts"]:
+        if h.kind != JString:
+          await ctx.fail(Http400, "allowedHosts must be an array of host patterns")
+          return
+        hosts.add h.getStr()
+    let id = ctx.params.getOrDefault("tenant")
     try:
-      let created = app.tenants.upsertTenant(ctx.params.getOrDefault("tenant"),
-                                             body["token"].getStr())
-      await ctx.json(%*{"tenant": ctx.params.getOrDefault("tenant"), "created": created},
+      # Validate the allowlist before touching the store.
+      Tenant(id: id).setAllowedHosts(hosts)
+      let created = app.tenants.upsertTenant(id, body["token"].getStr())
+      app.tenants.getTenant(id).setAllowedHosts(hosts)
+      await ctx.json(%*{"tenant": id, "created": created, "allowedHosts": hosts},
                      if created: Http201 else: Http200)
     except TenantError as e:
       await ctx.fail(Http400, e.msg)
+
+  admin.get("/tenants/:tenant") do (ctx: Context) {.async.}:
+    let tenant = app.tenants.getTenant(ctx.params.getOrDefault("tenant"))
+    if tenant == nil:
+      await ctx.fail(Http404, "tenant not found")
+      return
+    await ctx.json(%*{"tenant": tenant.id, "allowedHosts": tenant.allowedHosts,
+                      "keys": tenant.keyCount()})
 
   admin.delete("/tenants/:tenant") do (ctx: Context) {.async.}:
     if app.tenants.removeTenant(ctx.params.getOrDefault("tenant")):

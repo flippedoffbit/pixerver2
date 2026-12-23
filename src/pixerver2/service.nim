@@ -8,6 +8,8 @@
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
 ##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
+##                                 reach loopback/private addresses (default false)
 ##
 ## Subcommands (for minimal container images that have no shell or curl):
 ##
@@ -74,6 +76,8 @@ proc runService*() =
   let maxUpload = envInt("PIXERVER_MAX_UPLOAD_MB", 100) * 1024 * 1024
   let maxPending = envInt("PIXERVER_MAX_PENDING_JOBS", 1000)
   let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN", 1440))
+  let allowPrivate = getEnv("PIXERVER_ALLOW_PRIVATE_NETWORKS").strip().toLowerAscii() in
+    ["1", "true", "yes"]
 
   if adminToken.len == 0:
     echo "warning: PIXERVER_ADMIN_TOKEN is not set; the admin API is disabled"
@@ -82,7 +86,9 @@ proc runService*() =
 
   createDir(dataDir)
   let manager = newJobManager(workers, retention, maxPending)
-  let app = newApp(manager, dataDir, adminToken, maxUpload)
+  let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
+  if allowPrivate:
+    echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
   # Leave room for multipart framing and the JSON spec on top of the file.
   let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024)
   mountApi(s, app)

@@ -156,10 +156,11 @@ proc codecSettings(text: string): JsonNode =
     if result.hasKey(k):
       result.delete(k)
 
-proc writeTo(plan: JobPlan; backend, key: string; data: openArray[uint8]): DestinationReport =
+proc writeTo(plan: JobPlan; backend, key: string; data: openArray[uint8];
+             contentType: string): DestinationReport =
   result = DestinationReport(backend: backend, key: key)
   try:
-    result.location = store(plan, backend, key, data).location
+    result.location = store(plan, backend, key, data, contentType).location
     result.ok = true
   except CatchableError as e:
     result.error = e.msg
@@ -212,7 +213,8 @@ proc processJob*(plan: JobPlan; data: string): JobReport =
   if plan.keepOriginal:
     let key = plan.jobId & "/original." & extensionFor(codec.get)
     for backend in plan.originalBackends:
-      result.original.add writeTo(plan, backend, key, data.toOpenArrayByte(0, data.high))
+      result.original.add writeTo(plan, backend, key, data.toOpenArrayByte(0, data.high),
+                                  result.source.mime)
 
   for output in plan.outputs:
     var base: RawImage
@@ -241,7 +243,7 @@ proc processJob*(plan: JobPlan; data: string): JobReport =
           rep.height = sized.height
           rep.bytes = encoded.len
           for backend in output.destinations:
-            rep.destinations.add writeTo(plan, backend, key, encoded)
+            rep.destinations.add writeTo(plan, backend, key, encoded, rep.mime)
         except CatchableError as e:
           rep.error = e.msg
       if rep.error.len > 0:

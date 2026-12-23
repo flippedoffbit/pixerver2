@@ -12,6 +12,8 @@
 
 import std/[options, strutils, tables, algorithm]
 
+import pixerver2/netpolicy
+
 const
   MinTokenLength* = 24
   MaxKeyValueBytes* = 64 * 1024
@@ -23,6 +25,7 @@ type
   Tenant* = ref object of RootObj
     id*: string
     token: string
+    allowedHosts*: seq[string] ## outbound host allowlist; empty allows any public host
     keys: Table[string, string]
 
   TenantStore* = ref object
@@ -51,6 +54,17 @@ proc isValidKeyName*(name: string): bool =
 
 proc isValidToken(token: string): bool =
   token.len in MinTokenLength .. 512 and token.allCharsInSet({'!'..'~'})
+
+proc setAllowedHosts*(tenant: Tenant; hosts: seq[string]) =
+  var cleaned: seq[string]
+  for h in hosts:
+    let pattern = h.strip().toLowerAscii()
+    if not isValidHostPattern(pattern):
+      raise newException(TenantError, "invalid allowed host pattern: '" & h & "'")
+    cleaned.add pattern
+  if cleaned.len > 256:
+    raise newException(TenantError, "at most 256 allowed host patterns")
+  tenant.allowedHosts = cleaned
 
 proc upsertTenant*(store: TenantStore; id, token: string): bool =
   ## Creates the tenant or replaces its token; returns true when created.
@@ -110,6 +124,9 @@ proc deleteKey*(tenant: Tenant; name: string): bool =
 
 proc getKey*(tenant: Tenant; name: string): Option[string] =
   if name in tenant.keys: some(tenant.keys[name]) else: none(string)
+
+proc keyCount*(tenant: Tenant): int =
+  tenant.keys.len
 
 proc keyNames*(tenant: Tenant): seq[string] =
   for name in tenant.keys.keys:

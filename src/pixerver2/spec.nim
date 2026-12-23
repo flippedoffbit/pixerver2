@@ -10,6 +10,7 @@ import std/[json, options, strutils, tables, uri]
 
 import pixerver2/imagecodecs
 import pixerver2/imageops
+import pixerver2/netpolicy
 import pixerver2/tenants
 
 const
@@ -64,6 +65,8 @@ type
     keepOriginal*: bool
     originalBackends*: seq[string]
     outputs*: seq[OutputPlan]
+    allowPrivateNetworks*: bool ## outbound policy for network backends
+    allowedHosts*: seq[string]  ## tenant host allowlist (empty: any)
 
   CallbackPlan* = object
     url*: string
@@ -199,7 +202,8 @@ proc parseResolutions(node: JsonNode): Table[string, ResolutionPlan] =
     plan.enlarge = boolValue(entry.field("enlarge"), path & ".enlarge", false)
     result[name] = plan
 
-proc parseCallback(tenant: Tenant; spec: JsonNode; allowHttps: bool): CallbackPlan =
+proc parseCallback(tenant: Tenant; spec: JsonNode; allowHttps: bool;
+                   policy: NetPolicy): CallbackPlan =
   let urlNode = spec.field("callbackUrl")
   if urlNode == nil or urlNode.kind == JNull:
     if spec.field("callbackCredentialsKey") != nil:
@@ -208,28 +212,27 @@ proc parseCallback(tenant: Tenant; spec: JsonNode; allowHttps: bool): CallbackPl
   result.url = stringValue(urlNode, "callbackUrl").strip()
   if result.url.len == 0:
     return
-  let parsed = parseUri(result.url)
-  case parsed.scheme.toLowerAscii()
-  of "http": discard
-  of "https":
-    if not allowHttps:
-      fail("callbackUrl: https callbacks need a TLS-enabled build")
-  else:
-    fail("callbackUrl must be an http(s) URL")
-  if parsed.hostname.len == 0:
-    fail("callbackUrl must include a host")
+  try:
+    checkUrlShape(policy, result.url, "callbackUrl")
+  except NetPolicyError as e:
+    fail(e.msg)
+  if parseUri(result.url).scheme.toLowerAscii() == "https" and not allowHttps:
+    fail("callbackUrl: https callbacks need a TLS-enabled build")
   if spec.field("callbackCredentialsKey") != nil:
     result.token = resolveKey(tenant, spec.field("callbackCredentialsKey"),
                               "callbackCredentialsKey")
 
 proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: string;
-                allowHttpsCallbacks = false): tuple[plan: JobPlan, callback: CallbackPlan] =
+                allowHttpsCallbacks = false;
+                allowPrivateNetworks = false): tuple[plan: JobPlan, callback: CallbackPlan] =
   ## Validates `spec` and resolves every key reference for `tenant`.
   ## Raises `SpecError` with a message safe to return to the client.
   if spec == nil or spec.kind != JObject:
     fail("request must be a JSON object")
   var plan = JobPlan(jobId: jobId, tenantId: tenant.id, dataDir: dataDir,
-                     sourceHint: sourceHint)
+                     sourceHint: sourceHint, allowPrivateNetworks: allowPrivateNetworks,
+                     allowedHosts: tenant.allowedHosts)
+  let policy = NetPolicy(allowPrivate: allowPrivateNetworks, allowedHosts: tenant.allowedHosts)
   plan.backends = parseBackends(tenant, spec.field("backends"))
   var backendNames: seq[string]
   for b in plan.backends:
@@ -320,4 +323,4 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
     fail("request would write " & $writes & " objects; the limit is " &
       $MaxDestinationWrites)
 
-  (plan, parseCallback(tenant, spec, allowHttpsCallbacks))
+  (plan, parseCallback(tenant, spec, allowHttpsCallbacks, policy))

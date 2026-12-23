@@ -1,46 +1,27 @@
-## Storage backends.
+## Storage dispatch.
 ##
-## Only the `directory` backend is implemented so far. Other backend kinds
-## are accepted by the spec parser but fail at write time with a clear
-## message, which surfaces as a partial failure in the job result.
+## Backends:
+##   directory  local disk under <dataDir>/tenants/<tenant>/<config.path>
+##   http       PUT/POST to a tenant endpoint        (backends/http.nim)
+##   s3, gcs    S3 API with SigV4                    (backends/s3.nim)
+##   azure      Azure Blob Put Blob                  (backends/azure.nim)
+##   ftp        accepted in specs, not implemented
 ##
-## Directory layout: `<dataDir>/tenants/<tenantId>/<config.path>/<key>`.
-## The tenant-supplied `path` and object keys are validated segment by
-## segment so a tenant can never write outside its own directory.
+## Network backends go through the outbound network policy and never follow
+## redirects. The directory backend validates every path segment so a
+## tenant can never write outside its own directory.
 
 import std/[json, os, strutils]
 
 import pixerver2/ids
+import pixerver2/netpolicy
 import pixerver2/spec
+import pixerver2/backends/[common, http, s3, azure]
 
-type
-  StorageError* = object of CatchableError
-
-  StoredObject* = object
-    location*: string ## backend-relative location, safe to show to the tenant
-
-const SegmentChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '-', '.'}
-
-proc safeSegments(path, what: string): seq[string] =
-  for segment in path.split('/'):
-    if segment.len == 0:
-      continue
-    if segment == "." or segment == ".." or not segment.allCharsInSet(SegmentChars) or
-        segment.len > 128:
-      raise newException(StorageError, what & " contains an invalid path segment: '" &
-        segment & "'")
-    result.add segment
+export common
 
 proc directorySubPath(target: BackendTarget): seq[string] =
-  if target.config.strip().len == 0:
-    return @[]
-  var cfg: JsonNode
-  try:
-    cfg = parseJson(target.config)
-  except JsonParsingError, ValueError:
-    raise newException(StorageError, "directory backend config is not valid JSON")
-  if cfg.kind != JObject:
-    raise newException(StorageError, "directory backend config must be a JSON object")
+  let cfg = parseObject(target.config, "directory backend config", required = false)
   if cfg.hasKey("path"):
     if cfg["path"].kind != JString:
       raise newException(StorageError, "directory backend config.path must be a string")
@@ -70,18 +51,49 @@ proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
     raise newException(StorageError, "directory write failed: " & msg)
   StoredObject(location: (sub & keyParts).join("/"))
 
+proc policyFor*(plan: JobPlan): NetPolicy =
+  NetPolicy(allowPrivate: plan.allowPrivateNetworks, allowedHosts: plan.allowedHosts)
+
 proc findBackend*(plan: JobPlan; name: string): BackendTarget =
   for target in plan.backends:
     if target.name == name:
       return target
   raise newException(StorageError, "backend '" & name & "' is not defined")
 
-proc store*(plan: JobPlan; backendName, key: string; data: openArray[uint8]): StoredObject =
+proc validateBackends*(plan: JobPlan) =
+  ## Parses every backend's config and credentials and checks endpoint URLs
+  ## against the tenant's host allowlist, so mistakes are reported when the
+  ## job is submitted rather than when it runs. Raises `StorageError` or
+  ## `NetPolicyError`.
+  let policy = policyFor(plan)
+  for target in plan.backends:
+    let what = "backend '" & target.name & "'"
+    case target.kind
+    of backendDirectory:
+      discard directorySubPath(target)
+    of backendHttp:
+      let cfg = parseHttpBackend(target)
+      checkUrlShape(policy, objectUrl(cfg, "x"), what & " url")
+    of backendS3, backendGcs:
+      for url in endpointUrls(parseS3(target)):
+        checkUrlShape(policy, url, what & " endpoint")
+    of backendAzure:
+      checkUrlShape(policy, parseAzure(target).endpoint, what & " endpoint")
+    of backendFtp:
+      discard
+
+proc store*(plan: JobPlan; backendName, key: string; data: openArray[uint8];
+            contentType: string): StoredObject =
   ## Writes `data` to the named backend under `key`.
   let target = findBackend(plan, backendName)
   case target.kind
   of backendDirectory:
     storeDirectory(plan, target, key, data)
-  of backendHttp, backendS3, backendGcs, backendAzure, backendFtp:
-    raise newException(StorageError, "backend type '" & $target.kind &
-      "' is not available in this build yet")
+  of backendHttp:
+    putHttp(policyFor(plan), target, key, data, contentType)
+  of backendS3, backendGcs:
+    putS3(policyFor(plan), target, key, data, contentType)
+  of backendAzure:
+    putAzure(policyFor(plan), target, key, data, contentType)
+  of backendFtp:
+    raise newException(StorageError, "backend type 'ftp' is not available in this build yet")

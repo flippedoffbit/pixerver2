@@ -13,6 +13,7 @@ import std/[asyncdispatch, httpclient, json, tables, times]
 when defined(ssl):
   import std/net
 
+import pixerver2/netpolicy
 import pixerver2/pipeline
 import pixerver2/spec
 
@@ -65,6 +66,7 @@ type
     maxPending*: int
     callbackDelaysMs*: seq[int] ## waits before each retry
     callbackTimeoutMs*: int
+    allowPrivateNetworks*: bool ## let callbacks reach private addresses
     when defined(ssl):
       sslContext: SslContext
 
@@ -158,6 +160,15 @@ proc newCallbackClient(m: JobManager): AsyncHttpClient =
 
 proc deliverCallback(m: JobManager; rec: JobRecord) {.async.} =
   let body = $rec.toJson(includeCallback = false)
+  try:
+    checkDestination(NetPolicy(allowPrivate: m.allowPrivateNetworks), rec.callback.url,
+                     "callbackUrl")
+  except NetPolicyError as e:
+    # A policy refusal will not change on retry.
+    rec.callbackAttempts = 0
+    rec.callbackError = e.msg
+    rec.callbackStatus = callbackFailed
+    return
   for attempt in 0 .. m.callbackDelaysMs.len:
     if attempt > 0:
       await sleepAsync(m.callbackDelaysMs[attempt - 1])

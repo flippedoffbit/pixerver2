@@ -1,7 +1,9 @@
 ## End-to-end tests: admin provisioning, upload, async processing, polling,
 ## directory storage and callbacks, over real HTTP on localhost.
 
-import std/[asyncdispatch, asynchttpserver, asyncnet, httpclient, json, net, os, strutils]
+import std/[asyncdispatch, asynchttpserver, asyncnet, base64, httpclient, json, net, os, strutils]
+
+proc base64Encode(s: string): string = base64.encode(s)
 import unittest
 
 import pixerver2/rawimage
@@ -10,12 +12,16 @@ import pixerver2/server
 import pixerver2/jobs
 import pixerver2/api
 import pixerver2/ids
+import pixerver2/crypto
+import pixerver2/backends/[sigv4, azure]
 
 const
   ApiPort = 18741
   HookPort = 18742
   TlsHookPort = 18743
   UntrustedTlsPort = 18744
+  StorePort = 18745
+  StoreBase = "http://127.0.0.1:" & $StorePort
   AdminToken = "admin-token-0123456789abcdef"
   AcmeToken = "acme-token-0123456789abcdefgh"
   BetaToken = "beta-token-0123456789abcdefgh"
@@ -191,6 +197,34 @@ proc startTlsHookServer(port: int; certFile, keyFile: string): HookLog =
   asyncCheck acceptLoop()
   log
 
+proc joined(headers: HttpHeaders; name, sep: string): string =
+  ## httpcore splits incoming header values on commas; rebuild the original.
+  seq[string](headers[name]).join(sep)
+
+type
+  StoredRequest = object
+    meth, path, query: string
+    headers: HttpHeaders
+    body: string
+  StoreLog = ref object
+    requests: seq[StoredRequest]
+
+proc startStoreServer(port: int): (AsyncHttpServer, StoreLog) =
+  ## Accepts any PUT/POST and records it, like a permissive object store.
+  let log = StoreLog()
+  let srv = newAsyncHttpServer(maxBody = 64 * 1024 * 1024)
+  proc cb(req: Request): Future[void] {.async, gcsafe.} =
+    # asynchttpserver reuses the headers object per connection: copy it.
+    let headers = newHttpHeaders()
+    for k, v in req.headers.pairs:
+      headers.add(k, v)
+    log.requests.add StoredRequest(meth: $req.reqMethod, path: req.url.path,
+                                   query: req.url.query, headers: headers,
+                                   body: req.body)
+    await req.respond(Http200, "")
+  asyncCheck srv.serve(Port(port), cb, "127.0.0.1")
+  (srv, log)
+
 proc call(meth: HttpMethod; path, token: string; body = ""): (int, JsonNode) =
   let client = newAsyncHttpClient()
   try:
@@ -289,12 +323,13 @@ let untrustedHookLog = startTlsHookServer(UntrustedTlsPort, dataDir / "untrusted
 let manager = newJobManager(2)
 manager.callbackDelaysMs = @[50, 50]
 manager.callbackTimeoutMs = 2000
-let app = newApp(manager, dataDir, AdminToken)
+let app = newApp(manager, dataDir, AdminToken, allowPrivateNetworks = true)
 let apiServer = newServer(port = ApiPort, host = "127.0.0.1",
                           maxBodySize = 16 * 1024 * 1024)
 mountApi(apiServer, app)
 asyncCheck apiServer.start()
 let (hookServer, hookLog) = startHookServer(HookPort)
+let (storeServer, storeLog) = startStoreServer(StorePort)
 
 suite "service end to end":
 
@@ -369,8 +404,8 @@ suite "service end to end":
 
   test "an unavailable backend gives a partial result":
     var spec = baseSpec()
-    spec["backends"]["s3"] = %*{"configKey": "s3-config", "credentialsKey": "s3-creds"}
-    spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "s3"]
+    spec["backends"]["ftp"] = newJObject()
+    spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "ftp"]
     let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
     check code == 202
     let done = waitForJob(accepted["jobId"].getStr(), AcmeToken)
@@ -379,7 +414,7 @@ suite "service end to end":
     var s3Errors = 0
     for o in done["outputs"]:
       for d in o["destinations"]:
-        if d["backend"].getStr() == "s3":
+        if d["backend"].getStr() == "ftp":
           check d["status"].getStr() == "failed"
           check "not available" in d["error"].getStr()
           inc s3Errors
@@ -445,6 +480,133 @@ suite "service end to end":
     check "certificate" in settled["callback"]["error"].getStr().toLowerAscii()
     check untrustedHookLog.hooks.len == 0
 
+  test "objects are uploaded to S3, Azure and HTTP backends with valid signatures":
+    let azureKey = "azure-test-account-key-0123456789"
+    for (key, value) in [
+        ("s3-store", %*{"bucket": "media", "endpoint": StoreBase, "region": "eu-west-1",
+                        "prefix": "acme", "acl": "public-read"}),
+        ("s3-secret", %*{"accessKeyId": "AKIDEXAMPLE", "secretAccessKey": "s3-secret-key"}),
+        ("azure-store", %*{"account": "acmestore", "container": "images",
+                           "endpoint": StoreBase & "/acmestore"}),
+        ("azure-secret", %*{"accountKey": base64Encode(azureKey)}),
+        ("http-store", %*{"url": StoreBase & "/upload/", "headers": {"X-Tenant": "acme"}}),
+        ("http-secret", %"http-bearer-xyz")]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+    var spec = baseSpec()
+    spec["backends"]["s3"] = %*{"configKey": "s3-store", "credentialsKey": "s3-secret"}
+    spec["backends"]["azure"] = %*{"configKey": "azure-store", "credentialsKey": "azure-secret"}
+    spec["backends"]["http"] = %*{"configKey": "http-store", "credentialsKey": "http-secret"}
+    spec["conversionJobs"] = %*[{"type": "webp", "resolutions": ["small"],
+                                 "destinationBackends": ["s3", "azure", "http"]}]
+    spec.delete("keepOrginal")
+    let before = storeLog.requests.len
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
+    check code == 202
+    let id = accepted["jobId"].getStr()
+    let done = waitForJob(id, AcmeToken)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    check storeLog.requests.len - before == 3
+
+    var locations: seq[string]
+    for d in done["outputs"][0]["destinations"]:
+      locations.add d["location"].getStr()
+    check (StoreBase & "/media/acme/" & id & "/webp/small.webp") in locations
+    check (StoreBase & "/acmestore/images/" & id & "/webp/small.webp") in locations
+    check (StoreBase & "/upload/" & id & "/webp/small.webp") in locations
+
+    for r in storeLog.requests[before .. ^1]:
+      check r.meth == "PUT"
+      check r.headers["content-type"] == "image/webp"
+      check r.body.len == done["outputs"][0]["bytes"].getInt()
+      let decoded = decode(codecWebp, r.body.toOpenArrayByte(0, r.body.high))
+      check decoded.width == 32
+      if r.path.startsWith("/media/"):
+        # Recompute SigV4 from what actually arrived.
+        check r.headers["x-amz-content-sha256"] == toHex(sha256(r.body))
+        check r.headers["x-amz-acl"] == "public-read"
+        let expected = signV4(SigV4Request(
+          meth: "PUT", host: "127.0.0.1:" & $StorePort, canonicalUri: r.path,
+          headers: @[("content-type", "image/webp"), ("x-amz-acl", "public-read")],
+          payloadHash: toHex(sha256(r.body)), region: "eu-west-1", service: "s3",
+          accessKey: "AKIDEXAMPLE", secretKey: "s3-secret-key",
+          amzDate: r.headers["x-amz-date"]))
+        for (k, v) in expected:
+          if k == "authorization":
+            check r.headers.joined("authorization", ",") == v
+      elif r.path.startsWith("/acmestore/"):
+        check r.headers["x-ms-blob-type"] == "BlockBlob"
+        let expected = sharedKeyAuthorization("acmestore", azureKey, "PUT", r.body.len,
+          "image/webp",
+          @[("x-ms-blob-type", "BlockBlob"), ("x-ms-date", r.headers.joined("x-ms-date", ", ")),
+            ("x-ms-version", AzureApiVersion)], r.path)
+        check r.headers["authorization"] == expected
+      else:
+        check r.path == "/upload/" & id & "/webp/small.webp"
+        check r.headers["authorization"] == "Bearer http-bearer-xyz"
+        check r.headers["x-tenant"] == "acme"
+    check "s3-secret-key" notin $done
+    check "http-bearer-xyz" notin $done
+
+  test "backend configuration errors are reported at submission":
+    check call(HttpPut, "/admin/v1/tenants/acme/keys/bad-s3", AdminToken,
+               $(%*{"value": {"endpoint": StoreBase}}))[0] == 204
+    var spec = baseSpec()
+    spec["backends"]["s3"] = %*{"configKey": "bad-s3", "credentialsKey": "s3-secret"}
+    spec["conversionJobs"][0]["destinationBackends"] = %*["s3"]
+    let (code, body) = submit(AcmeToken, gradientJpeg(8, 8), spec)
+    check code == 400
+    check "bucket" in body["error"].getStr()
+
+  test "a tenant host allowlist restricts callbacks and endpoints":
+    check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{
+      "token": "gamma-token-0123456789abcdefgh",
+      "allowedHosts": ["hooks.example.com", "*.blob.core.windows.net"]}))[0] == 201
+    let (code, info) = call(HttpGet, "/admin/v1/tenants/gamma", AdminToken)
+    check code == 200
+    check info["allowedHosts"].len == 2
+    check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{
+      "token": "gamma-token-0123456789abcdefgh", "allowedHosts": ["bad host"]}))[0] == 400
+    for (key, value) in [("dir-config", %*{"path": "out"}), ("cb-token", %"x"),
+                         ("rotate-90", %*{"degrees": 90}),
+                         ("http-store", %*{"url": "https://evil.test/upload"})]:
+      check call(HttpPut, "/admin/v1/tenants/gamma/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+    let (code1, body1) = submit("gamma-token-0123456789abcdefgh", gradientJpeg(8, 8), baseSpec())
+    check code1 == 400
+    check "allowed hosts" in body1["error"].getStr()
+
+    var spec = baseSpec()
+    spec["callbackUrl"] = %"https://hooks.example.com/done"
+    spec["backends"]["http"] = %*{"configKey": "http-store"}
+    spec["conversionJobs"][0]["destinationBackends"] = %*["http"]
+    let (code2, body2) = submit("gamma-token-0123456789abcdefgh", gradientJpeg(8, 8), spec)
+    check code2 == 400
+    check "evil.test" in body2["error"].getStr()
+
+  test "private network destinations are refused unless allowed":
+    app.allowPrivateNetworks = false
+    manager.allowPrivateNetworks = false
+    try:
+      var spec = baseSpec()
+      spec["backends"]["http"] = %*{"configKey": "http-store", "credentialsKey": "http-secret"}
+      spec["conversionJobs"] = %*[{"type": "png", "resolutions": ["thumbnail"],
+                                   "destinationBackends": ["directory", "http"]}]
+      let (_, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
+      let id = accepted["jobId"].getStr()
+      let settled = waitForCallback(id, AcmeToken)
+      checkpoint($settled)
+      check settled["status"].getStr() == "partial"
+      check settled["callback"]["status"].getStr() == "failed"
+      check "non-public" in settled["callback"]["error"].getStr()
+      for d in settled["outputs"][0]["destinations"]:
+        if d["backend"].getStr() == "http":
+          check "non-public" in d["error"].getStr()
+    finally:
+      app.allowPrivateNetworks = true
+      manager.allowPrivateNetworks = true
+
   test "invalid specs are rejected before queueing":
     var missingKey = baseSpec()
     missingKey["backends"]["directory"]["configKey"] = %"no-such-key"
@@ -474,5 +636,6 @@ suite "service end to end":
 
 apiServer.close()
 hookServer.close()
+storeServer.close()
 manager.shutdown()
 removeDir(dataDir)
