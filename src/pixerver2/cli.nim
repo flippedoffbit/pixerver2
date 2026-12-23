@@ -15,8 +15,8 @@ const ConvertUsage* = """
 usage: pixerver2 convert INPUT OUTPUT... [options]
 
 Converts INPUT to every OUTPUT. The output format comes from its extension:
-jpg, png, webp, avif or jxl. Input may also be HEIC. Use "-" for standard
-input or output (writing to "-" needs --format).
+jpg, png, webp, avif or jxl. Input may also be
+HEIC, unless the build leaves it out. Use "-" for standard input or output (writing to "-" needs --format).
 
   --width N, --height N     size limit; the aspect ratio is kept
   --fit inside|cover|fill   how to use both limits (default inside)

@@ -113,6 +113,18 @@ suite "orientation":
       image.orientation = value
       check decode(codecAvif, encode(codecAvif, image, nil)).orientation == value
 
+suite "HEIC support":
+  test "builds without HEIC say so":
+    # The opening box of a HEIC file: enough to be recognized, not decoded.
+    let heic = "\0\0\0\x18ftypheic\0\0\0\0mif1heic"
+    var message = ""
+    try:
+      discard decodeSource(heic.toOpenArrayByte(0, heic.high))
+    except ValueError as e:
+      message = e.msg
+    check "could not decode heif input" in message
+    check ("does not include HEIC" in message) == not HeicSupported
+
 suite "codec settings":
   test "threads never exceed the machine's cores":
     check settingThreads(%*{"threads": 100_000}) == countProcessors()

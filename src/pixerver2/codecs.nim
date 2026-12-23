@@ -14,6 +14,9 @@
 ## These bindings expect the static libraries under `build/vendor`, which are
 ## produced by `make codecs`.
 
-import pixerver2/codecs/[avif, heif, jpeg, jxl, png, webp]
+import pixerver2/codecs/[avif, jpeg, jxl, png, webp]
+export avif, jpeg, jxl, png, webp
 
-export avif, heif, jpeg, jxl, png, webp
+when not defined(pixerverNoHeic):
+  import pixerver2/codecs/heif
+  export heif
