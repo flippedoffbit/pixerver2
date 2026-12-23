@@ -15,3 +15,6 @@ vendor/libyuv/unit_test
 vendor/curl/tests
 vendor/curl/docs
 vendor/libssh2/tests
+vendor/sqlite/test
+vendor/sqlite/doc
+vendor/sqlite/www

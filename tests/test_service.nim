@@ -15,6 +15,8 @@ import pixerver2/ids
 import pixerver2/crypto
 import pixerver2/backends/[sigv4, azure]
 import ./ftpfake
+import pixerver2/statedb
+import pixerver2/tenants
 
 const
   ApiPort = 18741
@@ -327,6 +329,9 @@ let manager = newJobManager(2)
 manager.callbackDelaysMs = @[50, 50]
 manager.callbackTimeoutMs = 2000
 let app = newApp(manager, dataDir, AdminToken, allowPrivateNetworks = true)
+removeFile(dataDir / "state.db")
+app.db = openStateDb(dataDir / "state.db")
+manager.db = app.db
 let apiServer = newServer(port = ApiPort, host = "127.0.0.1",
                           maxBodySize = 16 * 1024 * 1024)
 mountApi(apiServer, app)
@@ -718,6 +723,34 @@ suite "service end to end":
     let (code, body) = submit(AcmeToken, gradientJpeg(8, 8), spec)
     check code == 400
     check "hostKeySha256" in body["error"].getStr()
+
+  test "admin changes and job records are saved to the state database":
+    check call(HttpPut, "/admin/v1/tenants/acme/keys/persisted-key", AdminToken,
+               $(%*{"value": "kept"}))[0] == 204
+    var saved = app.db.loadTenantDocument()
+    check saved["tenants"]["acme"]["keys"]["persisted-key"].getStr() == "kept"
+    check saved["tenants"]["acme"]["token"].getStr() == AcmeToken
+    check call(HttpDelete, "/admin/v1/tenants/acme/keys/persisted-key", AdminToken)[0] == 204
+    check not app.db.loadTenantDocument()["tenants"]["acme"]["keys"].hasKey("persisted-key")
+    # A fresh store loaded from the database matches what the API serves.
+    let reloaded = newTenantStore()
+    discard reloaded.loadTenants(app.db.loadTenantDocument())
+    check reloaded.authenticate(AcmeToken).keyNames() == app.tenants.getTenant("acme").keyNames()
+    # Finished jobs are written with their final view, callback included.
+    var spec = baseSpec()
+    let (_, accepted) = submit(AcmeToken, gradientJpeg(16, 16), spec)
+    let id = accepted["jobId"].getStr()
+    discard waitForCallback(id, AcmeToken)
+    var found = false
+    for j in app.db.jobs():
+      if j.id == id:
+        found = true
+        check j.finishedAtMs > 0
+        let view = parseJson(j.record)
+        check view["status"].getStr() == "succeeded"
+        check view["callback"]["status"].getStr() == "delivered"
+        check "cb-secret" notin j.record
+    check found
 
   test "invalid specs are rejected before queueing":
     var missingKey = baseSpec()

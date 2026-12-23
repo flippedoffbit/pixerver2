@@ -22,6 +22,7 @@ let openSslLib = getEnv("PIXERVER_OPENSSL_LIB", vendorDir / "openssl-prefix" / "
 switch("passL", openSslLib / "libssl.a")
 switch("passL", openSslLib / "libcrypto.a")
 switch("passL", getEnv("PIXERVER_ZLIB_LIB", vendorDir / "png-prefix" / "lib") / "libz.a")
+switch("passL", getEnv("PIXERVER_SQLITE_LIB", vendorDir / "sqlite-prefix" / "lib") / "libsqlite3.a")
 when defined(macosx):
   switch("passL", "-framework SystemConfiguration -framework CoreFoundation -framework CoreServices")
 when defined(posix):

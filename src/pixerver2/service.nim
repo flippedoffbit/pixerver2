@@ -9,8 +9,11 @@
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
 ##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
 ##   PIXERVER_TENANTS_FILE         JSON file seeding tenants and keys at startup
-##                                 (see tenants.loadTenants); admin API changes
-##                                 are kept in memory only
+##                                 (see tenants.loadTenants)
+##   PIXERVER_STATE_DB             SQLite file holding tenants, keys and job
+##                                 records (default <data dir>/pixerver.db;
+##                                 "off" keeps everything in memory). The
+##                                 tenants file only seeds an empty database.
 ##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
 ##                                 reach loopback/private addresses (default false)
 ##
@@ -19,7 +22,7 @@
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
 ##   pixerver2 version       print the version
 
-import std/[asyncdispatch, cpuinfo, httpclient, json, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, httpclient, json, options, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -29,6 +32,7 @@ const Version* = NimblePkgVersion
 import pixerver2/api
 import pixerver2/jobs
 import pixerver2/server
+import pixerver2/statedb
 import pixerver2/tenants
 
 proc envInt(name: string; default: int): int =
@@ -94,7 +98,30 @@ proc runService*() =
   if allowPrivate:
     echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
   let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
-  if tenantsFile.len > 0:
+  let dbSetting = getEnv("PIXERVER_STATE_DB").strip()
+  if dbSetting.toLowerAscii() notin ["off", "none", "memory"]:
+    let path = if dbSetting.len > 0: dbSetting else: dataDir / "pixerver.db"
+    try:
+      app.db = openStateDb(path)
+      manager.db = app.db
+      if app.db.tenantCount() > 0:
+        let count = app.tenants.loadTenants(app.db.loadTenantDocument())
+        echo "pixerver2: restored ", count, " tenants from ", path
+      elif tenantsFile.len > 0:
+        let doc = parseFile(tenantsFile)
+        let count = app.tenants.loadTenants(doc)
+        app.db.transaction:
+          for id, entry in doc["tenants"].pairs:
+            app.db.saveTenant(id, entry["token"].getStr(), app.tenants.getTenant(id).allowedHosts)
+            for name in app.tenants.getTenant(id).keyNames():
+              app.db.saveKey(id, name, app.tenants.getTenant(id).getKey(name).get())
+        echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
+      let jobs = manager.restoreJobs()
+      if jobs > 0:
+        echo "pixerver2: restored ", jobs, " job records"
+    except CatchableError as e:
+      quit("could not use the state database " & path & ": " & e.msg, 2)
+  elif tenantsFile.len > 0:
     try:
       let count = app.tenants.loadTenants(parseFile(tenantsFile))
       echo "pixerver2: loaded ", count, " tenants from ", tenantsFile

@@ -1,0 +1,243 @@
+## Durable state in the vendored SQLite: tenants, their keys, and job
+## records (so polling survives a restart).
+##
+## The in-memory `TenantStore` and job table stay the fast path; this is
+## the copy they are restored from. Only the server thread uses the
+## connection. WAL mode with synchronous=NORMAL: each change is one small
+## transaction that writes only the rows it touches.
+
+import std/[json, os]
+
+const sqlitePrefix {.strdefine: "pixerverSqlitePrefix".} =
+  currentSourcePath().parentDir().parentDir().parentDir() / "build" / "vendor" / "sqlite-prefix"
+{.passC: "-I" & sqlitePrefix / "include".}
+# libsqlite3.a is linked from config.nims.
+
+type
+  Sqlite3 {.importc: "sqlite3", header: "<sqlite3.h>", incompleteStruct.} = object
+  Stmt {.importc: "sqlite3_stmt", header: "<sqlite3.h>", incompleteStruct.} = object
+  Destructor = proc (p: pointer) {.cdecl.}
+
+const
+  SQLITE_OK = 0.cint
+  SQLITE_ROW = 100.cint
+  SQLITE_DONE = 101.cint
+  SQLITE_OPEN_READWRITE = 0x02.cint
+  SQLITE_OPEN_CREATE = 0x04.cint
+  SQLITE_OPEN_NOMUTEX = 0x8000.cint
+
+let SQLITE_TRANSIENT = cast[Destructor](-1)
+
+proc sqlite3_open_v2(name: cstring; db: var ptr Sqlite3; flags: cint; vfs: cstring): cint
+  {.importc, header: "<sqlite3.h>".}
+proc sqlite3_close_v2(db: ptr Sqlite3): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_errmsg(db: ptr Sqlite3): cstring {.importc, header: "<sqlite3.h>".}
+proc sqlite3_exec(db: ptr Sqlite3; sql: cstring; cb: pointer; arg: pointer;
+                  err: ptr cstring): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_busy_timeout(db: ptr Sqlite3; ms: cint): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_prepare_v2(db: ptr Sqlite3; sql: cstring; n: cint; stmt: var ptr Stmt;
+                        tail: ptr cstring): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_bind_text(s: ptr Stmt; i: cint; v: cstring; n: cint; d: Destructor): cint
+  {.importc, header: "<sqlite3.h>".}
+proc sqlite3_bind_blob(s: ptr Stmt; i: cint; v: pointer; n: cint; d: Destructor): cint
+  {.importc, header: "<sqlite3.h>".}
+proc sqlite3_bind_int64(s: ptr Stmt; i: cint; v: int64): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_step(s: ptr Stmt): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_finalize(s: ptr Stmt): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_column_bytes(s: ptr Stmt; i: cint): cint {.importc, header: "<sqlite3.h>".}
+proc sqlite3_column_blob(s: ptr Stmt; i: cint): pointer {.importc, header: "<sqlite3.h>".}
+proc sqlite3_column_int64(s: ptr Stmt; i: cint): int64 {.importc, header: "<sqlite3.h>".}
+proc sqlite3_libversion(): cstring {.importc, header: "<sqlite3.h>".}
+
+type
+  StateDbError* = object of CatchableError
+
+  StateDb* = ref object
+    db: ptr Sqlite3
+    path*: string
+
+  Value = object
+    case isInt: bool
+    of true: i: int64
+    of false: s: string
+
+proc sqliteVersion*(): string = $sqlite3_libversion()
+
+proc v(s: string): Value = Value(isInt: false, s: s)
+proc v(i: int64): Value = Value(isInt: true, i: i)
+
+proc fail(d: StateDb; what: string) {.noreturn.} =
+  raise newException(StateDbError, what & ": " & $sqlite3_errmsg(d.db))
+
+proc exec(d: StateDb; sql: string) =
+  if sqlite3_exec(d.db, sql.cstring, nil, nil, nil) != SQLITE_OK:
+    d.fail("sqlite")
+
+proc prepare(d: StateDb; sql: string; args: openArray[Value]): ptr Stmt =
+  if sqlite3_prepare_v2(d.db, sql.cstring, sql.len.cint, result, nil) != SQLITE_OK:
+    d.fail("prepare")
+  for i, a in args:
+    let rc =
+      if a.isInt: sqlite3_bind_int64(result, cint(i + 1), a.i)
+      else: sqlite3_bind_blob(result, cint(i + 1),
+                              (if a.s.len > 0: cast[pointer](unsafeAddr a.s[0])
+                               else: cast[pointer](cstring"")),
+                              a.s.len.cint, SQLITE_TRANSIENT)
+    if rc != SQLITE_OK:
+      discard sqlite3_finalize(result)
+      d.fail("bind")
+
+proc run(d: StateDb; sql: string; args: varargs[Value]) =
+  let s = d.prepare(sql, args)
+  let rc = sqlite3_step(s)
+  discard sqlite3_finalize(s)
+  if rc != SQLITE_DONE and rc != SQLITE_ROW:
+    d.fail("sqlite")
+
+proc text(s: ptr Stmt; i: int): string =
+  let n = sqlite3_column_bytes(s, i.cint)
+  let p = sqlite3_column_blob(s, i.cint)
+  result = newString(n)
+  if n > 0:
+    copyMem(addr result[0], p, n)
+
+iterator rows(d: StateDb; sql: string; args: varargs[Value]): ptr Stmt =
+  let s = d.prepare(sql, args)
+  try:
+    while true:
+      let rc = sqlite3_step(s)
+      if rc == SQLITE_ROW:
+        yield s
+      elif rc == SQLITE_DONE:
+        break
+      else:
+        d.fail("sqlite")
+  finally:
+    discard sqlite3_finalize(s)
+
+template transaction*(d: StateDb; body: untyped) =
+  d.exec("BEGIN IMMEDIATE")
+  try:
+    body
+    d.exec("COMMIT")
+  except CatchableError as e:
+    discard sqlite3_exec(d.db, "ROLLBACK", nil, nil, nil)
+    raise e
+
+const SchemaVersion = 1
+
+proc openStateDb*(path: string): StateDb =
+  ## Opens (creating if needed) the state database at `path`.
+  let dir = parentDir(path)
+  if dir.len > 0:
+    createDir(dir)
+  result = StateDb(path: path)
+  if sqlite3_open_v2(path.cstring, result.db,
+                     SQLITE_OPEN_READWRITE or SQLITE_OPEN_CREATE or SQLITE_OPEN_NOMUTEX,
+                     nil) != SQLITE_OK:
+    let msg = if result.db != nil: $sqlite3_errmsg(result.db) else: "out of memory"
+    if result.db != nil: discard sqlite3_close_v2(result.db)
+    raise newException(StateDbError, "could not open " & path & ": " & msg)
+  when defined(posix):
+    # Tokens and credentials live here.
+    try: setFilePermissions(path, {fpUserRead, fpUserWrite})
+    except OSError: discard
+  discard sqlite3_busy_timeout(result.db, 5000)
+  result.exec("PRAGMA journal_mode=WAL")
+  result.exec("PRAGMA synchronous=NORMAL")
+  result.exec("PRAGMA foreign_keys=ON")
+  var version = 0
+  for row in result.rows("PRAGMA user_version"):
+    version = sqlite3_column_int64(row, 0).int
+  if version > SchemaVersion:
+    raise newException(StateDbError, path & " was written by a newer pixerver2 (schema " &
+                       $version & ")")
+  if version < 1:
+    result.transaction:
+      result.exec("""
+        CREATE TABLE IF NOT EXISTS tenants (
+          id TEXT PRIMARY KEY,
+          token TEXT NOT NULL UNIQUE,
+          allowed_hosts TEXT NOT NULL DEFAULT '[]'
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS tenant_keys (
+          tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          value BLOB NOT NULL,
+          PRIMARY KEY (tenant_id, name)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS jobs (
+          id TEXT PRIMARY KEY,
+          tenant_id TEXT NOT NULL,
+          finished_at INTEGER,          -- unix ms; NULL while queued/running
+          record TEXT NOT NULL          -- public JSON view
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at);
+        PRAGMA user_version = 1;
+      """)
+
+proc close*(d: StateDb) =
+  if d != nil and d.db != nil:
+    discard sqlite3_close_v2(d.db)
+    d.db = nil
+
+# ---------------------------------------------------------------------------
+# Tenants
+
+proc saveTenant*(d: StateDb; id, token: string; allowedHosts: seq[string]) =
+  d.run("""INSERT INTO tenants(id, token, allowed_hosts) VALUES (?1, ?2, ?3)
+           ON CONFLICT(id) DO UPDATE SET token = ?2, allowed_hosts = ?3""",
+        v(id), v(token), v($(%allowedHosts)))
+
+proc deleteTenant*(d: StateDb; id: string) =
+  d.run("DELETE FROM tenants WHERE id = ?1", v(id))
+
+proc saveKey*(d: StateDb; tenantId, name, value: string) =
+  d.run("""INSERT INTO tenant_keys(tenant_id, name, value) VALUES (?1, ?2, ?3)
+           ON CONFLICT(tenant_id, name) DO UPDATE SET value = ?3""",
+        v(tenantId), v(name), v(value))
+
+proc deleteKey*(d: StateDb; tenantId, name: string) =
+  d.run("DELETE FROM tenant_keys WHERE tenant_id = ?1 AND name = ?2", v(tenantId), v(name))
+
+proc tenantCount*(d: StateDb): int =
+  for row in d.rows("SELECT count(*) FROM tenants"):
+    result = sqlite3_column_int64(row, 0).int
+
+proc loadTenantDocument*(d: StateDb): JsonNode =
+  ## Everything, in the shape `tenants.loadTenants` validates and loads.
+  var tenants = newJObject()
+  for row in d.rows("SELECT id, token, allowed_hosts FROM tenants ORDER BY id"):
+    var hosts = newJArray()
+    try:
+      hosts = parseJson(row.text(2))
+    except JsonParsingError:
+      discard
+    tenants[row.text(0)] = %*{"token": row.text(1), "allowedHosts": hosts, "keys": {}}
+  for row in d.rows("SELECT tenant_id, name, value FROM tenant_keys ORDER BY tenant_id, name"):
+    let id = row.text(0)
+    if tenants.hasKey(id):
+      tenants[id]["keys"][row.text(1)] = %row.text(2)
+  %*{"tenants": tenants}
+
+# ---------------------------------------------------------------------------
+# Jobs
+
+proc saveJob*(d: StateDb; id, tenantId: string; finishedAtMs: int64; record: string) =
+  ## `finishedAtMs` 0 means still queued or running.
+  d.run("""INSERT INTO jobs(id, tenant_id, finished_at, record) VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(id) DO UPDATE SET finished_at = ?3, record = ?4""",
+        v(id), v(tenantId), v(finishedAtMs), v(record))
+  if finishedAtMs == 0:
+    d.run("UPDATE jobs SET finished_at = NULL WHERE id = ?1", v(id))
+
+proc pruneJobs*(d: StateDb; finishedBeforeMs: int64) =
+  d.run("DELETE FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ?1",
+        v(finishedBeforeMs))
+
+iterator jobs*(d: StateDb): tuple[id, tenantId: string; finishedAtMs: int64; record: string] =
+  var found: seq[tuple[id, tenantId: string; finishedAtMs: int64; record: string]]
+  for row in d.rows("SELECT id, tenant_id, coalesce(finished_at, 0), record FROM jobs"):
+    found.add (row.text(0), row.text(1), sqlite3_column_int64(row, 2), row.text(3))
+  for j in found:
+    yield j

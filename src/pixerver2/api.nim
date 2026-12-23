@@ -15,7 +15,7 @@
 ##   PUT    /admin/v1/tenants/:tenant/keys/:key    {"value": string | JSON}
 ##   DELETE /admin/v1/tenants/:tenant/keys/:key
 
-import std/[asyncdispatch, asynchttpserver, json, os, strutils, tables]
+import std/[asyncdispatch, asynchttpserver, json, os, strutils, tables, options]
 
 import pixerver2/context
 import pixerver2/ids
@@ -23,6 +23,7 @@ import pixerver2/jobs
 import pixerver2/router
 import pixerver2/server
 import pixerver2/netpolicy
+import pixerver2/statedb
 import pixerver2/spec
 import pixerver2/storage
 import pixerver2/tenants
@@ -36,6 +37,7 @@ type
     dataDir*: string
     maxUploadBytes*: int
     allowPrivateNetworks*: bool
+    db*: StateDb ## durable copy of tenants and keys; nil keeps them in memory only
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
              maxUploadBytes = 100 * 1024 * 1024; allowPrivateNetworks = false): App =
@@ -156,6 +158,22 @@ proc mountApi*(s: Server; app: App) =
 
   # ---- admin API ------------------------------------------------------------
 
+  template persisted(ctx: Context; op: untyped): bool =
+    ## Runs `op` (with `db` bound) against the state database; answers 500
+    ## and yields false when that fails. PUTs are retried safely; deletes
+    ## are saved before the in-memory change is made.
+    var saved = true
+    if app.db != nil:
+      try:
+        let db {.inject.} = app.db
+        op
+      except StateDbError as e:
+        echo "pixerver2: could not save tenant state: ", e.msg
+        saved = false
+    if not saved:
+      await ctx.fail(Http500, "the change could not be saved; retry it")
+    saved
+
   let admin = s.router.group("/admin/v1", mws(adminAuth))
 
   admin.put("/tenants/:tenant") do (ctx: Context) {.async.}:
@@ -179,6 +197,8 @@ proc mountApi*(s: Server; app: App) =
       Tenant(id: id).setAllowedHosts(hosts)
       let created = app.tenants.upsertTenant(id, body["token"].getStr())
       app.tenants.getTenant(id).setAllowedHosts(hosts)
+      if not persisted(ctx, db.saveTenant(id, body["token"].getStr(), hosts)):
+        return
       await ctx.json(%*{"tenant": id, "created": created, "allowedHosts": hosts},
                      if created: Http201 else: Http200)
     except TenantError as e:
@@ -193,7 +213,13 @@ proc mountApi*(s: Server; app: App) =
                       "keys": tenant.keyCount()})
 
   admin.delete("/tenants/:tenant") do (ctx: Context) {.async.}:
-    if app.tenants.removeTenant(ctx.params.getOrDefault("tenant")):
+    let id = ctx.params.getOrDefault("tenant")
+    if app.tenants.getTenant(id) == nil:
+      await ctx.fail(Http404, "tenant not found")
+      return
+    if not persisted(ctx, db.deleteTenant(id)):
+      return
+    if app.tenants.removeTenant(id):
       await ctx.send(Http204, "")
     else:
       await ctx.fail(Http404, "tenant not found")
@@ -216,8 +242,11 @@ proc mountApi*(s: Server; app: App) =
       return
     let value = body["value"]
     try:
-      tenant.setKey(ctx.params.getOrDefault("key"),
-                    if value.kind == JString: value.getStr() else: $value)
+      let name = ctx.params.getOrDefault("key")
+      let text = if value.kind == JString: value.getStr() else: $value
+      tenant.setKey(name, text)
+      if not persisted(ctx, db.saveKey(tenant.id, name, text)):
+        return
       await ctx.send(Http204, "")
     except TenantError as e:
       await ctx.fail(Http400, e.msg)
@@ -227,7 +256,13 @@ proc mountApi*(s: Server; app: App) =
     if tenant == nil:
       await ctx.fail(Http404, "tenant not found")
       return
-    if tenant.deleteKey(ctx.params.getOrDefault("key")):
+    let name = ctx.params.getOrDefault("key")
+    if tenant.getKey(name).isNone:
+      await ctx.fail(Http404, "key not found")
+      return
+    if not persisted(ctx, db.deleteKey(tenant.id, name)):
+      return
+    if tenant.deleteKey(name):
       await ctx.send(Http204, "")
     else:
       await ctx.fail(Http404, "key not found")

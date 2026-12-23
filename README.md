@@ -37,7 +37,8 @@ PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 | `PIXERVER_PORT` | `8080` | listen port |
 | `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
 | `PIXERVER_ADMIN_TOKEN` | unset | enables `/admin/v1` (at least 24 characters) |
-| `PIXERVER_TENANTS_FILE` | unset | JSON file seeding tenants at startup |
+| `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys and job records; `off` keeps everything in memory |
+| `PIXERVER_TENANTS_FILE` | unset | JSON file that seeds an empty state database (or the in-memory store) |
 | `PIXERVER_WORKERS` | CPU count | processing threads |
 | `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
@@ -48,9 +49,17 @@ PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 `pixerver2 healthcheck` exits 0 when `/health` answers, which is useful in
 images without a shell. `pixerver2 version` prints the version.
 
-Tenants, keys and job state live **in memory**. Changes made through the
-admin API are lost on restart; use `PIXERVER_TENANTS_FILE` for a durable
-setup. Run a single replica, or route each tenant to a fixed replica.
+Tenants, keys and job records are kept in an SQLite database. It's the
+vendored SQLite, compiled into the binary; the file is created with mode
+0600 because it holds tokens and credentials.
+- Admin changes are written as they happen, one small WAL transaction each.
+- After a restart, finished jobs can still be polled until retention
+  expires.
+- Jobs that were queued or running, and callbacks not yet delivered, are
+  reported as failed with an explanation. Uploads are never stored.
+
+The in-memory copy serves requests, so run a single replica per database,
+or route each tenant to a fixed replica.
 
 ## Tenants and keys
 

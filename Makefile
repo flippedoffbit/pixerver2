@@ -8,7 +8,7 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl clean-codecs release static image
+.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl sqlite clean-codecs release static image
 
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
@@ -22,7 +22,7 @@ NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERS
 NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
 	--passL:-Wl,-z,stack-size=8388608
 
-codecs: webp avif jxl heif jpeg png openssl curl
+codecs: webp avif jxl heif jpeg png openssl curl sqlite
 	@echo "All codec static builds completed."
 
 webp:
@@ -275,6 +275,22 @@ curl: libssh2
 		-DCURL_DISABLE_COOKIES=ON
 	$(CMAKE) --build "$(BUILD)/curl" --config "$(BUILD_TYPE)"
 	$(CMAKE) --install "$(BUILD)/curl" --config "$(BUILD_TYPE)"
+
+# SQLite (tenant and job state). The amalgamation is generated from the
+# canonical sources with SQLite's bundled jimsh, so no Tcl is needed.
+SQLITE_CFLAGS := -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
+	-DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 \
+	-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS \
+	-DSQLITE_USE_ALLOCA -DHAVE_USLEEP=1
+
+sqlite:
+	@echo "==> Building SQLite"
+	mkdir -p "$(BUILD)/sqlite" "$(BUILD)/sqlite-prefix/include" "$(BUILD)/sqlite-prefix/lib"
+	cd "$(BUILD)/sqlite" && "$(VENDOR)/sqlite/configure" --disable-tcl --disable-shared >/dev/null
+	$(MAKE) -C "$(BUILD)/sqlite" sqlite3.c
+	$(CC) $(SQLITE_CFLAGS) -c "$(BUILD)/sqlite/sqlite3.c" -o "$(BUILD)/sqlite/sqlite3.o"
+	$(AR) rcs "$(BUILD)/sqlite-prefix/lib/libsqlite3.a" "$(BUILD)/sqlite/sqlite3.o"
+	cp "$(BUILD)/sqlite/sqlite3.h" "$(BUILD)/sqlite-prefix/include/"
 
 release:
 	$(NIM) c $(NIMFLAGS_RELEASE) -o:build/pixerver2 src/pixerver2.nim

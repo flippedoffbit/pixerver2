@@ -10,13 +10,14 @@
 ## (with the tenant's callback bearer token) by a small pool of callback
 ## threads, retried with backoff.
 
-import std/[asyncdispatch, atomics, json, os, tables, times]
+import std/[asyncdispatch, atomics, json, os, strutils, tables, times]
 
 import pixerver2/curl
 import pixerver2/httpout
 import pixerver2/netpolicy
 import pixerver2/pipeline
 import pixerver2/spec
+import pixerver2/statedb
 
 type
   QueueFullError* = object of CatchableError
@@ -44,6 +45,7 @@ type
     callbackStatus*: CallbackStatus
     callbackAttempts*: int
     callbackError*: string
+    stored: JsonNode ## restored from the state database after a restart
 
   WorkItem = object
     plan: JobPlan
@@ -82,6 +84,7 @@ type
     callbackDelaysMs*: seq[int] ## waits before each retry
     callbackTimeoutMs*: int
     allowPrivateNetworks*: bool ## let callbacks reach private addresses
+    db*: StateDb ## when set, job records are saved for polling across restarts
 
 const CallbackThreads = 4
 
@@ -140,6 +143,11 @@ proc toJson(o: OutputReport): JsonNode =
 
 proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
   ## Public view of a job. Never includes resolved keys or credentials.
+  if rec.stored != nil:
+    result = rec.stored.copy()
+    if not includeCallback and result.hasKey("callback"):
+      result.delete("callback")
+    return
   result = %*{
     "jobId": rec.id,
     "status": $rec.status,
@@ -234,6 +242,59 @@ proc queueCallback(m: JobManager; rec: JobRecord) =
     timeoutMs: m.callbackTimeoutMs, allowPrivate: m.allowPrivateNetworks))
 
 # ---------------------------------------------------------------------------
+# Persistence
+
+proc toUnixMs(t: Time): int64 =
+  if t == Time(): 0'i64 else: t.toUnix() * 1000 + t.nanosecond div 1_000_000
+
+proc persist(m: JobManager; rec: JobRecord) =
+  if m.db == nil:
+    return
+  try:
+    m.db.saveJob(rec.id, rec.tenantId, rec.finishedAt.toUnixMs(), $rec.toJson())
+  except StateDbError as e:
+    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+
+proc restoreJobs*(m: JobManager): int =
+  ## Loads saved job records so they can still be polled. Jobs that were
+  ## queued or running when the service stopped are marked failed, and
+  ## callbacks still pending are marked failed too (they are not resent).
+  if m.db == nil:
+    return
+  let cutoff = (getTime() - m.retention).toUnixMs()
+  m.db.pruneJobs(cutoff)
+  for (id, tenantId, finishedAtMs, record) in m.db.jobs():
+    var view: JsonNode
+    try:
+      view = parseJson(record)
+    except JsonParsingError:
+      continue
+    var finished = finishedAtMs
+    var changed = false
+    if finished == 0:
+      finished = getTime().toUnixMs()
+      view["status"] = %"failed"
+      view["error"] = %"the service restarted before this job finished; submit it again"
+      view["finishedAt"] = %getTime().utc.format("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'")
+      changed = true
+    if view.hasKey("callback") and view["callback"]{"status"}.getStr() == "pending":
+      view["callback"]["status"] = %"failed"
+      view["callback"]["error"] = %"the service restarted before the callback was delivered"
+      changed = true
+    var status = statusFailed
+    try: status = parseEnum[JobStatus](view{"status"}.getStr())
+    except ValueError: discard
+    let rec = JobRecord(id: id, tenantId: tenantId, stored: view, status: status,
+                        finishedAt: fromUnix(finished div 1000) +
+                                    initDuration(milliseconds = finished mod 1000),
+                        callbackStatus: callbackNone)
+    m.jobs[id] = rec
+    if changed:
+      try: m.db.saveJob(id, tenantId, finished, $view)
+      except StateDbError: discard
+    inc result
+
+# ---------------------------------------------------------------------------
 # Manager
 
 proc handle(m: JobManager; event: WorkEvent) =
@@ -255,12 +316,14 @@ proc handle(m: JobManager; event: WorkEvent) =
       of outcomeFailed: statusFailed
     if rec.callback.url.len > 0:
       m.queueCallback(rec)
+    m.persist(rec)
   of eventCallbackAttempt:
     rec.callbackAttempts = event.attempts
   of eventCallbackDone:
     rec.callbackAttempts = event.attempts
     rec.callbackError = event.error
     rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
+    m.persist(rec)
 
 proc pump(m: JobManager) {.async.} =
   while m.running:
@@ -280,6 +343,9 @@ proc prune(m: JobManager) =
       expired.add id
   for id in expired:
     m.jobs.del(id)
+  if m.db != nil and expired.len > 0:
+    try: m.db.pruneJobs(cutoff.toUnixMs())
+    except StateDbError as e: echo "pixerver2: could not prune jobs: ", e.msg
 
 proc newJobManager*(workers: int; retention = initDuration(hours = 24);
                     maxPending = 1000): JobManager =
@@ -319,6 +385,7 @@ proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
     buffer = allocShared(data.len)
     copyMem(buffer, unsafeAddr data[0], data.len)
   m.jobs[result.id] = result
+  m.persist(result)
   inc m.pending
   workQueue.send(WorkItem(plan: plan, data: buffer, len: data.len))
 
