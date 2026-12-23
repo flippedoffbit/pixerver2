@@ -98,10 +98,14 @@ proc encodePng*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   finally:
     pngFree(outData)
 
-let pngCodec* = ImageCodecBinding(
-  codec: codecPng,
-  canonicalType: imageTypePng,
-  canonicalMime: mimeImagePng,
+proc sniffPng(data: openArray[uint8]): bool =
+  hasBytes(data, 0, [0x89'u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+const pngCodec* = CodecDef(
+  name: "png",
+  mimes: @["image/png", "image/x-png"],
+  sniff: sniffPng,
   decode: decodePng,
-  encode: encodePng
+  encode: encodePng,
+  encodes: {rgba16}
 )

@@ -47,57 +47,6 @@ type
     succeeded*, failed*: int
     processingMs*: int
 
-proc extensionFor*(codec: ImageCodec): string =
-  case codec
-  of codecJpeg: "jpg"
-  of codecPng: "png"
-  of codecWebp: "webp"
-  of codecAvif: "avif"
-  of codecJxl: "jxl"
-  of codecHeif: "heic"
-
-proc decodeWith(codec: ImageCodec; data: openArray[uint8]): RawImage =
-  case codec
-  of codecJpeg: decodeJpeg(data)
-  of codecPng: decodePng(data)
-  of codecWebp: decodeWebp(data)
-  of codecAvif: decodeAvif(data)
-  of codecJxl: decodeJxl(data)
-  of codecHeif: decodeHeif(data)
-
-proc encodeWith(codec: ImageCodec; image: RawImage; settings: JsonNode): seq[uint8] =
-  case codec
-  of codecJpeg: encodeJpeg(image, settings)
-  of codecPng: encodePng(image, settings)
-  of codecWebp: encodeWebp(image, settings)
-  of codecAvif: encodeAvif(image, settings)
-  of codecJxl: encodeJxl(image, settings)
-  of codecHeif: encodeHeif(image, settings)
-
-proc toRgba8(image: RawImage): RawImage =
-  ## Narrows rgba16 to rgba8 for encoders that only take 8-bit input.
-  if image.format == rgba8:
-    return image
-  if image.format != rgba16:
-    raise newException(ValueError, "cannot convert " & $image.format & " to rgba8")
-  result = initRawImage(image.width, image.height, rgba8)
-  result.iccProfile = image.iccProfile
-  result.transfer = image.transfer
-  result.primaries = image.primaries
-  result.alphaMode = image.alphaMode
-  result.orientation = image.orientation
-  for y in 0 ..< image.height:
-    let src = image.rowOffset(y)
-    let dst = result.rowOffset(y)
-    for i in 0 ..< image.width * 4:
-      let p = cast[ptr uint16](unsafeAddr image.data[src + i * 2])
-      result.data[dst + i] = uint8((p[].int * 255 + 32767) div 65535)
-
-proc prepareForCodec(codec: ImageCodec; image: RawImage): RawImage =
-  case codec
-  of codecJpeg, codecWebp: toRgba8(image)
-  else: image
-
 proc parseSettings(text, what: string): JsonNode =
   try:
     result = parseJson(text)
@@ -127,7 +76,7 @@ proc loadWatermark(s: JsonNode): Watermark =
   let codec = sniffCodec(raw.toOpenArrayByte(0, raw.high))
   if codec.isNone:
     raise newException(ValueError, "watermark image format is not recognized")
-  result.image = applyOrientation(decodeWith(codec.get, raw.toOpenArrayByte(0, raw.high)))
+  result.image = applyOrientation(decode(codec.get, raw.toOpenArrayByte(0, raw.high)))
 
   proc num(key: string; default: float): float =
     if not s.hasKey(key): return default
@@ -239,11 +188,11 @@ proc decodeSource*(data: openArray[uint8]; hint = ""): tuple[image: RawImage, co
   result.codec = codec.get
   var image: RawImage
   try:
-    image = decodeWith(codec.get, data)
+    image = decode(codec.get, data)
   except CatchableError as e:
     raise newException(ValueError, "could not decode " & codecName(codec.get) & " input: " & e.msg)
   result.source = SourceReport(codec: codecName(codec.get),
-                               mime: mimeString(canonicalMime(codec.get)),
+                               mime: codecMime(codec.get),
                                width: image.width, height: image.height,
                                bytes: data.len, orientation: ord(image.orientation))
   result.image = applyOrientation(image)
@@ -259,7 +208,7 @@ proc render*(prepared: PreparedOutput; codec: ImageCodec;
                           res.enlarge)
   for mark in prepared.marks:
     sized = draw(sized, mark)
-  (encodeWith(codec, prepareForCodec(codec, sized), prepared.settings),
+  (encode(codec, sized, prepared.settings),
    sized.width, sized.height)
 
 proc finish(report: var JobReport; started: MonoTime) =
@@ -308,7 +257,7 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
                 extensionFor(output.codec)
       var rep = OutputReport(job: output.name, codec: codecName(output.codec),
                              resolution: res.name,
-                             mime: mimeString(canonicalMime(output.codec)),
+                             mime: codecMime(output.codec),
                              error: jobError)
       if rep.error.len == 0:
         try:

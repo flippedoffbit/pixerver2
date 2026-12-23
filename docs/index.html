@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pixerver2 build command generator</title>
+<meta name="description" content="Pick your options and copy the exact commands to build and run pixerver2.">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f8fafc; --panel: #fff; --line: #dbe2ea; --text: #0f172a; --soft: #526075;
+  --accent: #c2410c; --accent-soft: #fff1e7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b1120; --panel: #131c2e; --line: #2a374d; --text: #f1f5f9; --soft: #9fb0c6;
+    --accent: #fb923c; --accent-soft: #2b1d14;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.5;
+  font: 16px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
+header img { width: 100%; display: block; }
+h1 { font-size: 28px; margin: 28px 0 4px; letter-spacing: -.02em; }
+.lead { margin: 0 0 28px; color: var(--soft); }
+.columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 32px; align-items: start; }
+fieldset { border: 0; padding: 0; margin: 0 0 26px; min-width: 0; }
+legend { font-weight: 650; padding: 0; margin-bottom: 10px; }
+.choices { display: grid; gap: 8px; }
+.choices.row { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.choice { display: flex; gap: 10px; align-items: flex-start; padding: 11px 13px; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.choice:hover { border-color: var(--soft); }
+.choice:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.choice:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.choice input { margin: 5px 0 0; accent-color: var(--accent); flex: none; }
+.choice small, .field small { display: block; color: var(--soft); font-size: 14px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+.field > span { display: block; font-size: 15px; margin-bottom: 4px; }
+.field input { width: 100%; font: inherit; color: inherit; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.field input[aria-invalid=true] { border-color: #dc2626; }
+.field .error { color: #dc2626; }
+@media (prefers-color-scheme: dark) { .field .error { color: #fca5a5; } }
+.output { position: sticky; top: 20px; background: #0f172a; color: #e2e8f0; border: 1px solid #2a374d;
+  border-radius: 14px; overflow: hidden; }
+.step + .step { border-top: 1px solid #26334a; }
+.step-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 12px 0 18px; }
+.step h2 { font-size: 15px; margin: 0; color: #fdba74; }
+.step p { margin: 2px 18px 0; font-size: 14px; color: #a3b3c9; }
+pre { margin: 0; padding: 8px 18px 16px; overflow-x: auto; font: 14px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+button { font: inherit; font-size: 14px; color: #e2e8f0; background: #1e293b; border: 1px solid #3b4a63;
+  border-radius: 7px; padding: 4px 12px; cursor: pointer; }
+button:hover { background: #2a374d; }
+button:focus-visible { outline: 2px solid #fb923c; outline-offset: 2px; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 18px; border-top: 1px solid #26334a; }
+.bar .main { background: #f97316; border-color: #f97316; color: #1c0f05; font-weight: 650; }
+.bar .main:hover { background: #fb923c; }
+footer { margin-top: 36px; color: var(--soft); }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
+@media (max-width: 820px) { .columns { grid-template-columns: minmax(0, 1fr); } .output { position: static; } }
+</style>
+</head>
+<body>
+<main>
+<header><img src="assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary"></header>
+<h1>Build command generator</h1>
+<p class="lead">Pick your options and copy the exact commands. Nothing leaves this page.</p>
+
+<div class="columns">
+<form id="options" autocomplete="off">
+  <fieldset>
+    <legend>What do you want?</legend>
+    <div class="choices">
+      <label class="choice"><input type="radio" name="goal" value="binary" checked><span>Program for this computer<small>The service and the command line converter, on macOS or Linux</small></span></label>
+      <label class="choice"><input type="radio" name="goal" value="image"><span>Container image<small>About 30 MB. Only needs Docker and Git on this computer</small></span></label>
+      <label class="choice"><input type="radio" name="goal" value="static"><span>Static Linux program<small>One file for any Linux with the same type of processor. Built on Alpine Linux</small></span></label>
+    </div>
+  </fieldset>
+
+  <fieldset data-for="binary">
+    <legend>Your system</legend>
+    <div class="choices row">
+      <label class="choice"><input type="radio" name="os" value="macos" checked><span>macOS</span></label>
+      <label class="choice"><input type="radio" name="os" value="debian"><span>Debian, Ubuntu</span></label>
+      <label class="choice"><input type="radio" name="os" value="fedora"><span>Fedora</span></label>
+      <label class="choice"><input type="radio" name="os" value="alpine"><span>Alpine</span></label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Options</legend>
+    <div class="choices">
+      <label class="choice"><input type="checkbox" name="clone" checked><span>I don't have the source yet<small>Adds the steps to install tools and clone</small></span></label>
+      <label class="choice"><input type="checkbox" name="heic" checked><span>Read HEIC (iPhone photos)<small>Adds LGPL libraries and a patented codec; matters if you distribute the build</small></span></label>
+      <label class="choice" data-for="binary static"><input type="checkbox" name="test"><span>Run the tests</span></label>
+      <label class="choice" data-for="binary static"><input type="checkbox" name="force"><span>Rebuild all libraries<small>Even those that are up to date</small></span></label>
+      <label class="choice" data-for="binary static"><input type="checkbox" name="verbose"><span>Show full build output</span></label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Details</legend>
+    <div class="fields">
+      <label class="field"><span>Parallel jobs</span><input name="jobs" inputmode="numeric" placeholder="all cores"><small>Use 2 to 4 on small or shared machines</small></label>
+      <label class="field" data-for="image"><span>Image name</span><input name="image" placeholder="pixerver2:latest" spellcheck="false"></label>
+      <label class="field"><span>Port</span><input name="port" inputmode="numeric" placeholder="8080"></label>
+      <label class="field"><span>Largest upload, MB</span><input name="upload" inputmode="numeric" placeholder="100"></label>
+    </div>
+  </fieldset>
+</form>
+
+<section class="output" aria-label="Commands">
+  <div id="steps"></div>
+  <div class="bar">
+    <button type="button" class="main" id="copy-all">Copy all</button>
+    <button type="button" id="share">Copy link to these options</button>
+    <button type="button" id="reset">Reset</button>
+  </div>
+</section>
+</div>
+
+<footer>
+  More in the guides:
+  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md">building</a>,
+  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/configuration.md">configuration</a> and
+  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/adding-a-format.md">adding a format</a>.
+</footer>
+<p id="status" role="status" style="position:absolute;clip-path:inset(50%)"></p>
+</main>
+
+<script>
+"use strict";
+const DEFAULTS = { goal: "binary", os: "macos", clone: true, heic: true, test: false,
+  force: false, verbose: false, jobs: "", image: "", port: "", upload: "" };
+
+const TOOLS = {
+  macos: "xcode-select --install\nbrew install cmake",
+  debian: "sudo apt-get install git build-essential cmake perl nasm",
+  fedora: "sudo dnf install git gcc gcc-c++ make cmake perl nasm",
+  alpine: "apk add git build-base cmake perl nasm linux-headers",
+};
+
+const whole = (low, high) => v => /^[0-9]+$/.test(v) && +v >= low && +v <= high
+  ? "" : "A whole number from " + low + " to " + high;
+const CHECKS = {
+  jobs: whole(1, 1024),
+  port: whole(1, 65535),
+  upload: whole(1, 100000),
+  // Also what keeps the name safe to paste into a shell.
+  image: v => /^[a-z0-9]+([._:\/-]+[A-Za-z0-9_]+)*$/.test(v) ? "" : "For example registry.example.com/pixerver2:1.0",
+};
+const problem = (name, value) => value === "" ? "" : CHECKS[name](value);
+
+/* Options in, steps out: [{title, note, code}]. Invalid fields count as empty. */
+function buildSteps(options) {
+  const o = { ...options };
+  for (const name in CHECKS) if (problem(name, o[name])) o[name] = "";
+  const image = o.goal === "image";
+  const steps = [];
+
+  if (o.clone) {
+    if (image) {
+      steps.push({ title: "Get the source", note: "Needs Git and Docker.", code: clone });
+    } else {
+      const os = o.goal === "static" ? "alpine" : o.os;
+      steps.push({ title: "Install the tools", code: TOOLS[os] +
+        "\n# and Nim 2.2.10 or newer: https://nim-lang.org/install.html" });
+      steps.push({ title: "Get the source", code: clone });
+    }
+  }
+
+  const heicFlag = o.heic ? [] : ["--no-heic"];
+  const speed = o.jobs ? ["-j " + o.jobs] : [];
+  if (!image && o.verbose) speed.push("-v");
+  const line = (...words) => ["./build.sh", ...words].join(" ").trim();
+  const setup = line(...heicFlag, "setup");
+  const force = o.force ? ["--force"] : [];
+
+  if (image) {
+    steps.push({ title: "Build the image", note: "10 to 20 minutes the first time.",
+      code: setup + "\n" + (o.image ? "IMAGE=" + o.image + " " : "") +
+        // Unlike the other commands, "image" leaves HEIC out by default.
+        line(...speed, ...(o.heic ? ["--heic"] : []), "image") });
+  } else if (o.goal === "static") {
+    steps.push({ title: "Build", note: "A few minutes the first time.",
+      code: [setup, line(...speed, ...heicFlag, ...force, "deps"), line(...heicFlag, "static")].join("\n") });
+  } else {
+    steps.push({ title: "Build", note: "A few minutes the first time.", code: line(...speed, ...heicFlag, ...force) });
+  }
+  if (o.test && !image) steps.push({ title: "Test", code: line(...heicFlag, "test") });
+
+  const token = "export PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24)\n";
+  if (image) {
+    steps.push({ title: "Run the service", code: token + [
+      "docker run -p " + (o.port || "8080") + ":8080",
+      "-e PIXERVER_ADMIN_TOKEN",
+      ...(o.upload ? ["-e PIXERVER_MAX_UPLOAD_MB=" + o.upload] : []),
+      "-v pixerver-data:/data",
+      o.image || "pixerver2",
+    ].join(" \\\n  ") });
+  } else {
+    steps.push({ title: "Run the service", code: token +
+      (o.port ? "PIXERVER_PORT=" + o.port + " " : "") +
+      (o.upload ? "PIXERVER_MAX_UPLOAD_MB=" + o.upload + " " : "") + "build/pixerver2" });
+    steps.push({ title: "Or convert a file", code: "build/pixerver2 convert photo.jpg photo.avif --width 1600" });
+  }
+  return steps;
+}
+const clone = "git clone https://github.com/flippedoffbit/pixerver2\ncd pixerver2";
+
+/* ---- page ---- */
+const form = document.getElementById("options");
+const statusLine = document.getElementById("status");
+
+function read() {
+  const o = {};
+  for (const [name, value] of Object.entries(DEFAULTS)) {
+    const field = form.elements[name];
+    o[name] = typeof value === "boolean" ? field.checked : field.value.trim();
+  }
+  return o;
+}
+
+function fill(o) {
+  for (const [name, value] of Object.entries(o)) {
+    if (typeof value === "boolean") form.elements[name].checked = value;
+    else form.elements[name].value = value;
+  }
+}
+
+function fromLink() {
+  const o = { ...DEFAULTS };
+  for (const [name, value] of new URLSearchParams(location.hash.slice(1))) {
+    if (!Object.hasOwn(DEFAULTS, name)) continue;
+    if (typeof DEFAULTS[name] === "boolean") o[name] = value === "1";
+    else if (form.elements[name] instanceof RadioNodeList) {
+      if ([...form.elements[name]].some(r => r.value === value)) o[name] = value;
+    } else o[name] = value;
+  }
+  return o;
+}
+
+function toLink(o) {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(o)) {
+    if (value !== DEFAULTS[name]) params.set(name, value === true ? "1" : value === false ? "0" : value);
+  }
+  const hash = params.toString();
+  return location.href.split("#")[0] + (hash ? "#" + hash : "");
+}
+
+async function copy(text, button) {
+  let ok = true;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch { // e.g. opened from disk in some browsers
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    ok = document.execCommand("copy");
+    area.remove();
+    button.focus();
+  }
+  const label = button.dataset.label ??= button.textContent;
+  button.textContent = statusLine.textContent = ok ? "Copied" : "Select and copy by hand";
+  clearTimeout(button.timer);
+  button.timer = setTimeout(() => { button.textContent = label; statusLine.textContent = ""; }, 1600);
+}
+
+function element(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function show() {
+  const o = read();
+  for (const node of form.querySelectorAll("[data-for]")) {
+    node.hidden = !node.dataset.for.split(" ").includes(o.goal);
+  }
+  for (const name in CHECKS) {
+    const input = form.elements[name], message = problem(name, o[name]);
+    input.setAttribute("aria-invalid", message !== "");
+    let error = input.parentNode.querySelector(".error");
+    if (message && !error) input.parentNode.append(error = element("small", { className: "error" }));
+    if (error) error.textContent = message;
+  }
+  document.getElementById("steps").replaceChildren(...buildSteps(o).map((step, i) => {
+    const button = element("button", { type: "button", textContent: "Copy", ariaLabel: "Copy: " + step.title });
+    button.onclick = () => copy(step.code, button);
+    return element("div", { className: "step" },
+      element("div", { className: "step-head" },
+        element("h2", { textContent: i + 1 + ". " + step.title }), button),
+      ...(step.note ? [element("p", { textContent: step.note })] : []),
+      element("pre", { tabIndex: 0 }, element("code", { textContent: step.code })));
+  }));
+  history.replaceState(null, "", toLink(o));
+}
+
+form.addEventListener("input", event => {
+  // The usual choice differs: people build for themselves, but publish images.
+  if (event.target.name === "goal") form.elements.heic.checked = event.target.value !== "image";
+  show();
+});
+form.addEventListener("submit", event => event.preventDefault());
+document.getElementById("copy-all").onclick = event =>
+  copy(buildSteps(read()).map(s => "# " + s.title + "\n" + s.code).join("\n\n") + "\n", event.currentTarget);
+document.getElementById("share").onclick = event => copy(toLink(read()), event.currentTarget);
+document.getElementById("reset").onclick = () => { fill(DEFAULTS); show(); };
+addEventListener("hashchange", () => { fill(fromLink()); show(); });
+fill(fromLink());
+show();
+</script>
+</body>
+</html>

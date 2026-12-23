@@ -4,6 +4,7 @@
 **/nimcache
 build
 data
+docs
 examples
 tests
 /pixerver2

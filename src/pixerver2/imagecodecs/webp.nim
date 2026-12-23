@@ -72,10 +72,13 @@ proc decodeWebp*(data: openArray[uint8]): RawImage =
   finally:
     WebPFree(decoded)
 
-let webpCodec* = ImageCodecBinding(
-  codec: codecWebp,
-  canonicalType: imageTypeWebp,
-  canonicalMime: mimeImageWebp,
+proc sniffWebp(data: openArray[uint8]): bool =
+  hasAscii(data, 0, "RIFF") and hasAscii(data, 8, "WEBP")
+
+const webpCodec* = CodecDef(
+  name: "webp",
+  mimes: @["image/webp"],
+  sniff: sniffWebp,
   decode: decodeWebp,
   encode: encodeWebp
 )

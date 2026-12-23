@@ -21,6 +21,7 @@
 ##
 ##   pixerver2 [serve]       run the service
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
+##   pixerver2 formats       list the image formats of this build
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
 ##                           (for container images without a shell or curl)
 ##   pixerver2 version       print the version
@@ -44,6 +45,7 @@ import pixerver2/tenants
 const Usage = """
 usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
        pixerver2 convert IN OUT...    convert image files (--help lists the options)
+       pixerver2 formats              list the image formats this build reads and writes
        pixerver2 healthcheck          exit 0 when the local service is healthy
        pixerver2 version
 """
@@ -81,6 +83,9 @@ proc runService*() =
       quit(healthcheck())
     of "convert":
       quit(runConvert(commandLineParams()[1 .. ^1]))
+    of "formats":
+      printFormats()
+      quit(0)
     of "serve":
       discard
     of "help", "--help", "-h":

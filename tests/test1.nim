@@ -459,8 +459,8 @@ suite "image codec raw round trips":
     check parseCodec(".png") == codecPng
     check codecFromMime("image/jpeg; charset=binary") == codecJpeg
     check codecFromMime("image/png") == codecPng
-    check mimeString(canonicalMime(codecJpeg)) == "image/jpeg"
-    check typeString(canonicalType(codecPng)) == "png"
+    check codecMime(codecJpeg) == "image/jpeg"
+    check codecName(codecPng) == "png"
 
   test "HEIF encode remains intentionally unsupported":
     expect UnsupportedCodecError:

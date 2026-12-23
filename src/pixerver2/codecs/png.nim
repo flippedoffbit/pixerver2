@@ -6,7 +6,7 @@
 ## link flags and a couple of setjmp-free helpers.
 ##
 ## The default link path points at the vendored static install prefix
-## populated by `make png` (or `make codecs`), which also holds zlib:
+## populated by `./build.sh deps`, which also holds zlib:
 ##
 ##   build/vendor/png-prefix/include
 ##   build/vendor/png-prefix/lib

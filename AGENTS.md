@@ -1,73 +1,85 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository.
+Guidance for coding agents and people working in this repository.
 
-## Project Overview
+## What this is
 
-`pixerver2` is a Nim web server/router package. The public entry point is
-`src/pixerver2.nim`, which re-exports the package modules and starts the image
-service (`pixerver2/service`) under `when isMainModule`. The router/middleware
-demo lives in `examples/demo.nim`.
+`pixerver2` is a multi-tenant image conversion service and command line
+converter in Nim, shipped as one static binary. Its main promise is that
+anyone can add a codec or file type as a folder in `extensions/`.
 
-Core modules live in `src/pixerver2/`:
+Read next, depending on the task:
 
-- `server.nim`: HTTP reader (limits, timeouts), connections and dispatch; bodies
-  are read after the middlewares, right before the route handler
-- `router.nim`: route registration, groups, params, middleware chaining
-- `context.nim`: request/response helpers, body/form parsing, context values
-- `multipart.nim`: multipart parser and upload support
-- `types.nim`: shared types and exceptions
-- `cli.nim`: the `convert` subcommand, on the same `pipeline` steps as jobs
-- service layer: `service`, `api`, `tenants`, `spec`, `jobs`, `pipeline`,
-  `storage` + `backends/`, `netpolicy`, `httpout`, `crypto` (see README.md)
+- a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
+- how the parts fit together: `docs/architecture.md`
+- the build: `docs/building.md`
 
-Tests live in `tests/`.
+## Commands
 
-## Build And Test
+```sh
+./build.sh doctor          # what is missing, in words
+./build.sh                 # fetch, build libraries, build build/pixerver2
+./build.sh deps            # native libraries only; quick when up to date
+./build.sh release         # the binary only
+./build.sh test codecs     # one suite: tests/test_codecs.nim
+./build.sh test            # everything; needed before finishing a change
+./build.sh new NAME        # start a format
+./build.sh notices         # after changing vendor/ or a library in extensions/
+```
 
-Use the project-local commands where possible:
+The first library build takes minutes; let it finish. Use `./build.sh test`
+rather than `nim c -r`, which can miss a newly added format.
 
-- `nimble test` to run the test suite
-- `nimble build` to build the package binary
-- `nim c -r --path:src src/pixerver2.nim` to run the service locally
-- `make codecs` to build the vendored static native libraries (image codecs,
-  OpenSSL, libcurl/libssh2 and SQLite); all builds, including `nimble test`,
-  link them
-- `make release` for an optimized local binary, `make static` for a fully static
-  Linux (musl) binary, `make image` to build the scratch container image
-- `HEIC=0` on any make target leaves out libheif/libde265 (Nim define
-  `pixerverNoHeic`); the container image is built that way by default
-- `make notices` regenerates `THIRD_PARTY_NOTICES.txt`; run it after adding or
-  updating anything in `vendor/`
-- `config.nims` enables HTTPS by statically linking the vendored OpenSSL
+## Task: add a format
 
-The `vendor/` and `build/` directories can be large or generated. Avoid editing
-vendored sources or generated build outputs unless the task explicitly requires
-that.
+1. `./build.sh new NAME`. Do not start from an empty file.
+2. Edit only `extensions/NAME/`. Nothing has to be registered. If you find
+   yourself changing `src/` to support one format, stop: the contract in
+   `docs/adding-a-format.md` probably covers it.
+3. Import only `pixerver2/codecapi` and the standard library.
+4. In `decode`, check every length before reading, call
+   `checkDecodeDimensions` before allocating, and raise `CodecError`. An index
+   out of range is a `Defect` and ends a worker thread.
+5. In `encode`, go through `image.rowOffset(y)`; rows can be padded.
+6. C libraries: a static build described in `extensions/NAME/build.sh`, with
+   `licenses` set. Never a system library.
+7. `./build.sh test codecs` must pass. Do not loosen `tests/test_codecs.nim`
+   to get there.
+8. Compare with an independent program in both directions, for example
+   ImageMagick or ffmpeg. If none is available, say that this was not done.
+9. Say in the format's module comment what it cannot store, such as color
+   profiles or transparency.
 
-## Coding Notes
+## Rules for the code
 
-- Keep Nim code idiomatic and compatible with the version declared in
-  `pixerver2.nimble` (`nim >= 2.2.10`).
-- Preserve the async style used by handlers and middleware:
-  `proc ... {.async, gcsafe.}` where existing APIs require it.
-- Context values are stored as `RootRef`; values intended for typed retrieval
-  should be `ref object of RootObj`.
-- Prefer existing helpers on `Context` for responses and request access
-  (`json`, `text`, `html`, `badRequest`, `tooLarge`, `header`, `query`,
-  `field`, `file`, and related helpers).
-- Keep route and middleware behavior aligned with the demo in
-  `examples/demo.nim`; it doubles as a usage example.
-- For parser changes, add focused tests in `tests/test1.nim` or split tests only
-  when a new file improves clarity.
-- Service behavior is covered in-process by `tests/test_service.nim` and
-  against the real binary by `tests/test_daemon.nim`; shared fakes live in
+- Nim 2.2.10 or newer. Handlers and middleware are
+  `proc ... {.async, gcsafe.}`.
+- Use the `Context` helpers for requests and responses (`json`, `text`,
+  `badRequest`, `tooLarge`, `header`, `query`, `field`, `file`). Values stored
+  in a context are `ref object of RootObj`.
+- Code outside `imagecodecs/` must not name a particular format. Ask the
+  registry (`canEncode`, `codecMime`, `outputNames`).
+- Native libraries are git submodules, built statically by a recipe in
+  `scripts/deps/`. Do not edit anything in `vendor/`, and do not add a
+  dependency on a system library: the container image is empty.
+- `build.sh` and the recipes are POSIX sh. They run in dash, in BusyBox and in
+  the macOS shell.
+- Outbound connections go through `httpout` or `curl`, which enforce the
+  network policy.
+- Keep `examples/demo.nim` working; it documents the router.
+
+## Tests
+
+- HTTP parsing: `tests/test1.nim` and `tests/test_server.nim`.
+- Service behavior: `tests/test_service.nim` (in-process) and
+  `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.
+- Run the closest suite first, then everything. Report failures as they are.
 
-## Repository Hygiene
+## Repository hygiene
 
-- Do not commit generated binaries or build artifacts from `build/` or the root
-  `pixerver2` binary unless explicitly requested.
-- Do not run destructive cleanup commands without confirming intent.
-- Before finishing a behavior change, run the narrow relevant tests first, then
-  `nimble test` when feasible.
+- Do not commit anything from `build/`, or binaries.
+- Do not run destructive cleanup commands without asking.
+- Documentation lives in `docs/`. Change it together with the behavior.
+- `docs/index.html` generates build commands. Update it when an option of
+  `build.sh` changes; it must stay one file without dependencies.

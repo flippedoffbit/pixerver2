@@ -1,0 +1,31 @@
+# Storage backends
+
+The backend kind is the part of the name before `:`. Each backend reads
+its config and credentials from the keys it names.
+
+| Kind | Config | Credentials |
+|---|---|---|
+| `directory` | `{"path": "sub/dir"}` under `$PIXERVER_DATA_DIR/tenants/<tenant>/` | none |
+| `http` | `{"url": "https://host/base/" or ".../{key}", "method": "PUT"/"POST", "headers": {}}` | bearer token string, `{"bearer"}`, `{"basic": {"username", "password"}}` or `{"header", "value"}` |
+| `s3` | `{"bucket", "region", "endpoint"?, "pathStyle"?, "prefix"?, "acl"?, "cacheControl"?, "storageClass"?, "publicBaseUrl"?}` | `{"accessKeyId", "secretAccessKey", "sessionToken"?}` |
+| `gcs` | same as s3; the endpoint defaults to `storage.googleapis.com` | GCS HMAC key, same shape |
+| `azure` | `{"account", "container", "endpoint"?, "prefix"?, "cacheControl"?, "publicBaseUrl"?}` | `{"accountKey"}` (Shared Key) or `{"sasToken"}` |
+| `ftp` | `{"host", "port"?, "tls"?: "explicit" (default) / "implicit" / "none", "path"?, "publicBaseUrl"?, "timeoutSeconds"?}` | `{"username", "password"}` |
+| `sftp` | `{"host", "port"?, "hostKeySha256", "path"? (home-relative, or absolute with a leading /), "publicBaseUrl"?, "timeoutSeconds"?}` | `{"username", "password"}` or `{"username", "privateKey", "passphrase"?}` |
+
+Set `endpoint` to use S3-compatible stores such as R2, MinIO or Wasabi.
+Backend configs are validated when a job is submitted, so mistakes return
+400 instead of failing later.
+
+FTP and SFTP go through the vendored libcurl (with libssh2):
+- FTP uses TLS unless `"tls": "none"` is set explicitly, and passive mode
+  only. The address in the server's PASV reply is ignored.
+- SFTP requires the server's host key fingerprint (`ssh-keygen -lf`
+  prints it as `SHA256:...`).
+- On Linux a private key is passed to libssh2 through an in-memory file
+  and never written to disk.
+- Every upload goes to a temporary name first and is renamed into place.
+
+All outbound connections (callbacks and every network backend) go through
+libcurl and connect only to the addresses the network policy checked.
+Environment proxy variables are ignored.

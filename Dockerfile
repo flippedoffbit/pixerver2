@@ -12,9 +12,9 @@
 #
 # HEIC input is left out by default, which keeps the LGPL libraries libheif and
 # libde265 out of the image; add --build-arg HEIC=1 to include it. License
-# texts are in /licenses.
+# texts are in /licenses. ./build.sh image does all of this for you.
 #
-# Check out submodules first: git submodule update --init --recursive
+# Fetch the submodules first: ./build.sh setup
 
 ARG ALPINE_VERSION=3.21
 
@@ -36,19 +36,23 @@ ENV PATH=/opt/nim/bin:$PATH
 # Separate stage so editing Nim sources does not rebuild the C/C++ libraries.
 FROM toolchain AS codecs
 WORKDIR /src
-COPY Makefile ./
+COPY build.sh ./
+COPY scripts/deps ./scripts/deps
 COPY vendor ./vendor
 # Limit parallel compiles on shared or small machines with --build-arg JOBS=4.
 ARG JOBS=
 ARG HEIC=0
-RUN make codecs BUILD_TYPE=Release HEIC=$HEIC ${JOBS:+JOBS=$JOBS}
+RUN HEIC=$HEIC JOBS=$JOBS ./build.sh deps
 
 # ---------------------------------------------------------------- binary
 FROM codecs AS build
 ARG HEIC=0
+ARG JOBS=
 COPY pixerver2.nimble config.nims ./
 COPY src ./src
-RUN make static HEIC=$HEIC \
+COPY extensions ./extensions
+# deps: only what extensions add; the rest is up to date.
+RUN export HEIC JOBS && ./build.sh deps && ./build.sh static \
  && if readelf -d build/pixerver2 | grep -q NEEDED; then \
       echo "build/pixerver2 is not fully static" >&2; exit 1; fi \
  && ./build/pixerver2 version \

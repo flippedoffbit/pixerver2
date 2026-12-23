@@ -277,9 +277,9 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
     try:
       output.codec = parseCodec(typeName)
     except ValueError:
-      fail(path & ".type: unsupported output type '" & typeName & "'")
-    if output.codec == codecHeif:
-      fail(path & ".type: HEIF/HEIC output is not supported; use avif, webp, jxl, jpeg or png")
+      fail(path & ".type: unknown output type '" & typeName & "'; use one of: " & outputNames())
+    if not canEncode(output.codec):
+      fail(path & ".type: " & typeName & " output is not supported; use one of: " & outputNames())
 
     output.name =
       if job.field("name") != nil: stringValue(job.field("name"), path & ".name")

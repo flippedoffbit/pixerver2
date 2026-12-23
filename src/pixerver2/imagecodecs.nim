@@ -1,277 +1,157 @@
-## High-level image codec helpers for `RawImage`.
+## The format registry: every codec, built in or from `extensions/`, behind
+## one interface.
 ##
-## The modules under `pixerver2/codecs/` expose raw C APIs. The modules under
-## `pixerver2/imagecodecs/` provide per-codec `RawImage` wrappers. This module
-## is the unified public surface and dispatch layer.
+## `pixerver2/codecs/` has the raw C bindings, `pixerver2/imagecodecs/` a
+## wrapper and a `CodecDef` per format. Nothing outside this module and those
+## wrappers knows a particular format.
 
-import std/[json, strutils]
+import std/[json, options, strutils]
 
 import pixerver2/rawimage
-import pixerver2/imagecodecs/[avif, common, heif, jpeg, jxl, png, webp]
+import pixerver2/imagecodecs/[avif, common, extensions, heif, jpeg, jxl, png, webp]
 
 export avif, common, heif, jpeg, jxl, png, webp
 
-proc codec*(kind: ImageCodecType): ImageCodec =
-  ## Maps a bounded type-string enum to its codec family.
-  case kind
-  of imageTypeWebp:
-    codecWebp
-  of imageTypeAvif, imageTypeAv1:
-    codecAvif
-  of imageTypeJxl, imageTypeJpegXl:
-    codecJxl
-  of imageTypeHeif, imageTypeHeic:
-    codecHeif
-  of imageTypeJpeg, imageTypeJpg:
-    codecJpeg
-  of imageTypePng:
-    codecPng
+const Registry: seq[CodecDef] =
+  @[webpCodec, avifCodec, jxlCodec, heifCodec, jpegCodec, pngCodec] & ExtensionCodecs
+  ## Signatures are tried in this order.
 
-proc codec*(mime: ImageMimeType): ImageCodec =
-  ## Maps a bounded MIME enum to its codec family.
-  case mime
-  of mimeImageWebp:
-    codecWebp
-  of mimeImageAvif:
-    codecAvif
-  of mimeImageJxl, mimeImageJpegXl:
-    codecJxl
-  of mimeImageHeif, mimeImageHeic, mimeImageHeifSequence, mimeImageHeicSequence:
-    codecHeif
-  of mimeImageJpeg:
-    codecJpeg
-  of mimeImagePng:
-    codecPng
+func indexOf(name: string): int {.compileTime.} =
+  for i, def in Registry:
+    if def.name == name:
+      return i
+  doAssert false, "no codec named " & name
 
-proc canonicalType*(codec: ImageCodec): ImageCodecType =
-  ## Returns the preferred type-string enum for `codec`.
-  case codec
-  of codecWebp:
-    imageTypeWebp
-  of codecAvif:
-    imageTypeAvif
-  of codecJxl:
-    imageTypeJxl
-  of codecHeif:
-    imageTypeHeif
-  of codecJpeg:
-    imageTypeJpeg
-  of codecPng:
-    imageTypePng
+const
+  codecWebp* = ImageCodec(indexOf("webp"))
+  codecAvif* = ImageCodec(indexOf("avif"))
+  codecJxl* = ImageCodec(indexOf("jxl"))
+  codecHeif* = ImageCodec(indexOf("heif"))
+  codecJpeg* = ImageCodec(indexOf("jpeg"))
+  codecPng* = ImageCodec(indexOf("png"))
 
-proc canonicalMime*(codec: ImageCodec): ImageMimeType =
-  ## Returns the preferred MIME enum for `codec`.
-  case codec
-  of codecWebp:
-    mimeImageWebp
-  of codecAvif:
-    mimeImageAvif
-  of codecJxl:
-    mimeImageJxl
-  of codecHeif:
-    mimeImageHeif
-  of codecJpeg:
-    mimeImageJpeg
-  of codecPng:
-    mimeImagePng
+static: # Mistakes in a definition stop the build with an explanation.
+  var names, mimes: seq[string]
+  for def in Registry:
+    let where = "format '" & def.name & "': "
+    doAssert def.name.len > 0 and def.name[0] in {'a'..'z'} and
+      def.name.allCharsInSet({'a'..'z', '0'..'9'}),
+      where & "name must be lowercase letters and digits"
+    doAssert def.decode != nil or def.encode != nil, where & "needs decode, encode or both"
+    doAssert def.mimes.len > 0, where & "needs at least one MIME type"
+    doAssert def.extension.allCharsInSet({'a'..'z', '0'..'9'}),
+      where & "extension must be lowercase letters and digits, without the dot"
+    for name in @[def.name] & def.aliases:
+      doAssert name notin names, where & "the name '" & name & "' is already taken"
+      doAssert name.len > 0 and name == name.toLowerAscii() and '.' notin name,
+        where & "alias '" & name & "' must be lowercase, without a dot"
+      names.add name
+    for mime in def.mimes:
+      doAssert mime notin mimes, where & "the MIME type '" & mime & "' is already taken"
+      doAssert '/' in mime and mime == mime.toLowerAscii(),
+        where & "'" & mime & "' is not a lowercase MIME type"
+      mimes.add mime
 
-proc typeString*(kind: ImageCodecType): string =
-  ## Returns the external type string for a bounded type enum.
-  case kind
-  of imageTypeWebp:
-    "webp"
-  of imageTypeAvif:
-    "avif"
-  of imageTypeAv1:
-    "av1"
-  of imageTypeJxl:
-    "jxl"
-  of imageTypeJpegXl:
-    "jpeg-xl"
-  of imageTypeHeif:
-    "heif"
-  of imageTypeHeic:
-    "heic"
-  of imageTypeJpeg:
-    "jpeg"
-  of imageTypeJpg:
-    "jpg"
-  of imageTypePng:
-    "png"
+iterator allCodecs*(): ImageCodec =
+  ## Every registered format.
+  for i in 0 ..< Registry.len:
+    yield ImageCodec(i)
 
-proc mimeString*(mime: ImageMimeType): string =
-  ## Returns the external MIME string for a bounded MIME enum.
-  case mime
-  of mimeImageWebp:
-    "image/webp"
-  of mimeImageAvif:
-    "image/avif"
-  of mimeImageJxl:
-    "image/jxl"
-  of mimeImageJpegXl:
-    "image/jpeg-xl"
-  of mimeImageHeif:
-    "image/heif"
-  of mimeImageHeic:
-    "image/heic"
-  of mimeImageHeifSequence:
-    "image/heif-sequence"
-  of mimeImageHeicSequence:
-    "image/heic-sequence"
-  of mimeImageJpeg:
-    "image/jpeg"
-  of mimeImagePng:
-    "image/png"
+proc definition*(codec: ImageCodec): CodecDef =
+  Registry[int(codec)]
 
 proc codecName*(codec: ImageCodec): string =
-  typeString(canonicalType(codec))
+  Registry[int(codec)].name
 
-proc normalizedMediaType(value: string): string =
-  let mediaType = value.split(';', maxsplit = 1)[0]
-  mediaType.strip().normalize()
+proc `$`*(codec: ImageCodec): string =
+  codecName(codec)
 
-proc parseCodecType*(value: string): ImageCodecType =
-  ## Parses file/type strings such as `webp`, `avif`, `jxl`, `heif`, or `heic`.
-  let normalized = value.strip().normalize()
-  case normalized
-  of "webp", ".webp":
-    imageTypeWebp
-  of "avif", ".avif":
-    imageTypeAvif
-  of "av1":
-    imageTypeAv1
-  of "jxl", ".jxl":
-    imageTypeJxl
-  of "jpegxl", ".jpegxl", "jpeg-xl", ".jpeg-xl":
-    imageTypeJpegXl
-  of "heif", ".heif":
-    imageTypeHeif
-  of "heic", ".heic":
-    imageTypeHeic
-  of "jpeg", ".jpeg", "jpe", ".jpe", "jfif", ".jfif":
-    imageTypeJpeg
-  of "jpg", ".jpg":
-    imageTypeJpg
-  of "png", ".png":
-    imageTypePng
-  else:
-    raise newException(ValueError, "unknown image codec type: " & value)
+proc codecMime*(codec: ImageCodec): string =
+  ## The MIME type written files get.
+  Registry[int(codec)].mimes[0]
 
-proc parseCodecMime*(value: string): ImageMimeType =
-  ## Parses image MIME strings, accepting optional content-type parameters.
-  case normalizedMediaType(value)
-  of "image/webp":
-    mimeImageWebp
-  of "image/avif":
-    mimeImageAvif
-  of "image/jxl":
-    mimeImageJxl
-  of "image/jpegxl", "image/jpeg-xl":
-    mimeImageJpegXl
-  of "image/heif":
-    mimeImageHeif
-  of "image/heic":
-    mimeImageHeic
-  of "image/heifsequence", "image/heif-sequence":
-    mimeImageHeifSequence
-  of "image/heicsequence", "image/heic-sequence":
-    mimeImageHeicSequence
-  of "image/jpeg", "image/jpg", "image/pjpeg":
-    mimeImageJpeg
-  of "image/png", "image/x-png":
-    mimeImagePng
-  else:
-    raise newException(ValueError, "unknown image MIME type: " & value)
+proc extensionFor*(codec: ImageCodec): string =
+  ## The extension written files get, without the dot.
+  let def = Registry[int(codec)]
+  if def.extension.len > 0: def.extension else: def.name
+
+proc canDecode*(codec: ImageCodec): bool =
+  Registry[int(codec)].decode != nil and (HeicSupported or codec != codecHeif)
+
+proc canEncode*(codec: ImageCodec): bool =
+  Registry[int(codec)].encode != nil
+
+proc outputNames*(): string =
+  ## The formats that can be written, for messages: "avif, jpeg, png".
+  for codec in allCodecs():
+    if canEncode(codec):
+      if result.len > 0: result.add ", "
+      result.add codecName(codec)
 
 proc parseCodec*(name: string): ImageCodec =
-  ## Parses a codec type string and returns its codec family.
-  codec(parseCodecType(name))
-
-proc codecFromType*(value: string): ImageCodec =
-  codec(parseCodecType(value))
+  ## Finds a format by name, alias or file extension, in any case.
+  var wanted = name.strip().toLowerAscii()
+  wanted.removePrefix('.')
+  for codec in allCodecs():
+    let def = Registry[int(codec)]
+    if wanted == def.name or wanted in def.aliases or
+        (def.extension.len > 0 and wanted == def.extension):
+      return codec
+  raise newException(ValueError, "unknown image format: " & name)
 
 proc codecFromMime*(value: string): ImageCodec =
-  codec(parseCodecMime(value))
+  ## Finds a format by MIME type; parameters such as `; charset` are ignored.
+  let wanted = value.split(';', maxsplit = 1)[0].strip().toLowerAscii()
+  for codec in allCodecs():
+    if wanted in Registry[int(codec)].mimes:
+      return codec
+  raise newException(ValueError, "unknown image MIME type: " & value)
 
 proc codecForDecode*(value: string): ImageCodec =
-  ## Resolves either a MIME string or a type string to the codec used to decode.
-  if value.contains("/") or value.contains(";"):
-    codecFromMime(value)
-  else:
-    codecFromType(value)
+  ## Finds a format by MIME type or by name.
+  if '/' in value: codecFromMime(value) else: parseCodec(value)
 
-proc codecBinding*(codec: ImageCodec): ImageCodecBinding =
-  ## Returns the unified per-codec function table.
-  case codec
-  of codecWebp:
-    webpCodec
-  of codecAvif:
-    avifCodec
-  of codecJxl:
-    jxlCodec
-  of codecHeif:
-    heifCodec
-  of codecJpeg:
-    jpegCodec
-  of codecPng:
-    pngCodec
-
-proc codecBinding*(kind: ImageCodecType): ImageCodecBinding =
-  codecBinding(codec(kind))
-
-proc codecBinding*(mime: ImageMimeType): ImageCodecBinding =
-  codecBinding(codec(mime))
-
-proc codecBindings*(): array[ImageCodec, ImageCodecBinding] =
-  ## Returns every registered codec binding keyed by `ImageCodec`.
-  result[codecWebp] = webpCodec
-  result[codecAvif] = avifCodec
-  result[codecJxl] = jxlCodec
-  result[codecHeif] = heifCodec
-  result[codecJpeg] = jpegCodec
-  result[codecPng] = pngCodec
-
-proc codecFromSettings*(settings: JsonNode): ImageCodec =
-  ## Resolves codec settings from `codec`, `type`, `mime`, or `contentType`.
-  let explicitCodec = setting(settings, "codec")
-  if explicitCodec != nil:
-    return parseCodec(settingString(settings, "codec", ""))
-  let typeNode = setting(settings, "type")
-  if typeNode != nil:
-    return codecFromType(settingString(settings, "type", ""))
-  let mimeNode = setting(settings, "mime")
-  if mimeNode != nil:
-    return codecFromMime(settingString(settings, "mime", ""))
-  codecFromMime(settingString(settings, "contentType", ""))
-
-proc encode*(codec: ImageCodec; image: RawImage; settings: JsonNode = nil): seq[uint8] =
-  ## Encodes `image` with the selected codec.
-  codecBinding(codec).encode(image, settings)
+proc sniffCodec*(data: openArray[uint8]): Option[ImageCodec] =
+  ## Identifies the format from the file's content, independent of any
+  ## client-supplied name or content type.
+  for codec in allCodecs():
+    let sniff = Registry[int(codec)].sniff
+    if sniff != nil and sniff(data):
+      return some(codec)
+  none(ImageCodec)
 
 proc decode*(codec: ImageCodec; data: openArray[uint8]): RawImage =
-  ## Decodes `data` with the selected codec.
-  codecBinding(codec).decode(data)
+  let decoder = Registry[int(codec)].decode
+  if decoder == nil:
+    raise newException(UnsupportedCodecError, codecName(codec) & " input is not supported")
+  decoder(data)
 
-proc decode*(kind: ImageCodecType; data: openArray[uint8]): RawImage =
-  ## Decodes `data` using a bounded codec type.
-  decode(codec(kind), data)
+proc toRgba8*(image: RawImage): RawImage =
+  ## Narrows rgba16 to rgba8 for encoders that only take 8-bit input.
+  if image.format == rgba8:
+    return image
+  if image.format != rgba16:
+    raise newException(ValueError, "cannot convert " & $image.format & " to rgba8")
+  result = initRawImage(image.width, image.height, rgba8)
+  result.iccProfile = image.iccProfile
+  result.transfer = image.transfer
+  result.primaries = image.primaries
+  result.alphaMode = image.alphaMode
+  result.orientation = image.orientation
+  for y in 0 ..< image.height:
+    let src = image.rowOffset(y)
+    let dst = result.rowOffset(y)
+    for i in 0 ..< image.width * 4:
+      let p = cast[ptr uint16](unsafeAddr image.data[src + i * 2])
+      result.data[dst + i] = uint8((p[].int * 255 + 32767) div 65535)
 
-proc decode*(mime: ImageMimeType; data: openArray[uint8]): RawImage =
-  ## Decodes `data` using a bounded image MIME type.
-  decode(codec(mime), data)
-
-proc decodeByType*(data: openArray[uint8]; value: string): RawImage =
-  ## Decodes `data` using a codec type string.
-  decode(codecFromType(value), data)
-
-proc decodeByMime*(data: openArray[uint8]; value: string): RawImage =
-  ## Decodes `data` using an image MIME string.
-  decode(codecFromMime(value), data)
-
-proc encode*(image: RawImage; settings: JsonNode): seq[uint8] =
-  ## Encodes using `settings["codec"]`.
-  encode(codecFromSettings(settings), image, settings)
-
-proc decode*(data: openArray[uint8]; settings: JsonNode): RawImage =
-  ## Decodes using `settings["codec"]`.
-  decode(codecFromSettings(settings), data)
+proc encode*(codec: ImageCodec; image: RawImage; settings: JsonNode = nil): seq[uint8] =
+  ## Encodes `image`, narrowed to 8 bits when the format needs that.
+  let def = Registry[int(codec)]
+  if def.encode == nil:
+    raise newException(UnsupportedCodecError, def.name & " output is not supported; use one of: " &
+      outputNames())
+  if image.format == rgba8 or image.format in def.encodes:
+    def.encode(image, settings)
+  else:
+    def.encode(toRgba8(image), settings)

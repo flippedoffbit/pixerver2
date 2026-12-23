@@ -1,0 +1,24 @@
+# pixerver2
+
+> Multi-tenant image conversion service and command line converter in Nim, shipped as one static binary. New image codecs and file types are added as a folder in extensions/, with no registration.
+
+Build with ./build.sh, test with ./build.sh test, start a format with ./build.sh new NAME.
+
+## Extending
+
+- [Adding a format](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/adding-a-format.md): the CodecDef contract, RawImage, untrusted input, linking C libraries, tests
+- [Example: QOI](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/extensions/qoi/codec.nim): a complete format in pure Nim
+- [Template](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/extensions/_template/codec.nim): what ./build.sh new starts from
+- [codecapi](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/src/pixerver2/codecapi.nim) and [common](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/src/pixerver2/imagecodecs/common.nim): everything an extension can use
+
+## Using
+
+- [Jobs API](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/api.md): requests, output settings, callbacks
+- [Configuration](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/configuration.md): environment variables, tenants, keys
+- [Storage](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/storage.md): S3, GCS, Azure, HTTP, FTP, SFTP, local directory
+
+## Working on it
+
+- [Agent instructions](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/AGENTS.md): commands, rules, checklist
+- [Architecture](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/architecture.md): life of a request, source layout, tests
+- [Building](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/building.md): build.sh, container image, HEIC, troubleshooting

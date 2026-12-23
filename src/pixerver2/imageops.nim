@@ -1,11 +1,10 @@
-## Pixel operations on `RawImage`: format sniffing, EXIF orientation, crop,
-## rotate/flip, and resampling resize with fit modes.
+## Pixel operations on `RawImage`: EXIF orientation, crop, rotate/flip, and resampling resize with fit modes.
 ##
 ## Geometry operations (orientation, crop, rotate) copy whole pixels and work
 ## for every `PixelFormat`. Resampling supports `rgba8` and `rgba16` and
 ## filters in premultiplied alpha so transparent edges do not darken.
 
-import std/[math, options, strutils]
+import std/[math, strutils]
 
 import pixerver2/rawimage
 import pixerver2/imagecodecs/common
@@ -34,62 +33,6 @@ proc parseResizeFilter*(value: string): ResizeFilter =
   of "linear", "bilinear", "triangle": filterLinear
   of "lanczos", "lanczos3": filterLanczos3
   else: raise newException(ValueError, "filter must be nearest, linear or lanczos3")
-
-# ---------------------------------------------------------------------------
-# Format sniffing
-
-proc hasBytes(data: openArray[uint8]; offset: int; expected: openArray[uint8]): bool =
-  if offset < 0 or offset + expected.len > data.len:
-    return false
-  for i, b in expected:
-    if data[offset + i] != b:
-      return false
-  true
-
-proc hasAscii(data: openArray[uint8]; offset: int; expected: string): bool =
-  if offset < 0 or offset + expected.len > data.len:
-    return false
-  for i, c in expected:
-    if data[offset + i] != uint8(ord(c)):
-      return false
-  true
-
-proc sniffCodec*(data: openArray[uint8]): Option[ImageCodec] =
-  ## Identifies the codec from the file signature, independent of any
-  ## client-supplied name or content type.
-  if hasBytes(data, 0, [0xFF'u8, 0xD8, 0xFF]):
-    return some(codecJpeg)
-  if hasBytes(data, 0, [0x89'u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]):
-    return some(codecPng)
-  if hasAscii(data, 0, "RIFF") and hasAscii(data, 8, "WEBP"):
-    return some(codecWebp)
-  if hasBytes(data, 0, [0xFF'u8, 0x0A]):
-    return some(codecJxl)
-  if hasBytes(data, 0, [0x00'u8, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20,
-                        0x0D, 0x0A, 0x87, 0x0A]):
-    return some(codecJxl)
-  if data.len >= 16 and hasAscii(data, 4, "ftyp"):
-    let boxSize = (data[0].int shl 24) or (data[1].int shl 16) or
-                  (data[2].int shl 8) or data[3].int
-    let stop = if boxSize >= 16: min(boxSize, data.len) else: min(data.len, 64)
-    var isAvif, isHeif = false
-    template checkBrand(at: int) =
-      if hasAscii(data, at, "avif") or hasAscii(data, at, "avis"):
-        isAvif = true
-      for brand in ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm",
-                    "hevs", "mif1", "msf1", "mif2"]:
-        if hasAscii(data, at, brand):
-          isHeif = true
-    checkBrand(8) # major brand; 12..15 is the minor version
-    var at = 16
-    while at + 4 <= stop:
-      checkBrand(at)
-      at += 4
-    if isAvif:
-      return some(codecAvif)
-    if isHeif:
-      return some(codecHeif)
-  none(ImageCodec)
 
 # ---------------------------------------------------------------------------
 # Geometry

@@ -10,7 +10,7 @@
 ## output buffers through `JxlEncoderProcessOutput`.
 ##
 ## The binding links the static libjxl, libjxl_dec, libjxl_threads, libjxl_cms,
-## Brotli, and Highway archives under `build/vendor/libjxl`. Run `make codecs`
+## Brotli, and Highway archives under `build/vendor/libjxl`. Run `./build.sh deps`
 ## before importing this module in a fresh checkout; JPEG XL also needs the
 ## generated export headers under `build/vendor/libjxl/lib/include`.
 

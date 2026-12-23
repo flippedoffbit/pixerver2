@@ -2,9 +2,9 @@
 # Prints THIRD_PARTY_NOTICES.txt from the license files of the vendored
 # sources. Run it after updating a submodule or adding a library:
 #
-#   make notices
+#   ./build.sh notices
 #
-# NIM_LICENSE names the Nim compiler's copying.txt.
+# which sets NIM_LICENSE to the Nim compiler's copying.txt.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -29,7 +29,7 @@ Their exact sources are the git submodules in vendor/ of
 https://github.com/flippedoffbit/pixerver2.
 
 libheif and libde265 (LGPL) are only part of builds with HEIC input. The
-container image leaves them out unless it is built with HEIC=1. Their terms
+container image leaves them out unless it is built with --heic. Their terms
 are at the end of this file.
 
 SQLite is in the public domain and needs no notice.
@@ -90,6 +90,26 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 EOF
+
+# Extensions: a LICENSE file beside codec.nim, and for libraries built by a
+# recipe the files it lists in "licenses".
+for dir in "${EXTENSIONS_DIR:-extensions}"/[a-z]*/; do
+  [ -f "$dir/codec.nim" ] || continue
+  dir=${dir%/}
+  name=$(basename "$dir")
+  for f in "$dir"/LICENSE*; do
+    if [ -f "$f" ]; then section "Format $name" "$f"; fi
+  done
+  if [ -f "$dir/build.sh" ]; then
+    licenses=
+    . "$dir/build.sh"
+    [ -n "$licenses" ] || { echo "$dir/build.sh: set licenses to the library's license files" >&2; exit 1; }
+    for f in $licenses; do
+      if [ -f "$dir/$f" ]; then section "Format $name: ${f%%/*}" "$dir/$f"
+      else section "Format $name: ${f%%/*}" "vendor/$f"; fi
+    done
+  fi
+done
 
 section 'ONLY IN BUILDS WITH HEIC INPUT: libheif' vendor/libheif/COPYING
 section 'ONLY IN BUILDS WITH HEIC INPUT: libde265' vendor/libde265/COPYING
