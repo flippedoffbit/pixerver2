@@ -25,6 +25,7 @@
 | `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |
 | `src/pixerver2/imagecodecs` | the format registry |
 | `src/pixerver2/imagecodecs/` | built-in formats, one file each, ending in a `CodecDef` |
+| `src/pixerver2/imagecodecs/hardware` | experimental AV1 encoding through an installed ffmpeg |
 | `src/pixerver2/codecs/` | raw C bindings of the built-in formats |
 | `src/pixerver2/codecapi` | what extensions import |
 | `src/pixerver2/storage`, `backends/` | storage |
@@ -32,7 +33,7 @@
 | `src/pixerver2/cli` | the `convert` and `formats` commands |
 | `extensions/` | added formats |
 | `vendor/`, `scripts/deps/` | native libraries and how to build them |
-| `examples/demo.nim` | using only the router and middleware |
+| `examples/` | [using only the web toolkit](#examples) |
 
 ## Formats
 
@@ -42,6 +43,29 @@ in one constant table and checks it for clashes. The rest of the program only
 uses that table (`sniffCodec`, `parseCodec`, `decode`, `encode`), and the
 built-in formats have no privileges that an added one lacks. Being constant,
 the table can be used from every worker thread without locks.
+
+## Examples
+
+The HTTP server, router and upload handling work without the image service.
+
+- `examples/demo.nim`: routes, middleware, forms and JSON.
+- `examples/tokenserver.nim`: issues short-lived signed tokens over HTTP on a
+  Unix socket. There is no port; only programs of the same user can connect.
+- `examples/csvcheck.nim` (experimental): checks uploaded CSV files and lists the
+  problems by line. It can require a token from the token server.
+
+```sh
+export TOKEN_SECRET=$(openssl rand -hex 32)
+nim c -r examples/tokenserver.nim     # in one terminal
+nim c -r examples/csvcheck.nim        # in another, with the same TOKEN_SECRET
+
+curl --unix-socket token.sock http://local/tokens -d '{"subject": "alice", "minutes": 10}'
+curl -H "Authorization: Bearer $TOKEN" -F file=@people.csv \
+  'http://127.0.0.1:8090/check?require=email'
+```
+
+The image service does not accept these tokens; its tenants have fixed ones, set
+through the [admin API](configuration.md#tenants-and-keys).
 
 ## Tests
 
@@ -59,6 +83,9 @@ the table can be used from every worker thread without locks.
   stores, a fake FTP server with explicit TLS, HTTPS callbacks with a trusted
   and an untrusted certificate, retries, tenant isolation and the state
   database.
+- `test_hardware`: hardware encoding with a stand-in for ffmpeg that fails, hangs
+  and sends nonsense, and with a real one when installed.
+- `test_examples`: the token server and the CSV checker.
 - `test_sftp`: the SFTP backend against a throwaway OpenSSH server on
   127.0.0.1 with key-only login. Skipped when `sshd` isn't installed.
 - `test_daemon`: a black-box test of the real binary. It builds

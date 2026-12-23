@@ -28,7 +28,8 @@ targets still work and call the script.
 ## Requirements
 
 A C and C++ compiler, CMake 3.22, make, Perl and Nim 2.2.10, or newer, and
-`nasm` on x86. macOS and Linux are supported. No other libraries are needed:
+`nasm` on x86. Perl is only there to configure OpenSSL, whose build system is
+written in it. macOS and Linux are supported; Windows is not. No other libraries are needed:
 the sources of all of them are git submodules in `vendor/`, each fixed to an
 exact version. `setup` fetches them without history, and leaves out the many
 nested submodules that are not used.
@@ -53,6 +54,22 @@ Convert files with the image by mounting a directory:
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" pixerver2 convert /work/in.jpg /work/out.avif
 ```
 
+## Ready-made programs
+
+[Releases](https://github.com/flippedoffbit/pixerver2/releases) have programs for Linux (x64 and
+arm64, any distribution) and macOS 13 or newer on Apple silicon. They leave out
+[HEIC](#heic), so building it yourself is recommended if you need iPhone photos
+or your own formats.
+
+- Check a download: `shasum -a 256 -c SHA256SUMS --ignore-missing`
+- The macOS program is not notarized by Apple. When you download it with a
+  browser, macOS refuses to open it until you run
+  `xattr -d com.apple.quarantine pixerver2`. With `curl` this does not happen.
+
+To publish a release, raise `version` in `pixerver2.nimble`, merge that, and
+push a tag with the same number, such as `v0.2.0`. The release workflow builds
+and tests each program on its own kind of machine and publishes them.
+
 ## HEIC
 
 HEIC input is optional because it adds two kinds of conditions:
@@ -61,8 +78,8 @@ HEIC input is optional because it adds two kinds of conditions:
   them, recipients must be able to relink it with their own versions.
 - HEVC, the compression inside HEIC, is covered by patents in some countries.
 
-Local builds include it; `./build.sh --no-heic` leaves it out. The container
-image leaves it out; `./build.sh --heic image` includes it, which you want if
+Local builds include it; `./build.sh --no-heic` leaves it out. Releases and the
+container image leave it out; `./build.sh --heic image` includes it, which you want if
 people upload iPhone photos. Without it, HEIC files are refused with a clear
 message.
 

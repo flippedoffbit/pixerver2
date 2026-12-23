@@ -1,0 +1,102 @@
+name: Tests
+
+# Only for the badge in the README, so it runs when code lands on main and not
+# for pull requests. Run ./build.sh test on your own computer before that.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - tests/**
+      - examples/**
+      - extensions/**
+      - vendor/**
+      - scripts/**
+      - build.sh
+      - config.nims
+      - pixerver2.nimble
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NIM_VERSION: 2.2.10
+      NIM_SHA256: 0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends nasm openssh-server
+          sudo mkdir -p /run/sshd # the SFTP tests start their own sshd
+          curl -fsSLo "$RUNNER_TEMP/nim.tar.xz" "https://nim-lang.org/download/nim-$NIM_VERSION-linux_x64.tar.xz"
+          echo "$NIM_SHA256  $RUNNER_TEMP/nim.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nim-$NIM_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch library sources
+        run: ./build.sh setup
+
+      - name: Identify the libraries
+        id: libs
+        run: echo "key=$(git ls-tree HEAD vendor/ scripts/deps/ build.sh | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+
+      # build.sh itself decides what in here is still up to date.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: build/vendor
+          key: libs-${{ runner.os }}-${{ steps.libs.outputs.key }}
+          restore-keys: libs-${{ runner.os }}-
+
+      - name: Build libraries
+        run: ./build.sh deps
+
+      # Saved before the tests, so that a failing test does not lose it.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: build/vendor
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Build
+        run: ./build.sh release
+
+      - name: Test
+        run: ./build.sh test
+
+      - name: Test without HEIC
+        run: ./build.sh --no-heic test codecs color
+
+  website:
+    name: Website
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
+        with:
+          source: docs
+          destination: _site
+      - name: Check links
+        run: python3 scripts/check-site.py _site
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: website
+          path: _site
+          retention-days: 3

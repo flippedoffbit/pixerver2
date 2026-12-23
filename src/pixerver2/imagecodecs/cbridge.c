@@ -218,3 +218,23 @@ size_t pixerver2_jxl_icc(JxlDecoder* decoder, uint8_t** out) {
   }
   return size;
 }
+
+/* Prepares an 8-bit 4:2:0 image for an external encoder: video range, and
+ * the BT.601 matrix that the file will name. Call before RGB conversion. */
+void pixerver2_avif_use_video_range(avifImage *image) {
+  image->yuvRange = AVIF_RANGE_LIMITED;
+  image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
+}
+
+/* Copies the planes of such an image one after the other, without padding.
+ * `out` holds width * height * 3 / 2 bytes; both sizes are even. */
+void pixerver2_avif_copy_yuv420(const avifImage *image, uint8_t *out) {
+  for (int plane = 0; plane < 3; plane++) {
+    const uint32_t width = plane == 0 ? image->width : image->width / 2;
+    const uint32_t height = plane == 0 ? image->height : image->height / 2;
+    for (uint32_t y = 0; y < height; y++) {
+      memcpy(out, image->yuvPlanes[plane] + (size_t)y * image->yuvRowBytes[plane], width);
+      out += width;
+    }
+  }
+}

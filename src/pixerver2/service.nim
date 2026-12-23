@@ -22,6 +22,7 @@
 ##   pixerver2 [serve]       run the service
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
 ##   pixerver2 formats       list the image formats of this build
+##   pixerver2 hardware      try the experimental hardware encoders
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
 ##                           (for container images without a shell or curl)
 ##   pixerver2 version       print the version
@@ -36,6 +37,8 @@ const Version* = NimblePkgVersion
 
 import pixerver2/api
 import pixerver2/cli
+from pixerver2/imagecodecs/avif import tryHardware
+import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
 import pixerver2/server
@@ -46,6 +49,7 @@ const Usage = """
 usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
        pixerver2 convert IN OUT...    convert image files (--help lists the options)
        pixerver2 formats              list the image formats this build reads and writes
+       pixerver2 hardware             try the experimental hardware encoders
        pixerver2 healthcheck          exit 0 when the local service is healthy
        pixerver2 version
 """
@@ -86,6 +90,8 @@ proc runService*() =
     of "formats":
       printFormats()
       quit(0)
+    of "hardware":
+      quit(if tryHardware(): 0 else: 1)
     of "serve":
       discard
     of "help", "--help", "-h":
@@ -116,6 +122,12 @@ proc runService*() =
     echo "warning: PIXERVER_ADMIN_TOKEN is not set; the admin API is disabled"
   elif adminToken.len < 24:
     quit("PIXERVER_ADMIN_TOKEN must be at least 24 characters", 2)
+
+  try:
+    if hardwareEncoder() != hwNone:
+      echo "pixerver2: hardware encoder ", hardwareEncoder(), " (experimental, untested)"
+  except ValueError as e:
+    quit(e.msg, 2)
 
   createDir(dataDir)
   let manager = newJobManager(workers, retention, maxPending)

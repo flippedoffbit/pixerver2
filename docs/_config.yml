@@ -1,0 +1,44 @@
+# The website, https://flippedoffbit.github.io/pixerver2/. GitHub Pages builds it
+# from this folder. index.html is used as it is; the guides get _layouts.
+title: pixerver2
+description: Self-hosted image conversion service and command line converter for AVIF, WebP, JPEG XL, JPEG, PNG and QOI.
+url: https://flippedoffbit.github.io
+baseurl: /pixerver2
+repository: flippedoffbit/pixerver2
+lang: en
+plugins:
+  - jekyll-optional-front-matter
+  - jekyll-relative-links
+  - jekyll-seo-tag
+  - jekyll-sitemap
+defaults:
+  - scope: { path: "" }
+    values: { layout: default, image: /assets/social.png }
+  - scope: { path: "adding-a-format.md" }
+    values:
+      title: "Add an image codec or file type in Nim, C or C++"
+      description: "How to write an image codec as a single folder: the CodecDef contract, handling untrusted input, linking a C library, and testing."
+  - scope: { path: "api.md" }
+    values:
+      title: "Image conversion API: jobs, settings and callbacks"
+      description: "HTTP API to convert one upload to AVIF, WebP, JPEG XL, JPEG, PNG and QOI in several sizes, with crops, watermarks and callbacks."
+  - scope: { path: "architecture.md" }
+    values:
+      title: "Architecture of the image conversion service"
+      description: "How pixerver2 handles a request, how the source is laid out, and what the tests cover."
+  - scope: { path: "building.md" }
+    values:
+      title: "Build from source: Linux, macOS and Docker"
+      description: "Build pixerver2 on Linux, macOS or as a container image, include HEIC support, update libraries and fix build problems."
+  - scope: { path: "configuration.md" }
+    values:
+      title: "Configuration: environment variables and tenants"
+      description: "Environment variables, tenants, tokens and keys of the self-hosted image conversion service."
+  - scope: { path: "storage.md" }
+    values:
+      title: "Storage: S3, Google Cloud, Azure, FTP and SFTP"
+      description: "Deliver converted images to S3-compatible stores, Google Cloud Storage, Azure Blob, HTTP, FTP, SFTP or a local directory."
+  - scope: { path: "examples.md" }
+    values:
+      title: "Examples: AVIF and WebP conversion, thumbnails, watermarks, S3"
+      description: "Tested examples for converting images to AVIF, WebP and JPEG XL: responsive images, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript."

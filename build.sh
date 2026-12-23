@@ -184,7 +184,7 @@ fingerprint() { # changes when a library has to be rebuilt
     {
       cksum <"$RECIPE"
       source_state
-      say "$BUILD_TYPE" "$(uname -sm)" "${CFLAGS:-}" "${CXXFLAGS:-}" "${LDFLAGS:-}"
+      say "$BUILD_TYPE" "$(uname -sm)${MACOSX_DEPLOYMENT_TARGET:+ $MACOSX_DEPLOYMENT_TARGET}" "${CFLAGS:-}" "${CXXFLAGS:-}" "${LDFLAGS:-}"
       $CC --version 2>/dev/null | head -n 1
       for need in $needs; do fingerprint "$need"; done
     } | cksum | tr ' ' -

@@ -41,6 +41,9 @@ _install/
 .env.*
 !.env.example
 
+# Sockets of the examples
+*.sock
+
 # macOS
 .DS_Store
 

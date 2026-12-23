@@ -2,7 +2,10 @@
   <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary" width="100%"></a>
 </p>
 
+<h1 align="center">Self-hosted image conversion to AVIF, WebP and JPEG XL</h1>
+
 <p align="center">
+  <a href="https://github.com/flippedoffbit/pixerver2/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/flippedoffbit/pixerver2/test.yml?branch=main&style=flat-square&label=tests" alt="Test status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f97316?style=flat-square" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Nim-2.2.10%2B-fbbf24?style=flat-square" alt="Nim 2.2.10 or newer">
   <img src="https://img.shields.io/badge/container-under%2030%20MB-34d399?style=flat-square" alt="Container image under 30 MB">
@@ -36,19 +39,37 @@ converter, and a codec platform you extend by adding a folder.
 
 ## Quick start
 
+**Download** the program for your system, unpack it and run it:
+
+| | |
+|---|---|
+| Linux, Intel or AMD | [pixerver2-linux-x64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-x64.tar.gz) |
+| Linux, 64-bit ARM | [pixerver2-linux-arm64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-arm64.tar.gz) |
+| macOS 13 or newer, Apple silicon | [pixerver2-macos-arm64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-macos-arm64.tar.gz) |
+
+```sh
+curl -fsSL https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-x64.tar.gz | tar -xz
+pixerver2/pixerver2 convert photo.jpg photo.avif
+```
+
+> [!NOTE]
+> Downloads leave out HEIC, for [license and patent reasons](docs/building.md#heic).
+> Building it yourself is recommended: you get HEIC, which iPhone photos need,
+> and your own formats. Windows is not supported.
+
 <a href="https://flippedoffbit.github.io/pixerver2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/generator-dark.webp">
-    <img src="docs/assets/generator-light.webp" alt="The build command generator: options on the left, commands to copy on the right" width="100%">
+    <img src="docs/assets/generator-light.webp" alt="The command generator: options on the left, commands to copy on the right" width="100%">
   </picture>
 </a>
 
 <p align="center">
   <a href="https://flippedoffbit.github.io/pixerver2/"><b>Open the interactive command generator</b></a><br>
-  <sub>Pick your system and options, copy the exact commands. In a clone, open <code>docs/index.html</code>.</sub>
+  <sub>Pick your system and options, copy the exact commands to download or build. In a clone, open <code>docs/index.html</code>.</sub>
 </p>
 
-Or do it by hand. You need a C/C++ compiler, CMake, Perl and
+**Build it yourself** with a C/C++ compiler, CMake, Perl and
 [Nim](https://nim-lang.org/install.html) 2.2.10 or newer, plus `nasm` on x86:
 
 ```sh
@@ -113,6 +134,19 @@ callbacks, watermarks, crops and every setting.
 
 </details>
 
+## What it is good for
+
+- **A website or app with uploads:** [AVIF and WebP in every width](docs/examples.md#responsive-images-for-a-website),
+  [square avatars](docs/examples.md#square-thumbnails) and [watermarks](docs/examples.md#watermarks) from one upload.
+- **Scripts and build steps:** convert [a file](docs/examples.md#convert-one-file),
+  [a pipe](docs/examples.md#in-a-pipe) or [a whole folder](docs/examples.md#a-whole-folder).
+- **Your own storage:** deliver to [S3, R2 or MinIO](docs/examples.md#deliver-to-s3-r2-or-minio),
+  Google Cloud, Azure, FTP or SFTP, and get [a callback](docs/examples.md#get-a-callback).
+- **Several customers on one server,** [kept apart](docs/examples.md#several-customers).
+- **Unusual file types:** [add yours](docs/adding-a-format.md) and it works everywhere.
+
+Not for resizing while a visitor waits, video, or Windows.
+
 ## Formats
 
 | Format | Read | Write | Notes |
@@ -169,20 +203,21 @@ flowchart LR
 
 | Guide | What it covers |
 |---|---|
+| [Examples and use cases](docs/examples.md) | websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript, callbacks |
 | [Adding a format](docs/adding-a-format.md) | write a codec or file type, link a C library, test it |
-| [Command generator](https://flippedoffbit.github.io/pixerver2/) | pick options, copy the build and run commands |
-| [Building](docs/building.md) | `build.sh`, container image, HEIC, updating libraries, troubleshooting |
+| [Command generator](https://flippedoffbit.github.io/pixerver2/) | pick options, copy the download, build and run commands |
+| [Building](docs/building.md) | `build.sh`, container image, HEIC, releases, updating libraries, troubleshooting |
 | [Jobs API](docs/api.md) | requests, output settings, watermarks, callbacks |
-| [Configuration](docs/configuration.md) | environment variables, tenants and keys |
+| [Configuration](docs/configuration.md) | environment variables, tenants and keys, [hardware encoding](docs/configuration.md#hardware-encoding-experimental) (untested) |
 | [Storage](docs/storage.md) | every backend and its settings |
-| [Architecture](docs/architecture.md) | life of a request, source layout, tests |
+| [Architecture](docs/architecture.md) | life of a request, source layout, tests, [examples](docs/architecture.md#examples) such as a CSV checker and a token server |
 
 ## Working with an AI assistant
 
 [AGENTS.md](AGENTS.md) tells coding assistants how the project is built,
 tested and extended; Claude Code, Codex, Cursor and others read it on their
 own. For a chat without access to the files, start with
-[llms.txt](llms.txt). To add a format, a prompt like this is enough:
+[llms.txt](docs/llms.txt), which is also [on the website](https://flippedoffbit.github.io/pixerver2/llms.txt). To add a format, a prompt like this is enough:
 
 > Read AGENTS.md and docs/adding-a-format.md. Add read and write support for
 > the TGA image format as an extension, with no C library. Run

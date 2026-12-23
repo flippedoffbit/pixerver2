@@ -26,6 +26,12 @@ proc pixerver2AvifConfigureImageForRgbLossless*(
   image: ptr avifImage
 ) {.importc: "pixerver2_avif_configure_image_for_rgb_lossless", cdecl.}
 
+proc pixerver2AvifUseVideoRange*(image: ptr avifImage) {.
+  importc: "pixerver2_avif_use_video_range", cdecl.}
+
+proc pixerver2AvifCopyYuv420*(image: ptr avifImage; output: ptr uint8) {.
+  importc: "pixerver2_avif_copy_yuv420", cdecl.}
+
 proc pixerver2WebpWithIcc*(webp: ptr uint8; webpSize: csize_t; icc: ptr uint8;
                            iccSize: csize_t; outData: ptr ptr uint8): csize_t {.
   importc: "pixerver2_webp_with_icc", cdecl.}

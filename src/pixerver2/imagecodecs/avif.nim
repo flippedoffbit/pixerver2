@@ -1,10 +1,10 @@
 ## High-level AVIF helpers for `RawImage`.
 
-import std/[json, strutils]
+import std/[json, monotimes, strutils, times]
 
 import pixerver2/rawimage
 import pixerver2/codecs/avif
-import pixerver2/imagecodecs/[cbridge, common]
+import pixerver2/imagecodecs/[cbridge, common, hardware]
 
 proc avifResultMessage(value: avifResult): string =
   $avifResultToString(value)
@@ -26,6 +26,28 @@ proc avifFormatFromSettings(settings: JsonNode; lossless: bool): avifPixelFormat
     AVIF_PIXEL_FORMAT_YUV400
   else:
     raise newException(ValueError, "unsupported AVIF pixelFormat")
+
+proc encodeAvifWith(encoder: HardwareEncoder; input: RawImage; quality: int;
+                    profile: string): seq[uint8] =
+  ## Opaque 8-bit pixels through an external encoder. Raises `HardwareError`.
+  let imagePtr = avifImageCreate(input.width.uint32, input.height.uint32, 8, AVIF_PIXEL_FORMAT_YUV420)
+  if imagePtr == nil:
+    raise newException(CodecError, "could not allocate AVIF image")
+  var yuv = newSeq[uint8](input.width * input.height * 3 div 2)
+  try:
+    pixerver2AvifUseVideoRange(imagePtr)
+    var rgb: avifRGBImage
+    avifRGBImageSetDefaults(addr rgb, imagePtr)
+    rgb.depth = 8
+    rgb.format = AVIF_RGB_FORMAT_RGBA
+    rgb.ignoreAlpha = 1
+    rgb.pixels = dataPtr(input.data)
+    rgb.rowBytes = input.stride.uint32
+    avifImageRGBToYUV(imagePtr, addr rgb).raiseAvif("AVIF RGB conversion")
+    pixerver2AvifCopyYuv420(imagePtr, addr yuv[0])
+  finally:
+    avifImageDestroy(imagePtr)
+  encodeOnHardware(encoder, yuv, input.width, input.height, quality, profile)
 
 proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ## Encodes RGBA8/RGBA16 pixels as AVIF. 16-bit pixels are stored with 10
@@ -52,6 +74,15 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
       6
 
   let yuvFormat = avifFormatFromSettings(settings, lossless)
+  let encoder = hardwareEncoder()
+  if encoder != hwNone and input.format == rgba8 and not lossless and
+      yuvFormat == AVIF_PIXEL_FORMAT_YUV420 and input.orientation == ImageOrientation(1) and
+      hardwareAccepts(input.width, input.height) and not hasVisibleAlpha(input):
+    try:
+      return encodeAvifWith(encoder, input, quality, profileToEmbed(input, settings))
+    except HardwareError as e:
+      reportFallback(encoder, e.msg)
+
   # AVIF stores at most 12 bits per channel; 10 is what every decoder reads.
   let depth = if input.format == rgba8: 8'u32 elif lossless: 12'u32 else: 10'u32
   let imagePtr = avifImageCreate(input.width.uint32, input.height.uint32, depth, yuvFormat)
@@ -137,6 +168,38 @@ proc decodeAvif*(data: openArray[uint8]): RawImage =
       avifImageDestroy(imagePtr)
   finally:
     avifDecoderDestroy(decoder)
+
+proc tryHardware*(): bool =
+  ## `pixerver2 hardware`: encodes a picture with every hardware encoder,
+  ## checks the result and prints what happened. True when one works.
+  var image = initRawImage(1280, 720)
+  image.alphaMode = alphaNone
+  for y in 0 ..< 720:
+    for x in 0 ..< 1280:
+      let at = image.rowOffset(y) + x * 4
+      for c, value in [x * 255 div 1279, y * 255 div 719, 128, 255]:
+        image.data[at + c] = uint8(value)
+  for encoder in [hwNvenc, hwQsv, hwVaapi, hwAmf, hwSvtAv1]:
+    let name = alignLeft($encoder, 8)
+    let started = getMonoTime()
+    try:
+      let data = encodeAvifWith(encoder, image, 75, "")
+      let ms = (getMonoTime() - started).inMilliseconds
+      let back = decodeAvif(data)
+      var difference = 0
+      if (back.width, back.height) == (1280, 720):
+        for y in 0 ..< 720:
+          for x in 0 ..< 1280 * 4:
+            difference += abs(back.data[back.rowOffset(y) + x].int -
+                              image.data[image.rowOffset(y) + x].int)
+      if (back.width, back.height) != (1280, 720) or difference > 4 * 1280 * 720 * 4:
+        echo name, "WRONG PICTURE, do not use it"
+      else:
+        echo name, "works: ", ms, " ms, ", data.len, " bytes",
+          (if encoder == hwSvtAv1: " (software, only for comparison)" else: "")
+        if encoder != hwSvtAv1: result = true
+    except HardwareError, CodecError:
+      echo name, "no: ", getCurrentExceptionMsg().splitLines()[0]
 
 proc sniffAvif(data: openArray[uint8]): bool =
   hasBrand(data, ["avif", "avis"])
