@@ -8,6 +8,9 @@
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
 ##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##   PIXERVER_TENANTS_FILE         JSON file seeding tenants and keys at startup
+##                                 (see tenants.loadTenants); admin API changes
+##                                 are kept in memory only
 ##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
 ##                                 reach loopback/private addresses (default false)
 ##
@@ -16,7 +19,7 @@
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
 ##   pixerver2 version       print the version
 
-import std/[asyncdispatch, cpuinfo, httpclient, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, httpclient, json, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -26,6 +29,7 @@ const Version* = NimblePkgVersion
 import pixerver2/api
 import pixerver2/jobs
 import pixerver2/server
+import pixerver2/tenants
 
 proc envInt(name: string; default: int): int =
   let raw = getEnv(name).strip()
@@ -89,6 +93,13 @@ proc runService*() =
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
   if allowPrivate:
     echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
+  let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
+  if tenantsFile.len > 0:
+    try:
+      let count = app.tenants.loadTenants(parseFile(tenantsFile))
+      echo "pixerver2: loaded ", count, " tenants from ", tenantsFile
+    except CatchableError as e:
+      quit("could not load PIXERVER_TENANTS_FILE: " & e.msg, 2)
   # Leave room for multipart framing and the JSON spec on top of the file.
   let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024)
   mountApi(s, app)

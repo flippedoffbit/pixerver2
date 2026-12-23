@@ -10,7 +10,7 @@
 ## Contents do not survive a restart; tenants are provisioned through the
 ## admin API.
 
-import std/[options, strutils, tables, algorithm]
+import std/[json, options, strutils, tables, algorithm]
 
 import pixerver2/netpolicy
 
@@ -132,3 +132,43 @@ proc keyNames*(tenant: Tenant): seq[string] =
   for name in tenant.keys.keys:
     result.add name
   result.sort()
+
+proc loadTenants*(store: TenantStore; doc: JsonNode): int =
+  ## Seeds the store from a JSON document and returns the number of tenants:
+  ##
+  ##   {"tenants": {"acme": {"token": "...", "allowedHosts": ["*.acme.com"],
+  ##                         "keys": {"dir-config": {"path": "out"},
+  ##                                  "cb-token": "secret"}}}}
+  ##
+  ## Object/array key values are stored as JSON text, strings as-is. The
+  ## whole document is validated before anything is added.
+  if doc == nil or doc.kind != JObject or not doc.hasKey("tenants") or
+      doc["tenants"].kind != JObject:
+    raise newException(TenantError, "tenants file must be {\"tenants\": {...}}")
+  let staged = newTenantStore()
+  for id, entry in doc["tenants"].pairs:
+    if entry.kind != JObject or not entry.hasKey("token") or entry["token"].kind != JString:
+      raise newException(TenantError, "tenant '" & id & "' needs a string token")
+    discard staged.upsertTenant(id, entry["token"].getStr())
+    let tenant = staged.getTenant(id)
+    if entry.hasKey("allowedHosts"):
+      if entry["allowedHosts"].kind != JArray:
+        raise newException(TenantError, "tenant '" & id & "' allowedHosts must be an array")
+      var hosts: seq[string]
+      for h in entry["allowedHosts"]:
+        if h.kind != JString:
+          raise newException(TenantError, "tenant '" & id & "' allowedHosts must be strings")
+        hosts.add h.getStr()
+      tenant.setAllowedHosts(hosts)
+    if entry.hasKey("keys"):
+      if entry["keys"].kind != JObject:
+        raise newException(TenantError, "tenant '" & id & "' keys must be an object")
+      for name, value in entry["keys"].pairs:
+        tenant.setKey(name, if value.kind == JString: value.getStr() else: $value)
+  for id, tenant in staged.tenants:
+    if id in store.tenants:
+      raise newException(TenantError, "tenant '" & id & "' already exists")
+  for id, tenant in staged.tenants:
+    store.tenants[id] = tenant
+    store.byToken[tenant.token] = id
+    inc result
