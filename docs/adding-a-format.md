@@ -24,7 +24,7 @@ editing, so your fork stays easy to update.
 
 The name is lowercase letters and digits. `extensions/myformat/codec.nim` now
 holds a tiny format that passes every test. Replace its parts one at a time
-and keep the tests passing. [`extensions/qoi`](../extensions/qoi/codec.nim) is
+and keep the tests passing. [`extensions/qoi`](https://github.com/flippedoffbit/pixerver2/blob/main/extensions/qoi/codec.nim) is
 a complete real format in under 150 lines.
 
 When it works:
@@ -170,14 +170,14 @@ Good to know:
 - `cmake_install` builds a static release library and installs it into
   `$PREFIX`. For other build systems, write the commands yourself; they can
   use `$HERE` (this folder), `$PREFIX`, `$BUILD`, `$JOBS`, `$CC`, `$CXX` and
-  `$AR`. The recipes in [`scripts/deps/`](../scripts/deps) have the same form.
+  `$AR`. The recipes in [`scripts/deps/`](https://github.com/flippedoffbit/pixerver2/tree/main/scripts/deps) have the same form.
 - To use a library pixerver2 already builds, name it: `needs="zlib"`.
 - Link static libraries only (`.a`), or the container image cannot be built.
   C++ libraries also need `{.passL: "-lstdc++".}` on Linux, `-lc++` on macOS.
 - Free what the library allocates in a `finally` block.
 - C code that reports errors with `longjmp` must not jump over Nim code. Write
   a small C function around it, as
-  [`pngbridge.c`](../src/pixerver2/imagecodecs/pngbridge.c) does.
+  [`pngbridge.c`](https://github.com/flippedoffbit/pixerver2/blob/main/src/pixerver2/imagecodecs/pngbridge.c) does.
 - Check the library's license. Everything is linked into one binary, which
   makes GPL and LGPL libraries a decision for whoever distributes it.
 - Run `./build.sh notices` and commit the result.

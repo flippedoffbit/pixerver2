@@ -3,8 +3,36 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pixerver2 build command generator</title>
-<meta name="description" content="Pick your options and copy the exact commands to build and run pixerver2.">
+<title>pixerver2: self-hosted image conversion to AVIF, WebP and JPEG XL</title>
+<meta name="description" content="Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.">
+<link rel="canonical" href="https://flippedoffbit.github.io/pixerver2/">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="pixerver2: self-hosted image conversion">
+<meta property="og:description" content="Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.">
+<meta property="og:url" content="https://flippedoffbit.github.io/pixerver2/">
+<meta property="og:image" content="https://flippedoffbit.github.io/pixerver2/assets/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+ "@context": "https://schema.org",
+ "@type": "SoftwareApplication",
+ "name": "pixerver2",
+ "description": "Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.",
+ "url": "https://flippedoffbit.github.io/pixerver2/",
+ "image": "https://flippedoffbit.github.io/pixerver2/assets/social.png",
+ "applicationCategory": "DeveloperApplication",
+ "operatingSystem": "Linux, macOS",
+ "license": "https://opensource.org/license/mit",
+ "downloadUrl": "https://github.com/flippedoffbit/pixerver2/releases/latest",
+ "sameAs": "https://github.com/flippedoffbit/pixerver2",
+ "offers": {
+  "@type": "Offer",
+  "price": "0",
+  "priceCurrency": "USD"
+ }
+}
+</script>
 <style>
 :root {
   color-scheme: light dark;
@@ -22,8 +50,11 @@ body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.5;
   font: 16px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
 main { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
 header img { width: 100%; display: block; }
-h1 { font-size: 28px; margin: 28px 0 4px; letter-spacing: -.02em; }
-.lead { margin: 0 0 28px; color: var(--soft); }
+h1 { font-size: 32px; line-height: 1.2; margin: 32px 0 10px; letter-spacing: -.02em; text-wrap: balance; }
+main > h2 { font-size: 24px; margin: 44px 0 4px; letter-spacing: -.01em; }
+.lead { margin: 0 0 24px; color: var(--soft); max-width: 72ch; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px 32px; margin: 0; padding: 0; list-style: none; }
+.facts b { display: block; }
 .columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 32px; align-items: start; }
 fieldset { border: 0; padding: 0; margin: 0 0 26px; min-width: 0; }
 legend { font-weight: 650; padding: 0; margin-bottom: 10px; }
@@ -67,7 +98,15 @@ a { color: var(--accent); }
 <body>
 <main>
 <header><img src="assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary"></header>
-<h1>Build command generator</h1>
+<h1>Convert images to AVIF, WebP and JPEG XL on your own server</h1>
+<p class="lead">pixerver2 turns one upload into every format and size you need and delivers the files to your storage. It is a single small program with an HTTP API and a command line, free and open source under the MIT license.</p>
+<ul class="facts">
+  <li><b>Reads and writes</b> JPEG, PNG, WebP, AVIF, JPEG XL and QOI. Reads HEIC when built with it.</li>
+  <li><b>Delivers to</b> S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder.</li>
+  <li><b>Yours to extend</b> <a href="adding-a-format.html">Add an image codec or file type</a> as one folder, in Nim, C or C++.</li>
+</ul>
+
+<h2 id="get">Get it</h2>
 <p class="lead">Pick your options and copy the exact commands. Nothing leaves this page.</p>
 
 <div class="columns">
@@ -75,9 +114,19 @@ a { color: var(--accent); }
   <fieldset>
     <legend>What do you want?</legend>
     <div class="choices">
-      <label class="choice"><input type="radio" name="goal" value="binary" checked><span>Program for this computer<small>The service and the command line converter, on macOS or Linux</small></span></label>
+      <label class="choice"><input type="radio" name="goal" value="download" checked><span>Download it<small>Ready to run. Without HEIC: build it yourself to read iPhone photos</small></span></label>
+      <label class="choice"><input type="radio" name="goal" value="binary"><span>Build it for this computer<small>With HEIC and your own formats, on macOS or Linux</small></span></label>
       <label class="choice"><input type="radio" name="goal" value="image"><span>Container image<small>About 30 MB. Only needs Docker and Git on this computer</small></span></label>
       <label class="choice"><input type="radio" name="goal" value="static"><span>Static Linux program<small>One file for any Linux with the same type of processor. Built on Alpine Linux</small></span></label>
+    </div>
+  </fieldset>
+
+  <fieldset data-for="download">
+    <legend>Your system</legend>
+    <div class="choices row">
+      <label class="choice"><input type="radio" name="platform" value="linux-x64" checked><span>Linux<small>Intel, AMD</small></span></label>
+      <label class="choice"><input type="radio" name="platform" value="linux-arm64"><span>Linux<small>ARM, 64-bit</small></span></label>
+      <label class="choice"><input type="radio" name="platform" value="macos-arm64"><span>macOS<small>Apple silicon</small></span></label>
     </div>
   </fieldset>
 
@@ -91,7 +140,7 @@ a { color: var(--accent); }
     </div>
   </fieldset>
 
-  <fieldset>
+  <fieldset data-for="binary image static">
     <legend>Options</legend>
     <div class="choices">
       <label class="choice"><input type="checkbox" name="clone" checked><span>I don't have the source yet<small>Adds the steps to install tools and clone</small></span></label>
@@ -105,7 +154,7 @@ a { color: var(--accent); }
   <fieldset>
     <legend>Details</legend>
     <div class="fields">
-      <label class="field"><span>Parallel jobs</span><input name="jobs" inputmode="numeric" placeholder="all cores"><small>Use 2 to 4 on small or shared machines</small></label>
+      <label class="field" data-for="binary image static"><span>Parallel jobs</span><input name="jobs" inputmode="numeric" placeholder="all cores"><small>Use 2 to 4 on small or shared machines</small></label>
       <label class="field" data-for="image"><span>Image name</span><input name="image" placeholder="pixerver2:latest" spellcheck="false"></label>
       <label class="field"><span>Port</span><input name="port" inputmode="numeric" placeholder="8080"></label>
       <label class="field"><span>Largest upload, MB</span><input name="upload" inputmode="numeric" placeholder="100"></label>
@@ -125,16 +174,20 @@ a { color: var(--accent); }
 
 <footer>
   More in the guides:
-  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md">building</a>,
-  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/configuration.md">configuration</a> and
-  <a href="https://github.com/flippedoffbit/pixerver2/blob/main/docs/adding-a-format.md">adding a format</a>.
+  <a href="building.html">building</a>,
+  <a href="api.html">jobs API</a>,
+  <a href="configuration.html">configuration</a>,
+  <a href="storage.html">storage</a>,
+  <a href="adding-a-format.html">adding a format</a> and
+  <a href="architecture.html">architecture</a>.
+  The source is <a href="https://github.com/flippedoffbit/pixerver2">on GitHub</a>, with all <a href="https://github.com/flippedoffbit/pixerver2/releases">releases</a>.
 </footer>
 <p id="status" role="status" style="position:absolute;clip-path:inset(50%)"></p>
 </main>
 
 <script>
 "use strict";
-const DEFAULTS = { goal: "binary", os: "macos", clone: true, heic: true, test: false,
+const DEFAULTS = { goal: "download", platform: "linux-x64", os: "macos", clone: true, heic: true, test: false,
   force: false, verbose: false, jobs: "", image: "", port: "", upload: "" };
 
 const TOOLS = {
@@ -159,10 +212,15 @@ const problem = (name, value) => value === "" ? "" : CHECKS[name](value);
 function buildSteps(options) {
   const o = { ...options };
   for (const name in CHECKS) if (problem(name, o[name])) o[name] = "";
-  const image = o.goal === "image";
+  const image = o.goal === "image", download = o.goal === "download";
+  const program = download ? "./pixerver2" : "build/pixerver2";
   const steps = [];
 
-  if (o.clone) {
+  if (download) {
+    steps.push({ title: "Download", note: o.platform === "macos-arm64"
+      ? "Needs macOS 13 or newer." : "Works on any distribution.",
+      code: "curl -fsSL " + RELEASE + "pixerver2-" + o.platform + ".tar.gz | tar -xz\ncd pixerver2" });
+  } else if (o.clone) {
     if (image) {
       steps.push({ title: "Get the source", note: "Needs Git and Docker.", code: clone });
     } else {
@@ -180,7 +238,9 @@ function buildSteps(options) {
   const setup = line(...heicFlag, "setup");
   const force = o.force ? ["--force"] : [];
 
-  if (image) {
+  if (download) {
+    // nothing to build
+  } else if (image) {
     steps.push({ title: "Build the image", note: "10 to 20 minutes the first time.",
       code: setup + "\n" + (o.image ? "IMAGE=" + o.image + " " : "") +
         // Unlike the other commands, "image" leaves HEIC out by default.
@@ -191,7 +251,7 @@ function buildSteps(options) {
   } else {
     steps.push({ title: "Build", note: "A few minutes the first time.", code: line(...speed, ...heicFlag, ...force) });
   }
-  if (o.test && !image) steps.push({ title: "Test", code: line(...heicFlag, "test") });
+  if (o.test && !image && !download) steps.push({ title: "Test", code: line(...heicFlag, "test") });
 
   const token = "export PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24)\n";
   if (image) {
@@ -205,11 +265,12 @@ function buildSteps(options) {
   } else {
     steps.push({ title: "Run the service", code: token +
       (o.port ? "PIXERVER_PORT=" + o.port + " " : "") +
-      (o.upload ? "PIXERVER_MAX_UPLOAD_MB=" + o.upload + " " : "") + "build/pixerver2" });
-    steps.push({ title: "Or convert a file", code: "build/pixerver2 convert photo.jpg photo.avif --width 1600" });
+      (o.upload ? "PIXERVER_MAX_UPLOAD_MB=" + o.upload + " " : "") + program });
+    steps.push({ title: "Or convert a file", code: program + " convert photo.jpg photo.avif --width 1600" });
   }
   return steps;
 }
+const RELEASE = "https://github.com/flippedoffbit/pixerver2/releases/latest/download/";
 const clone = "git clone https://github.com/flippedoffbit/pixerver2\ncd pixerver2";
 
 /* ---- page ---- */

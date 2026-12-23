@@ -2,6 +2,8 @@
   <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary" width="100%"></a>
 </p>
 
+<h1 align="center">Self-hosted image conversion to AVIF, WebP and JPEG XL</h1>
+
 <p align="center">
   <a href="https://github.com/flippedoffbit/pixerver2/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/flippedoffbit/pixerver2/test.yml?branch=main&style=flat-square&label=tests" alt="Test status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f97316?style=flat-square" alt="MIT license"></a>
@@ -37,19 +39,37 @@ converter, and a codec platform you extend by adding a folder.
 
 ## Quick start
 
+**Download** the program for your system, unpack it and run it:
+
+| | |
+|---|---|
+| Linux, Intel or AMD | [pixerver2-linux-x64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-x64.tar.gz) |
+| Linux, 64-bit ARM | [pixerver2-linux-arm64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-arm64.tar.gz) |
+| macOS 13 or newer, Apple silicon | [pixerver2-macos-arm64.tar.gz](https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-macos-arm64.tar.gz) |
+
+```sh
+curl -fsSL https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-x64.tar.gz | tar -xz
+pixerver2/pixerver2 convert photo.jpg photo.avif
+```
+
+> [!NOTE]
+> Downloads leave out HEIC, for [license and patent reasons](docs/building.md#heic).
+> Building it yourself is recommended: you get HEIC, which iPhone photos need,
+> and your own formats. Windows is not supported.
+
 <a href="https://flippedoffbit.github.io/pixerver2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/generator-dark.webp">
-    <img src="docs/assets/generator-light.webp" alt="The build command generator: options on the left, commands to copy on the right" width="100%">
+    <img src="docs/assets/generator-light.webp" alt="The command generator: options on the left, commands to copy on the right" width="100%">
   </picture>
 </a>
 
 <p align="center">
   <a href="https://flippedoffbit.github.io/pixerver2/"><b>Open the interactive command generator</b></a><br>
-  <sub>Pick your system and options, copy the exact commands. In a clone, open <code>docs/index.html</code>.</sub>
+  <sub>Pick your system and options, copy the exact commands to download or build. In a clone, open <code>docs/index.html</code>.</sub>
 </p>
 
-Or do it by hand. You need a C/C++ compiler, CMake, Perl and
+**Build it yourself** with a C/C++ compiler, CMake, Perl and
 [Nim](https://nim-lang.org/install.html) 2.2.10 or newer, plus `nasm` on x86:
 
 ```sh

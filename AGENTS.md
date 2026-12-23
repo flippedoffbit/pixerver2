@@ -82,5 +82,8 @@ rather than `nim c -r`, which can miss a newly added format.
 - Do not commit anything from `build/`, or binaries.
 - Do not run destructive cleanup commands without asking.
 - Documentation lives in `docs/`. Change it together with the behavior.
-- `docs/index.html` generates build commands. Update it when an option of
+- `docs/` is also the website, built by Jekyll. A new guide needs a title and a
+  description in `docs/_config.yml` and a link in `docs/_layouts/default.html`.
+  Link to files outside `docs/` with their full GitHub address.
+- `docs/index.html` generates download and build commands. Update it when an option of
   `build.sh` changes; it must stay one file without dependencies.

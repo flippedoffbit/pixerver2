@@ -1,0 +1,142 @@
+name: Release
+
+# A tag such as v0.2.0 builds, tests and publishes the downloads. The version
+# in pixerver2.nimble has to match. Pull requests that touch the build only
+# try it out. HEIC is left out; see docs/building.md.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Dockerfile
+      - build.sh
+      - scripts/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag matches pixerver2.nimble
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "::error::the tag is $GITHUB_REF_NAME, but pixerver2.nimble says $version"; exit 1; }
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static program in Alpine
+        run: ./build.sh --no-heic setup && ./build.sh --no-heic image
+      - name: Test the image
+        run: scripts/image-test.sh pixerver2:latest
+      - name: Take the program out and try it here
+        run: |
+          id=$(docker create pixerver2:latest)
+          docker cp "$id:/pixerver2" "$RUNNER_TEMP/pixerver2"
+          docker rm -v "$id" >/dev/null
+          cd "$RUNNER_TEMP"
+          file pixerver2
+          ./pixerver2 formats
+          ./pixerver2 convert "$GITHUB_WORKSPACE/docs/assets/generator-light.webp" a.avif b.jxl c.jpg d.png e.qoi --width 300
+      - run: scripts/package.sh "$RUNNER_TEMP/pixerver2" pixerver2-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pixerver2-linux-${{ matrix.arch }}
+          path: build/dist/*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      NIM_VERSION: 2.2.10
+      NIM_SHA256: 9a3b012d0680d11d6163dd2f145470b090c1045f5e634f42daf119bea1cb2b5e
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nim
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/nim.tar.xz" "https://nim-lang.org/download/nim-$NIM_VERSION-macosx_arm64.tar.xz"
+          echo "$NIM_SHA256  $RUNNER_TEMP/nim.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nim-$NIM_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: ./build.sh --no-heic
+      - name: Test
+        run: ./build.sh --no-heic test codecs color service
+      - name: Check what it needs
+        run: |
+          strip build/pixerver2
+          codesign --verify build/pixerver2
+          build/pixerver2 convert docs/assets/generator-light.webp a.avif b.jxl c.jpg d.png e.qoi --width 300
+          vtool -show-build build/pixerver2 | grep -q 'minos 13.0' || { echo "::error::needs a newer macOS than 13"; exit 1; }
+          if otool -L build/pixerver2 | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "::error::links libraries that are not part of macOS"; exit 1; fi
+      - run: scripts/package.sh build/pixerver2 pixerver2-macos-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pixerver2-macos-arm64
+          path: build/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [linux, macos]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          [ "$(ls *.tar.gz | wc -l)" -eq 3 ]
+          sha256sum *.tar.gz > SHA256SUMS
+          cat > ../notes.md <<'EOF'
+          | Download | For |
+          |---|---|
+          | `pixerver2-linux-x64.tar.gz` | Linux on Intel and AMD, any distribution |
+          | `pixerver2-linux-arm64.tar.gz` | Linux on 64-bit ARM, any distribution |
+          | `pixerver2-macos-arm64.tar.gz` | macOS 13 or newer on Apple silicon |
+
+          Unpack and run `./pixerver2`. HEIC input (iPhone photos) is not included; [build it yourself](https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md#heic) for that. `SHA256SUMS` has the checksums.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "pixerver2 ${GITHUB_REF_NAME#v}" --notes-file ../notes.md --generate-notes \
+            *.tar.gz SHA256SUMS
