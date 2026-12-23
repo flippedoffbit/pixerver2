@@ -10,9 +10,9 @@
 ##   ranges are refused. Redirects are never followed by the clients that use
 ##   this, so a public host cannot bounce a request inward.
 ##
-## Resolution happens right before connecting; a hostile DNS server could
-## still answer differently on the second lookup (DNS rebinding). Use
-## `allowedHosts` for tenants whose endpoints are known in advance.
+## `resolveDestination` returns the addresses it checked so the caller can
+## connect to exactly those (libcurl's CURLOPT_RESOLVE), which closes the
+## DNS-rebinding gap between checking and connecting.
 
 import std/[nativesockets, net, strutils, uri]
 
@@ -79,11 +79,12 @@ proc urlHost*(url: string): string =
   if result.startsWith("[") and result.endsWith("]"):
     result = result[1 .. ^2]
 
-proc checkUrlShape*(policy: NetPolicy; url, what: string) =
+proc checkUrlShape*(policy: NetPolicy; url, what: string;
+                    schemes: openArray[string] = ["http", "https"]) =
   ## Static checks (scheme, host, allowlist) that need no DNS.
   let parsed = parseUri(url)
-  if parsed.scheme.toLowerAscii() notin ["http", "https"]:
-    raise newException(NetPolicyError, what & " must be an http(s) URL")
+  if parsed.scheme.toLowerAscii() notin schemes:
+    raise newException(NetPolicyError, what & " must be a " & schemes.join("/") & " URL")
   let host = urlHost(url)
   if host.len == 0:
     raise newException(NetPolicyError, what & " must include a host")
@@ -115,10 +116,12 @@ proc resolveAll(host: string): seq[IpAddress] =
   finally:
     freeAddrInfo(info)
 
-proc checkDestination*(policy: NetPolicy; url, what: string) =
+proc resolveDestination*(policy: NetPolicy; url, what: string;
+                         schemes: openArray[string] = ["http", "https"]): seq[IpAddress] =
   ## Static checks plus resolution: refuses hosts with any non-public address
-  ## unless private networks are allowed.
-  checkUrlShape(policy, url, what)
+  ## unless private networks are allowed. Returns the checked addresses
+  ## (empty when private networks are allowed and nothing needs pinning).
+  checkUrlShape(policy, url, what, schemes)
   if policy.allowPrivate:
     return
   let host = urlHost(url)
@@ -133,3 +136,31 @@ proc checkDestination*(policy: NetPolicy; url, what: string) =
     if not isPublicAddress(ip):
       raise newException(NetPolicyError, what & " host '" & host &
         "' resolves to a non-public address (" & $ip & ")")
+  addrs
+
+proc checkDestination*(policy: NetPolicy; url, what: string;
+                       schemes: openArray[string] = ["http", "https"]) =
+  discard resolveDestination(policy, url, what, schemes)
+
+proc defaultPort*(scheme: string): int =
+  case scheme.toLowerAscii()
+  of "https": 443
+  of "http": 80
+  of "ftp": 21
+  of "ftps": 990
+  of "sftp", "scp": 22
+  else: 0
+
+proc resolvePins*(url: string; addrs: openArray[IpAddress]): seq[string] =
+  ## CURLOPT_RESOLVE entries ("host:port:addr,addr") pinning `url`'s host.
+  if addrs.len == 0:
+    return
+  let parsed = parseUri(url)
+  let host = urlHost(url)
+  if isIpAddress(host):
+    return
+  let port = if parsed.port.len > 0: parsed.port else: $defaultPort(parsed.scheme)
+  var list: seq[string]
+  for ip in addrs:
+    list.add(if ip.family == IpAddressFamily.IPv6: "[" & $ip & "]" else: $ip)
+  @[host & ":" & port & ":" & list.join(",")]

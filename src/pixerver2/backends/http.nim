@@ -11,7 +11,7 @@
 ## be {"bearer": "..."}, {"basic": {"username": "...", "password": "..."}},
 ## or {"header": "X-Api-Key", "value": "..."}.
 
-import std/[base64, httpclient, json, strutils]
+import std/[base64, json, strutils]
 
 import pixerver2/httpout
 import pixerver2/netpolicy

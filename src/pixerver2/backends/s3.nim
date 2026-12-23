@@ -15,7 +15,7 @@
 ## credentials (JSON, from credentialsKey):
 ##   {"accessKeyId": "...", "secretAccessKey": "...", "sessionToken": "..."}
 
-import std/[httpclient, json, strutils, times, uri]
+import std/[json, strutils, times, uri]
 
 import pixerver2/crypto
 import pixerver2/httpout

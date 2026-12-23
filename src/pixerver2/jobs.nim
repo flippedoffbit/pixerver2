@@ -7,12 +7,13 @@
 ##
 ## Results are kept in memory for `retention` after they finish, for polling.
 ## When the request named a callback URL, the final result is POSTed there
-## (with the tenant's callback bearer token) and retried with backoff.
+## (with the tenant's callback bearer token) by a small pool of callback
+## threads, retried with backoff.
 
-import std/[asyncdispatch, httpclient, json, tables, times]
-when defined(ssl):
-  import std/net
+import std/[asyncdispatch, atomics, json, os, tables, times]
 
+import pixerver2/curl
+import pixerver2/httpout
 import pixerver2/netpolicy
 import pixerver2/pipeline
 import pixerver2/spec
@@ -49,18 +50,31 @@ type
     data: pointer ## allocShared buffer owned by the worker once sent
     len: int
 
+  CallbackItem = object
+    jobId: string        ## empty: shutdown sentinel
+    url, token, body: string
+    delaysMs: seq[int]
+    timeoutMs: int
+    allowPrivate: bool
+
   WorkEventKind = enum
     eventStarted
     eventFinished
+    eventCallbackAttempt
+    eventCallbackDone
 
   WorkEvent = object
     kind: WorkEventKind
     jobId: string
     report: JobReport
+    delivered: bool
+    attempts: int
+    error: string
 
   JobManager* = ref object
     jobs: Table[string, JobRecord]
     workers: seq[Thread[void]]
+    callbackThreads: seq[Thread[void]]
     pending: int
     running: bool
     retention*: Duration
@@ -68,12 +82,14 @@ type
     callbackDelaysMs*: seq[int] ## waits before each retry
     callbackTimeoutMs*: int
     allowPrivateNetworks*: bool ## let callbacks reach private addresses
-    when defined(ssl):
-      sslContext: SslContext
+
+const CallbackThreads = 4
 
 var
   workQueue: Channel[WorkItem]
+  callbackQueue: Channel[CallbackItem]
   workEvents: Channel[WorkEvent]
+  stopping: Atomic[bool]
   managerActive = false
 
 proc workerLoop() {.thread.} =
@@ -156,54 +172,66 @@ proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
 # ---------------------------------------------------------------------------
 # Callbacks
 
-proc newCallbackClient(m: JobManager): AsyncHttpClient =
-  when defined(ssl):
-    # Created on first use: verifies peers against SSL_CERT_FILE/SSL_CERT_DIR
-    # when set, otherwise the usual system CA bundle locations.
-    if m.sslContext == nil:
-      m.sslContext = newContext(verifyMode = CVerifyPeerUseEnvVars)
-    newAsyncHttpClient(userAgent = "pixerver2", sslContext = m.sslContext)
-  else:
-    newAsyncHttpClient(userAgent = "pixerver2")
+proc pausable(ms: int): bool =
+  ## Sleeps up to `ms`; returns false when the manager is shutting down.
+  var left = ms
+  while left > 0:
+    if stopping.load():
+      return false
+    let step = min(left, 50)
+    sleep(step)
+    left -= step
+  not stopping.load()
 
-proc deliverCallback(m: JobManager; rec: JobRecord) {.async.} =
-  let body = $rec.toJson(includeCallback = false)
+proc deliver(item: CallbackItem): WorkEvent =
+  result = WorkEvent(kind: eventCallbackDone, jobId: item.jobId)
+  var pins: seq[string]
   try:
-    checkDestination(NetPolicy(allowPrivate: m.allowPrivateNetworks), rec.callback.url,
-                     "callbackUrl")
+    pins = resolvePins(item.url,
+      resolveDestination(NetPolicy(allowPrivate: item.allowPrivate), item.url, "callbackUrl"))
   except NetPolicyError as e:
-    # A policy refusal will not change on retry.
-    rec.callbackAttempts = 0
-    rec.callbackError = e.msg
-    rec.callbackStatus = callbackFailed
+    result.error = e.msg # a refusal will not change on retry
     return
-  for attempt in 0 .. m.callbackDelaysMs.len:
-    if attempt > 0:
-      await sleepAsync(m.callbackDelaysMs[attempt - 1])
-    inc rec.callbackAttempts
-    var client: AsyncHttpClient
+  let headers = newHttpHeaders({"Content-Type": "application/json",
+                                "X-Pixerver-Job": item.jobId})
+  if item.token.len > 0:
+    headers["Authorization"] = "Bearer " & item.token
+  for attempt in 0 .. item.delaysMs.len:
+    if attempt > 0 and not pausable(item.delaysMs[attempt - 1]):
+      result.error &= " (shutting down)"
+      return
+    inc result.attempts
+    workEvents.send(WorkEvent(kind: eventCallbackAttempt, jobId: item.jobId,
+                              attempts: result.attempts, error: result.error))
     try:
-      client = m.newCallbackClient()
-      client.headers = newHttpHeaders({"Content-Type": "application/json",
-                                       "X-Pixerver-Job": rec.id})
-      if rec.callback.token.len > 0:
-        client.headers["Authorization"] = "Bearer " & rec.callback.token
-      let fut = client.request(rec.callback.url, HttpPost, body)
-      if await withTimeout(fut, m.callbackTimeoutMs):
-        let code = fut.read().code.int
-        if code in 200 .. 299:
-          rec.callbackStatus = callbackDelivered
-          rec.callbackError = ""
-          return
-        rec.callbackError = "callback endpoint returned HTTP " & $code
-      else:
-        rec.callbackError = "callback timed out after " & $m.callbackTimeoutMs & " ms"
+      let resp = sendOnce(pins, HttpPost, item.url, headers, item.body, item.timeoutMs)
+      if resp.code in 200 .. 299:
+        result.delivered = true
+        result.error = ""
+        return
+      result.error = "callback endpoint returned HTTP " & $resp.code
+    except CurlError as e:
+      result.error = "callback failed: " & e.msg
+
+proc callbackLoop() {.thread.} =
+  while true:
+    let item = callbackQueue.recv()
+    if item.jobId.len == 0:
+      break
+    var event: WorkEvent
+    try:
+      event = deliver(item)
     except CatchableError as e:
-      rec.callbackError = "callback failed: " & e.msg
-    finally:
-      if client != nil:
-        client.close()
-  rec.callbackStatus = callbackFailed
+      event = WorkEvent(kind: eventCallbackDone, jobId: item.jobId,
+                        error: "callback failed: " & e.msg)
+    workEvents.send(event)
+
+proc queueCallback(m: JobManager; rec: JobRecord) =
+  rec.callbackStatus = callbackPending
+  callbackQueue.send(CallbackItem(
+    jobId: rec.id, url: rec.callback.url, token: rec.callback.token,
+    body: $rec.toJson(includeCallback = false), delaysMs: m.callbackDelaysMs,
+    timeoutMs: m.callbackTimeoutMs, allowPrivate: m.allowPrivateNetworks))
 
 # ---------------------------------------------------------------------------
 # Manager
@@ -226,8 +254,13 @@ proc handle(m: JobManager; event: WorkEvent) =
       of outcomePartial: statusPartial
       of outcomeFailed: statusFailed
     if rec.callback.url.len > 0:
-      rec.callbackStatus = callbackPending
-      asyncCheck m.deliverCallback(rec)
+      m.queueCallback(rec)
+  of eventCallbackAttempt:
+    rec.callbackAttempts = event.attempts
+  of eventCallbackDone:
+    rec.callbackAttempts = event.attempts
+    rec.callbackError = event.error
+    rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
 
 proc pump(m: JobManager) {.async.} =
   while m.running:
@@ -255,7 +288,9 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   if managerActive:
     raise newException(ValueError, "a JobManager is already running in this process")
   managerActive = true
+  stopping.store(false)
   workQueue.open()
+  callbackQueue.open()
   workEvents.open()
   result = JobManager(jobs: initTable[string, JobRecord](), retention: retention,
                       maxPending: maxPending, running: true,
@@ -264,6 +299,9 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   result.workers.setLen(max(1, workers))
   for i in 0 ..< result.workers.len:
     createThread(result.workers[i], workerLoop)
+  result.callbackThreads.setLen(CallbackThreads)
+  for i in 0 ..< CallbackThreads:
+    createThread(result.callbackThreads[i], callbackLoop)
   asyncCheck result.pump()
 
 proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
@@ -297,6 +335,11 @@ proc shutdown*(m: JobManager) =
   for _ in 0 ..< m.workers.len:
     workQueue.send(WorkItem())
   joinThreads(m.workers)
+  stopping.store(true) # pending callback retries give up
+  for _ in 0 ..< m.callbackThreads.len:
+    callbackQueue.send(CallbackItem())
+  joinThreads(m.callbackThreads)
   workQueue.close()
+  callbackQueue.close()
   workEvents.close()
   managerActive = false

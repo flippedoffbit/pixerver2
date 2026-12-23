@@ -12,3 +12,6 @@ vendor/libjxl/testdata
 vendor/libavif/tests
 vendor/aom/test
 vendor/libyuv/unit_test
+vendor/curl/tests
+vendor/curl/docs
+vendor/libssh2/tests

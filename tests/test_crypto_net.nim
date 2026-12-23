@@ -59,3 +59,19 @@ suite "network policy":
     checkUrlShape(restricted, "https://hooks.example.com/x", "callbackUrl")
     expect NetPolicyError:
       checkUrlShape(restricted, "https://evil.test/x", "callbackUrl")
+
+suite "address pinning":
+  test "pins name the host, port and every checked address":
+    let v4 = parseIpAddress("93.184.215.14")
+    let v6 = parseIpAddress("2606:2800:21f:cb07:6820:80da:af6b:8b2c")
+    check resolvePins("https://example.com/x", [v4, v6]) ==
+      @["example.com:443:93.184.215.14,[2606:2800:21f:cb07:6820:80da:af6b:8b2c]"]
+    check resolvePins("http://example.com:8080/x", [v4]) == @["example.com:8080:93.184.215.14"]
+    check resolvePins("ftp://files.example.com/a", [v4]) == @["files.example.com:21:93.184.215.14"]
+    check resolvePins("https://93.184.215.14/x", [v4]).len == 0
+    check resolvePins("https://example.com/x", []).len == 0
+
+  test "other schemes can be allowed explicitly":
+    expect NetPolicyError:
+      checkUrlShape(NetPolicy(), "ftp://example.com/x", "dest")
+    checkUrlShape(NetPolicy(), "ftp://example.com/x", "dest", ["ftp", "ftps"])

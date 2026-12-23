@@ -8,7 +8,7 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif jpeg zlib png openssl clean-codecs release static image
+.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl clean-codecs release static image
 
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
@@ -22,7 +22,7 @@ NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERS
 NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
 	--passL:-Wl,-z,stack-size=8388608
 
-codecs: webp avif jxl heif jpeg png openssl
+codecs: webp avif jxl heif jpeg png openssl curl
 	@echo "All codec static builds completed."
 
 webp:
@@ -194,6 +194,87 @@ openssl:
 		no-comp no-ssl3 no-weak-ssl-ciphers
 	$(MAKE) -C "$(BUILD)/openssl" -j$(JOBS) build_libs
 	$(MAKE) -C "$(BUILD)/openssl" install_dev
+
+# libssh2 (SFTP) and libcurl (FTP/FTPS/SFTP and outbound HTTP), both on the
+# vendored OpenSSL and zlib. Only the protocols the service uses are built.
+libssh2: openssl png
+	@echo "==> Building libssh2"
+	$(CMAKE) -S "$(VENDOR)/libssh2" -B "$(BUILD)/libssh2" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/curl-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/openssl-prefix;$(BUILD)/png-prefix" \
+		-DOPENSSL_ROOT_DIR="$(BUILD)/openssl-prefix" \
+		-DOPENSSL_USE_STATIC_LIBS=ON \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DCRYPTO_BACKEND=OpenSSL \
+		-DENABLE_ZLIB_COMPRESSION=ON \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DBUILD_STATIC_LIBS=ON \
+		-DBUILD_EXAMPLES=OFF \
+		-DBUILD_TESTING=OFF
+	$(CMAKE) --build "$(BUILD)/libssh2" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libssh2" --config "$(BUILD_TYPE)"
+
+curl: libssh2
+	@echo "==> Building libcurl"
+	$(CMAKE) -S "$(VENDOR)/curl" -B "$(BUILD)/curl" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/curl-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/curl-prefix;$(BUILD)/openssl-prefix;$(BUILD)/png-prefix" \
+		-DOPENSSL_ROOT_DIR="$(BUILD)/openssl-prefix" \
+		-DOPENSSL_USE_STATIC_LIBS=ON \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DBUILD_STATIC_LIBS=ON \
+		-DBUILD_CURL_EXE=OFF \
+		-DBUILD_TESTING=OFF \
+		-DBUILD_EXAMPLES=OFF \
+		-DBUILD_LIBCURL_DOCS=OFF \
+		-DBUILD_MISC_DOCS=OFF \
+		-DENABLE_CURL_MANUAL=OFF \
+		-DCURL_USE_OPENSSL=ON \
+		-DCURL_USE_LIBSSH2=ON \
+		-DCURL_USE_LIBSSH=OFF \
+		-DCURL_USE_LIBPSL=OFF \
+		-DCURL_USE_GSSAPI=OFF \
+		-DCURL_ZLIB=ON \
+		-DCURL_BROTLI=OFF \
+		-DCURL_ZSTD=OFF \
+		-DUSE_NGHTTP2=OFF \
+		-DUSE_NGTCP2=OFF \
+		-DUSE_LIBIDN2=OFF \
+		-DUSE_APPLE_IDN=OFF \
+		-DUSE_APPLE_SECTRUST=OFF \
+		-DENABLE_ARES=OFF \
+		-DENABLE_THREADED_RESOLVER=ON \
+		-DCURL_CA_BUNDLE=none \
+		-DCURL_CA_PATH=none \
+		-DCURL_CA_FALLBACK=OFF \
+		-DCURL_DISABLE_LDAP=ON \
+		-DCURL_DISABLE_LDAPS=ON \
+		-DCURL_DISABLE_DICT=ON \
+		-DCURL_DISABLE_FILE=ON \
+		-DCURL_DISABLE_GOPHER=ON \
+		-DCURL_DISABLE_IMAP=ON \
+		-DCURL_DISABLE_MQTT=ON \
+		-DCURL_DISABLE_POP3=ON \
+		-DCURL_DISABLE_RTSP=ON \
+		-DCURL_DISABLE_SMB=ON \
+		-DCURL_DISABLE_SMTP=ON \
+		-DCURL_DISABLE_TELNET=ON \
+		-DCURL_DISABLE_TFTP=ON \
+		-DCURL_DISABLE_IPFS=ON \
+		-DCURL_DISABLE_WEBSOCKETS=ON \
+		-DCURL_DISABLE_NETRC=ON \
+		-DCURL_DISABLE_ALTSVC=ON \
+		-DCURL_DISABLE_HSTS=ON \
+		-DCURL_DISABLE_COOKIES=ON
+	$(CMAKE) --build "$(BUILD)/curl" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/curl" --config "$(BUILD_TYPE)"
 
 release:
 	$(NIM) c $(NIMFLAGS_RELEASE) -o:build/pixerver2 src/pixerver2.nim

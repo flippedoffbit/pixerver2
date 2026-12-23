@@ -11,7 +11,7 @@
 ## credentials: {"accountKey": "<base64>"} for Shared Key signing, or
 ## {"sasToken": "sv=...&sig=..."} for a SAS with write permission.
 
-import std/[algorithm, base64, httpclient, json, strutils, times, uri]
+import std/[algorithm, base64, json, strutils, times, uri]
 
 import pixerver2/crypto
 import pixerver2/httpout

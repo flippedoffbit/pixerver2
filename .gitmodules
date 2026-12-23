@@ -31,3 +31,9 @@
 [submodule "vendor/openssl"]
 	path = vendor/openssl
 	url = https://github.com/openssl/openssl
+[submodule "vendor/curl"]
+	path = vendor/curl
+	url = https://github.com/curl/curl
+[submodule "vendor/libssh2"]
+	path = vendor/libssh2
+	url = https://github.com/libssh2/libssh2
