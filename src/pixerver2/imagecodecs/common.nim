@@ -17,6 +17,8 @@ type
     codecAvif
     codecJxl
     codecHeif
+    codecJpeg
+    codecPng
 
   ImageCodecType* = enum
     ## Bounded type-string aliases accepted by the registry layer.
@@ -27,6 +29,9 @@ type
     imageTypeJpegXl
     imageTypeHeif
     imageTypeHeic
+    imageTypeJpeg
+    imageTypeJpg
+    imageTypePng
 
   ImageMimeType* = enum
     ## Bounded image MIME types accepted by the registry layer.
@@ -38,6 +43,8 @@ type
     mimeImageHeic
     mimeImageHeifSequence
     mimeImageHeicSequence
+    mimeImageJpeg
+    mimeImagePng
 
   ImageDecodeProc* = proc(data: openArray[uint8]): RawImage
     ## Per-codec decode function shape used by `ImageCodecBinding`.
@@ -52,6 +59,17 @@ type
     canonicalMime*: ImageMimeType
     decode*: ImageDecodeProc
     encode*: ImageEncodeProc
+
+const MaxDecodePixels* {.intdefine: "pixerverMaxDecodePixels".} = 268_435_456
+  ## Upper bound on width * height accepted by decoders (default 16384^2),
+  ## so a small malicious file cannot request a huge pixel buffer.
+
+proc checkDecodeDimensions*(width, height: int; codec: string) =
+  if width <= 0 or height <= 0:
+    raise newException(CodecError, codec & " image has invalid dimensions")
+  if width > MaxDecodePixels div height:
+    raise newException(CodecError, codec & " image exceeds the decode pixel limit (" &
+      $width & "x" & $height & ")")
 
 proc clampInt*(value, low, high: int): int =
   max(low, min(value, high))
@@ -215,3 +233,27 @@ proc pixelDepth*(format: PixelFormat): int =
     8
   of rgba16, rgbaF16:
     16
+
+proc hasVisibleAlpha*(image: RawImage): bool =
+  ## True when `image` has an alpha channel with at least one non-opaque
+  ## pixel. `rgbaF16` images with alpha are conservatively reported as true.
+  if image.alphaMode == alphaNone:
+    return false
+  case image.format
+  of rgba8:
+    for y in 0 ..< image.height:
+      let row = image.rowOffset(y)
+      for x in 0 ..< image.width:
+        if image.data[row + x * 4 + 3] != 0xFF'u8:
+          return true
+    false
+  of rgba16:
+    for y in 0 ..< image.height:
+      let row = image.rowOffset(y)
+      for x in 0 ..< image.width:
+        let a = row + x * 8 + 6
+        if image.data[a] != 0xFF'u8 or image.data[a + 1] != 0xFF'u8:
+          return true
+    false
+  of rgbaF16:
+    true

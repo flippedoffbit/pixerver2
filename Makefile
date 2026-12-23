@@ -8,9 +8,9 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif clean-codecs
+.PHONY: codecs webp avif jxl heif jpeg zlib png clean-codecs
 
-codecs: webp avif jxl heif
+codecs: webp avif jxl heif jpeg png
 	@echo "All codec static builds completed."
 
 webp:
@@ -118,6 +118,50 @@ heif:
 		-DBUILD_DOCUMENTATION=OFF
 	$(CMAKE) --build "$(BUILD)/libheif" --config "$(BUILD_TYPE)"
 	$(CMAKE) --install "$(BUILD)/libheif" --config "$(BUILD_TYPE)"
+
+jpeg:
+	@echo "==> Building libjpeg-turbo"
+	$(CMAKE) -S "$(VENDOR)/libjpeg-turbo" -B "$(BUILD)/libjpeg-turbo" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/jpeg-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DENABLE_SHARED=OFF \
+		-DENABLE_STATIC=ON \
+		-DWITH_TURBOJPEG=ON \
+		-DWITH_TOOLS=OFF \
+		-DWITH_TESTS=OFF \
+		-DWITH_FUZZ=OFF
+	$(CMAKE) --build "$(BUILD)/libjpeg-turbo" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libjpeg-turbo" --config "$(BUILD_TYPE)"
+
+zlib:
+	@echo "==> Building zlib"
+	$(CMAKE) -S "$(VENDOR)/zlib" -B "$(BUILD)/zlib" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/png-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DZLIB_BUILD_SHARED=OFF \
+		-DZLIB_BUILD_STATIC=ON \
+		-DZLIB_BUILD_TESTING=OFF
+	$(CMAKE) --build "$(BUILD)/zlib" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/zlib" --config "$(BUILD_TYPE)"
+
+png: zlib
+	@echo "==> Building libpng"
+	$(CMAKE) -S "$(VENDOR)/libpng" -B "$(BUILD)/libpng" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/png-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/png-prefix" \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DPNG_SHARED=OFF \
+		-DPNG_STATIC=ON \
+		-DPNG_FRAMEWORK=OFF \
+		-DPNG_TESTS=OFF \
+		-DPNG_TOOLS=OFF
+	$(CMAKE) --build "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
 
 clean-codecs:
 	rm -rf "$(BUILD)"

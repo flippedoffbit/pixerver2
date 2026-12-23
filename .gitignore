@@ -51,3 +51,4 @@ _install/
 *.swo
 
 /pixerver2
+/tests/test1

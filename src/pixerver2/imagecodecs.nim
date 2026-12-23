@@ -7,9 +7,9 @@
 import std/[json, strutils]
 
 import pixerver2/rawimage
-import pixerver2/imagecodecs/[avif, common, heif, jxl, webp]
+import pixerver2/imagecodecs/[avif, common, heif, jpeg, jxl, png, webp]
 
-export avif, common, heif, jxl, webp
+export avif, common, heif, jpeg, jxl, png, webp
 
 proc codec*(kind: ImageCodecType): ImageCodec =
   ## Maps a bounded type-string enum to its codec family.
@@ -22,6 +22,10 @@ proc codec*(kind: ImageCodecType): ImageCodec =
     codecJxl
   of imageTypeHeif, imageTypeHeic:
     codecHeif
+  of imageTypeJpeg, imageTypeJpg:
+    codecJpeg
+  of imageTypePng:
+    codecPng
 
 proc codec*(mime: ImageMimeType): ImageCodec =
   ## Maps a bounded MIME enum to its codec family.
@@ -34,6 +38,10 @@ proc codec*(mime: ImageMimeType): ImageCodec =
     codecJxl
   of mimeImageHeif, mimeImageHeic, mimeImageHeifSequence, mimeImageHeicSequence:
     codecHeif
+  of mimeImageJpeg:
+    codecJpeg
+  of mimeImagePng:
+    codecPng
 
 proc canonicalType*(codec: ImageCodec): ImageCodecType =
   ## Returns the preferred type-string enum for `codec`.
@@ -46,6 +54,10 @@ proc canonicalType*(codec: ImageCodec): ImageCodecType =
     imageTypeJxl
   of codecHeif:
     imageTypeHeif
+  of codecJpeg:
+    imageTypeJpeg
+  of codecPng:
+    imageTypePng
 
 proc canonicalMime*(codec: ImageCodec): ImageMimeType =
   ## Returns the preferred MIME enum for `codec`.
@@ -58,6 +70,10 @@ proc canonicalMime*(codec: ImageCodec): ImageMimeType =
     mimeImageJxl
   of codecHeif:
     mimeImageHeif
+  of codecJpeg:
+    mimeImageJpeg
+  of codecPng:
+    mimeImagePng
 
 proc typeString*(kind: ImageCodecType): string =
   ## Returns the external type string for a bounded type enum.
@@ -76,6 +92,12 @@ proc typeString*(kind: ImageCodecType): string =
     "heif"
   of imageTypeHeic:
     "heic"
+  of imageTypeJpeg:
+    "jpeg"
+  of imageTypeJpg:
+    "jpg"
+  of imageTypePng:
+    "png"
 
 proc mimeString*(mime: ImageMimeType): string =
   ## Returns the external MIME string for a bounded MIME enum.
@@ -96,6 +118,10 @@ proc mimeString*(mime: ImageMimeType): string =
     "image/heif-sequence"
   of mimeImageHeicSequence:
     "image/heic-sequence"
+  of mimeImageJpeg:
+    "image/jpeg"
+  of mimeImagePng:
+    "image/png"
 
 proc codecName*(codec: ImageCodec): string =
   typeString(canonicalType(codec))
@@ -122,6 +148,12 @@ proc parseCodecType*(value: string): ImageCodecType =
     imageTypeHeif
   of "heic", ".heic":
     imageTypeHeic
+  of "jpeg", ".jpeg", "jpe", ".jpe", "jfif", ".jfif":
+    imageTypeJpeg
+  of "jpg", ".jpg":
+    imageTypeJpg
+  of "png", ".png":
+    imageTypePng
   else:
     raise newException(ValueError, "unknown image codec type: " & value)
 
@@ -144,6 +176,10 @@ proc parseCodecMime*(value: string): ImageMimeType =
     mimeImageHeifSequence
   of "image/heicsequence", "image/heic-sequence":
     mimeImageHeicSequence
+  of "image/jpeg", "image/jpg", "image/pjpeg":
+    mimeImageJpeg
+  of "image/png", "image/x-png":
+    mimeImagePng
   else:
     raise newException(ValueError, "unknown image MIME type: " & value)
 
@@ -175,6 +211,10 @@ proc codecBinding*(codec: ImageCodec): ImageCodecBinding =
     jxlCodec
   of codecHeif:
     heifCodec
+  of codecJpeg:
+    jpegCodec
+  of codecPng:
+    pngCodec
 
 proc codecBinding*(kind: ImageCodecType): ImageCodecBinding =
   codecBinding(codec(kind))
@@ -188,6 +228,8 @@ proc codecBindings*(): array[ImageCodec, ImageCodecBinding] =
   result[codecAvif] = avifCodec
   result[codecJxl] = jxlCodec
   result[codecHeif] = heifCodec
+  result[codecJpeg] = jpegCodec
+  result[codecPng] = pngCodec
 
 proc codecFromSettings*(settings: JsonNode): ImageCodec =
   ## Resolves codec settings from `codec`, `type`, `mime`, or `contentType`.

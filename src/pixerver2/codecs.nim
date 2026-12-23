@@ -8,11 +8,12 @@
 ##   import pixerver2/codecs
 ##
 ## Import `pixerver2/codecs/webp`, `pixerver2/codecs/avif`,
-## `pixerver2/codecs/jxl`, or `pixerver2/codecs/heif` directly when only one
+## `pixerver2/codecs/jxl`, `pixerver2/codecs/heif`, `pixerver2/codecs/jpeg`, or
+## `pixerver2/codecs/png` directly when only one
 ## codec surface is needed.
 ## These bindings expect the static libraries under `build/vendor`, which are
 ## produced by `make codecs`.
 
-import pixerver2/codecs/[avif, heif, jxl, webp]
+import pixerver2/codecs/[avif, heif, jpeg, jxl, png, webp]
 
-export avif, heif, jxl, webp
+export avif, heif, jpeg, jxl, png, webp

@@ -365,6 +365,93 @@ suite "image codec raw round trips":
       "effort": 1
     })
 
+  test "PNG preserves padded RGBA8 input":
+    checkRgba8RoundTrip(codecPng, %*{"compressionLevel": 9})
+
+  test "PNG drops an all-opaque alpha channel unless asked to keep it":
+    let input = makePhotoPaddedRgba8()
+    let auto = decode(codecPng, encode(codecPng, input, nil))
+    check auto.alphaMode == alphaNone
+    check auto.data == tightBytes(input)
+    let kept = decode(codecPng, encode(codecPng, input, %*{"alpha": "keep"}))
+    check kept.alphaMode == alphaStraight
+    check kept.data == tightBytes(input)
+
+  test "PNG preserves padded RGBA16 samples":
+    var input = initRawImage(5, 3, rgba16, stride = 5 * 8 + 6)
+    input.alphaMode = alphaStraight
+    for y in 0 ..< input.height:
+      for x in 0 ..< input.width:
+        let px = cast[ptr array[4, uint16]](addr input.data[input.rowOffset(y) + x * 8])
+        px[0] = uint16(x * 13000 + y * 7)
+        px[1] = uint16(65535 - x * 9000 - y)
+        px[2] = uint16((x * 4099 + y * 30011) mod 65536)
+        px[3] = uint16(65535 - (x + y) * 1001)
+    let decoded = decode(codecPng, encode(codecPng, input, nil))
+    check decoded.format == rgba16
+    check decoded.alphaMode == alphaStraight
+    check decoded.data == tightBytes(input)
+
+  test "JPEG encodes and decodes the sample within tolerance":
+    let input = makePhotoPaddedRgba8()
+    let decoded = decode(codecJpeg, encode(codecJpeg, input, %*{
+      "quality": 95, "subsampling": "444"}))
+    check decoded.width == input.width
+    check decoded.height == input.height
+    check decoded.format == rgba8
+    check decoded.alphaMode == alphaNone
+    let want = tightBytes(input)
+    var totalDiff = 0
+    for i in 0 ..< want.len:
+      if i mod 4 == 3:
+        check decoded.data[i] == 0xFF'u8
+      else:
+        totalDiff += abs(decoded.data[i].int - want[i].int)
+    check totalDiff / (want.len div 4 * 3) < 6.0
+
+  test "JPEG flattens transparency onto the background color":
+    var input = initRawImage(8, 8, rgba8) # all zero: fully transparent black
+    input.alphaMode = alphaStraight
+    let decoded = decode(codecJpeg, encode(codecJpeg, input, %*{
+      "quality": 95, "background": "#fff"}))
+    for i in 0 ..< decoded.data.len:
+      check decoded.data[i] >= 250'u8
+
+  test "JPEG decode reads EXIF orientation":
+    let plain = encode(codecJpeg, makePhotoPaddedRgba8(), nil)
+    check decode(codecJpeg, plain).orientation == orientIdentity
+    # APP1 Exif, big-endian TIFF, IFD0 with one entry: Orientation (SHORT) = 6.
+    let app1 = @[
+      0xFF'u8, 0xE1, 0x00, 0x22,
+      0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+      0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08,
+      0x00, 0x01,
+      0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00]
+    let tagged = plain[0 .. 1] & app1 & plain[2 .. ^1]
+    let decoded = decode(codecJpeg, tagged)
+    check decoded.orientation == orientRotate90Cw
+    check jpegExifOrientation(tagged) == orientRotate90Cw
+
+  test "corrupt JPEG and PNG input raises CodecError":
+    let junk = @[0xFF'u8, 0xD8, 0xFF, 0x00, 0x01, 0x02, 0x03]
+    expect CodecError:
+      discard decode(codecJpeg, junk)
+    expect CodecError:
+      discard decode(codecPng, junk)
+    let png = encode(codecPng, makePhotoPaddedRgba8(), nil)
+    expect CodecError:
+      discard decode(codecPng, png[0 ..< png.len div 2])
+
+  test "JPEG and PNG names and MIME types resolve":
+    check parseCodec("jpg") == codecJpeg
+    check parseCodec("JPEG") == codecJpeg
+    check parseCodec(".png") == codecPng
+    check codecFromMime("image/jpeg; charset=binary") == codecJpeg
+    check codecFromMime("image/png") == codecPng
+    check mimeString(canonicalMime(codecJpeg)) == "image/jpeg"
+    check typeString(canonicalType(codecPng)) == "png"
+
   test "HEIF encode remains intentionally unsupported":
     expect UnsupportedCodecError:
       discard encode(codecHeif, makePhotoPaddedRgba8(), nil)
