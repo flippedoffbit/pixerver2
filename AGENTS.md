@@ -5,8 +5,9 @@ Guidance for coding agents working in this repository.
 ## Project Overview
 
 `pixerver2` is a Nim web server/router package. The public entry point is
-`src/pixerver2.nim`, which re-exports the package modules and also contains a
-demo server under `when isMainModule`.
+`src/pixerver2.nim`, which re-exports the package modules and starts the image
+service (`pixerver2/service`) under `when isMainModule`. The router/middleware
+demo lives in `examples/demo.nim`.
 
 Core modules live in `src/pixerver2/`:
 
@@ -15,6 +16,8 @@ Core modules live in `src/pixerver2/`:
 - `context.nim`: request/response helpers, body/form parsing, context values
 - `multipart.nim`: multipart parser and upload support
 - `types.nim`: shared types and exceptions
+- service layer: `service`, `api`, `tenants`, `spec`, `jobs`, `pipeline`,
+  `storage` + `backends/`, `netpolicy`, `httpout`, `crypto` (see README.md)
 
 Tests live in `tests/`.
 
@@ -25,7 +28,12 @@ Use the project-local commands where possible:
 - `nimble test` to run the test suite
 - `nimble build` to build the package binary
 - `nim c -r src/pixerver2.nim` to run the demo server locally
-- `make codecs` to build vendored static codec libraries, if codec work needs it
+- `make codecs` to build the vendored static native libraries (image codecs,
+  OpenSSL, libcurl/libssh2 and SQLite); all builds, including `nimble test`,
+  link them
+- `make release` for an optimized local binary, `make static` for a fully static
+  Linux (musl) binary, `make image` to build the scratch container image
+- `config.nims` enables HTTPS by statically linking the vendored OpenSSL
 
 The `vendor/` and `build/` directories can be large or generated. Avoid editing
 vendored sources or generated build outputs unless the task explicitly requires
@@ -43,9 +51,12 @@ that.
   (`json`, `text`, `html`, `badRequest`, `tooLarge`, `header`, `query`,
   `field`, `file`, and related helpers).
 - Keep route and middleware behavior aligned with the demo in
-  `src/pixerver2.nim`; it doubles as a usage example.
+  `examples/demo.nim`; it doubles as a usage example.
 - For parser changes, add focused tests in `tests/test1.nim` or split tests only
   when a new file improves clarity.
+- Service behavior is covered in-process by `tests/test_service.nim` and
+  against the real binary by `tests/test_daemon.nim`; shared fakes live in
+  `tests/fakes.nim` and `tests/ftpfake.nim`.
 
 ## Repository Hygiene
 

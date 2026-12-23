@@ -8,9 +8,23 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif clean-codecs
+.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl sqlite clean-codecs release static image
 
-codecs: webp avif jxl heif
+JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+# cmake --build is serial unless told otherwise.
+export CMAKE_BUILD_PARALLEL_LEVEL ?= $(JOBS)
+
+NIM ?= nim
+DOCKER ?= docker
+IMAGE ?= pixerver2:latest
+VERSION := $(shell sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
+NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERSION)
+# Fully static Linux binary (musl). An 8 MiB default thread stack: musl's
+# 128 KiB default is too small for codec threads started by the libraries.
+NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
+	--passL:-Wl,-z,stack-size=8388608
+
+codecs: webp avif jxl heif jpeg png openssl curl sqlite
 	@echo "All codec static builds completed."
 
 webp:
@@ -38,7 +52,10 @@ avif:
 		-DAVIF_BUILD_TESTS=OFF \
 		-DAVIF_BUILD_EXAMPLES=OFF \
 		-DAVIF_LIBYUV=LOCAL \
-		-DAVIF_CODEC_AOM=LOCAL
+		-DAVIF_CODEC_AOM=LOCAL \
+		-DFETCHCONTENT_SOURCE_DIR_LIBAOM="$(VENDOR)/aom" \
+		-DFETCHCONTENT_SOURCE_DIR_LIBYUV="$(VENDOR)/libyuv" \
+		-DFETCHCONTENT_FULLY_DISCONNECTED=ON
 	$(CMAKE) --build "$(BUILD)/libavif" --config "$(BUILD_TYPE)"
 
 jxl:
@@ -65,6 +82,7 @@ heif:
 	$(CMAKE) -S "$(VENDOR)/libde265" -B "$(BUILD)/libde265" \
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_INSTALL_PREFIX="$(BUILD)/heif-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
 		-DBUILD_SHARED_LIBS=OFF \
 		-DENABLE_SDL=OFF \
 		-DENABLE_DECODER=ON \
@@ -78,6 +96,7 @@ heif:
 	$(CMAKE) -S "$(VENDOR)/libheif" -B "$(BUILD)/libheif" \
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_INSTALL_PREFIX="$(BUILD)/heif-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
 		-DCMAKE_PREFIX_PATH="$(BUILD)/heif-prefix" \
 		-DBUILD_SHARED_LIBS=OFF \
 		-DENABLE_PLUGIN_LOADING=OFF \
@@ -118,6 +137,171 @@ heif:
 		-DBUILD_DOCUMENTATION=OFF
 	$(CMAKE) --build "$(BUILD)/libheif" --config "$(BUILD_TYPE)"
 	$(CMAKE) --install "$(BUILD)/libheif" --config "$(BUILD_TYPE)"
+
+jpeg:
+	@echo "==> Building libjpeg-turbo"
+	$(CMAKE) -S "$(VENDOR)/libjpeg-turbo" -B "$(BUILD)/libjpeg-turbo" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/jpeg-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DENABLE_SHARED=OFF \
+		-DENABLE_STATIC=ON \
+		-DWITH_TURBOJPEG=ON \
+		-DWITH_TOOLS=OFF \
+		-DWITH_TESTS=OFF \
+		-DWITH_FUZZ=OFF
+	$(CMAKE) --build "$(BUILD)/libjpeg-turbo" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libjpeg-turbo" --config "$(BUILD_TYPE)"
+
+zlib:
+	@echo "==> Building zlib"
+	$(CMAKE) -S "$(VENDOR)/zlib" -B "$(BUILD)/zlib" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/png-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DZLIB_BUILD_SHARED=OFF \
+		-DZLIB_BUILD_STATIC=ON \
+		-DZLIB_BUILD_TESTING=OFF
+	$(CMAKE) --build "$(BUILD)/zlib" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/zlib" --config "$(BUILD_TYPE)"
+
+png: zlib
+	@echo "==> Building libpng"
+	$(CMAKE) -S "$(VENDOR)/libpng" -B "$(BUILD)/libpng" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/png-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/png-prefix" \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DPNG_SHARED=OFF \
+		-DPNG_STATIC=ON \
+		-DPNG_FRAMEWORK=OFF \
+		-DPNG_TESTS=OFF \
+		-DPNG_TOOLS=OFF
+	$(CMAKE) --build "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
+
+# Static OpenSSL for HTTPS (callbacks, cloud backends). Libraries only; the
+# certificate directory defaults to /etc/ssl, where the container image puts
+# its CA bundle. no-dso: nothing is ever dlopen()ed.
+openssl:
+	@echo "==> Building OpenSSL"
+	mkdir -p "$(BUILD)/openssl"
+	cd "$(BUILD)/openssl" && perl "$(VENDOR)/openssl/Configure" \
+		--prefix="$(BUILD)/openssl-prefix" \
+		--libdir=lib \
+		--openssldir=/etc/ssl \
+		no-shared no-dso no-module no-engine no-legacy no-tests no-docs \
+		no-comp no-ssl3 no-weak-ssl-ciphers
+	$(MAKE) -C "$(BUILD)/openssl" -j$(JOBS) build_libs
+	$(MAKE) -C "$(BUILD)/openssl" install_dev
+
+# libssh2 (SFTP) and libcurl (FTP/FTPS/SFTP and outbound HTTP), both on the
+# vendored OpenSSL and zlib. Only the protocols the service uses are built.
+libssh2: openssl png
+	@echo "==> Building libssh2"
+	$(CMAKE) -S "$(VENDOR)/libssh2" -B "$(BUILD)/libssh2" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/curl-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/openssl-prefix;$(BUILD)/png-prefix" \
+		-DOPENSSL_ROOT_DIR="$(BUILD)/openssl-prefix" \
+		-DOPENSSL_USE_STATIC_LIBS=ON \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DCRYPTO_BACKEND=OpenSSL \
+		-DENABLE_ZLIB_COMPRESSION=ON \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DBUILD_STATIC_LIBS=ON \
+		-DBUILD_EXAMPLES=OFF \
+		-DBUILD_TESTING=OFF
+	$(CMAKE) --build "$(BUILD)/libssh2" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/libssh2" --config "$(BUILD_TYPE)"
+
+curl: libssh2
+	@echo "==> Building libcurl"
+	$(CMAKE) -S "$(VENDOR)/curl" -B "$(BUILD)/curl" \
+		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+		-DCMAKE_INSTALL_PREFIX="$(BUILD)/curl-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_PREFIX_PATH="$(BUILD)/curl-prefix;$(BUILD)/openssl-prefix;$(BUILD)/png-prefix" \
+		-DOPENSSL_ROOT_DIR="$(BUILD)/openssl-prefix" \
+		-DOPENSSL_USE_STATIC_LIBS=ON \
+		-DZLIB_ROOT="$(BUILD)/png-prefix" \
+		-DZLIB_USE_STATIC_LIBS=ON \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DBUILD_STATIC_LIBS=ON \
+		-DBUILD_CURL_EXE=OFF \
+		-DBUILD_TESTING=OFF \
+		-DBUILD_EXAMPLES=OFF \
+		-DBUILD_LIBCURL_DOCS=OFF \
+		-DBUILD_MISC_DOCS=OFF \
+		-DENABLE_CURL_MANUAL=OFF \
+		-DCURL_USE_OPENSSL=ON \
+		-DCURL_USE_LIBSSH2=ON \
+		-DCURL_USE_LIBSSH=OFF \
+		-DCURL_USE_LIBPSL=OFF \
+		-DCURL_USE_GSSAPI=OFF \
+		-DCURL_ZLIB=ON \
+		-DCURL_BROTLI=OFF \
+		-DCURL_ZSTD=OFF \
+		-DUSE_NGHTTP2=OFF \
+		-DUSE_NGTCP2=OFF \
+		-DUSE_LIBIDN2=OFF \
+		-DUSE_APPLE_IDN=OFF \
+		-DUSE_APPLE_SECTRUST=OFF \
+		-DENABLE_ARES=OFF \
+		-DENABLE_THREADED_RESOLVER=ON \
+		-DCURL_CA_BUNDLE=none \
+		-DCURL_CA_PATH=none \
+		-DCURL_CA_FALLBACK=OFF \
+		-DCURL_DISABLE_LDAP=ON \
+		-DCURL_DISABLE_LDAPS=ON \
+		-DCURL_DISABLE_DICT=ON \
+		-DCURL_DISABLE_FILE=ON \
+		-DCURL_DISABLE_GOPHER=ON \
+		-DCURL_DISABLE_IMAP=ON \
+		-DCURL_DISABLE_MQTT=ON \
+		-DCURL_DISABLE_POP3=ON \
+		-DCURL_DISABLE_RTSP=ON \
+		-DCURL_DISABLE_SMB=ON \
+		-DCURL_DISABLE_SMTP=ON \
+		-DCURL_DISABLE_TELNET=ON \
+		-DCURL_DISABLE_TFTP=ON \
+		-DCURL_DISABLE_IPFS=ON \
+		-DCURL_DISABLE_WEBSOCKETS=ON \
+		-DCURL_DISABLE_NETRC=ON \
+		-DCURL_DISABLE_ALTSVC=ON \
+		-DCURL_DISABLE_HSTS=ON \
+		-DCURL_DISABLE_COOKIES=ON
+	$(CMAKE) --build "$(BUILD)/curl" --config "$(BUILD_TYPE)"
+	$(CMAKE) --install "$(BUILD)/curl" --config "$(BUILD_TYPE)"
+
+# SQLite (tenant and job state). The amalgamation is generated from the
+# canonical sources with SQLite's bundled jimsh, so no Tcl is needed.
+SQLITE_CFLAGS := -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
+	-DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 \
+	-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS \
+	-DSQLITE_USE_ALLOCA -DHAVE_USLEEP=1
+
+sqlite:
+	@echo "==> Building SQLite"
+	mkdir -p "$(BUILD)/sqlite" "$(BUILD)/sqlite-prefix/include" "$(BUILD)/sqlite-prefix/lib"
+	cd "$(BUILD)/sqlite" && "$(VENDOR)/sqlite/configure" --disable-tcl --disable-shared >/dev/null
+	$(MAKE) -C "$(BUILD)/sqlite" sqlite3.c
+	$(CC) $(SQLITE_CFLAGS) -c "$(BUILD)/sqlite/sqlite3.c" -o "$(BUILD)/sqlite/sqlite3.o"
+	$(AR) rcs "$(BUILD)/sqlite-prefix/lib/libsqlite3.a" "$(BUILD)/sqlite/sqlite3.o"
+	cp "$(BUILD)/sqlite/sqlite3.h" "$(BUILD)/sqlite-prefix/include/"
+
+release:
+	$(NIM) c $(NIMFLAGS_RELEASE) -o:build/pixerver2 src/pixerver2.nim
+
+static:
+	$(NIM) c $(NIMFLAGS_STATIC) -o:build/pixerver2 src/pixerver2.nim
+
+image:
+	$(DOCKER) build -t "$(IMAGE)" .
 
 clean-codecs:
 	rm -rf "$(BUILD)"

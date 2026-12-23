@@ -1,0 +1,21 @@
+# Keep the build context to sources only.
+**/.git
+**/.DS_Store
+**/nimcache
+build
+data
+examples
+tests
+/pixerver2
+# Large test assets of vendored libraries (their tests are not built).
+vendor/libjxl/testdata
+vendor/libavif/tests
+vendor/aom/test/*
+# included by aom's CMake even with tests disabled
+!vendor/aom/test/*.cmake
+vendor/libyuv/unit_test
+vendor/curl/tests
+vendor/libssh2/tests
+vendor/sqlite/test
+vendor/sqlite/doc
+vendor/sqlite/www

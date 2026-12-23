@@ -20,6 +20,8 @@ proc parseContentDisposition(header: string): tuple[name, filename: string] =
       result.filename = p[9..^1].strip(chars = {'"', '\''})
 
 proc parseMultipart*(body, contentType: string): (Table[string, seq[string]], Table[string, seq[UploadedFile]]) =
+  ## Parses a multipart/form-data body. Each part's content is copied out of
+  ## `body` exactly once (uploads can be large).
   var fields = initTable[string, seq[string]]()
   var files  = initTable[string, seq[UploadedFile]]()
 
@@ -28,70 +30,61 @@ proc parseMultipart*(body, contentType: string): (Table[string, seq[string]], Ta
     return (fields, files)
 
   let delimiter = "--" & boundary
-  let parts = body.split(delimiter)
+  var pos = body.find(delimiter)
+  while pos >= 0:
+    var start = pos + delimiter.len
+    if body.continuesWith("--", start): # closing delimiter
+      break
+    if body.continuesWith("\r\n", start):
+      start += 2
+    elif body.continuesWith("\n", start):
+      start += 1
+    let next = body.find(delimiter, start)
+    if next < 0:
+      break
+    # The line break before a delimiter belongs to the delimiter.
+    var stop = next
+    if stop - 2 >= start and body[stop - 2] == '\r' and body[stop - 1] == '\n':
+      stop -= 2
+    elif stop - 1 >= start and body[stop - 1] == '\n':
+      stop -= 1
 
-  # parts[0] is the preamble (empty), parts[^1] is "--\r\n" or "--"
-  for i in 1 ..< parts.len - 1:
-    var part = parts[i]
-
-    # Strip leading CRLF
-    if part.startsWith("\r\n"):
-      part = part[2 .. ^1]
-    elif part.startsWith("\n"):
-      part = part[1 .. ^1]
-
-    # Find header / body separator
     var sepLen = 4
-    var sepIdx = part.find("\r\n\r\n")
+    var sepIdx = body.find("\r\n\r\n", start, stop - 1)
     if sepIdx < 0:
       sepLen = 2
-      sepIdx = part.find("\n\n")
+      sepIdx = body.find("\n\n", start, stop - 1)
     if sepIdx < 0:
+      pos = next
       continue
 
-    let headerStr = part[0 ..< sepIdx]
-    var partBody  = part[sepIdx + sepLen .. ^1]
+    let headerStr = body[start ..< sepIdx]
+    let bodyStart = sepIdx + sepLen
+    let partBody = if stop > bodyStart: body[bodyStart ..< stop] else: ""
 
-    # Strip trailing CRLF added by the boundary split
-    if partBody.endsWith("\r\n"):
-      partBody = partBody[0 .. ^3]
-    elif partBody.endsWith("\n"):
-      partBody = partBody[0 .. ^2]
-
-    # Parse part headers
-    var disposition    = ""
-    var partCT         = "application/octet-stream"
-    var partName       = ""
-    var partFilename   = ""
-
-    for line in headerStr.split("\r\n"):
+    var partCT       = "application/octet-stream"
+    var partName     = ""
+    var partFilename = ""
+    for line in headerStr.splitLines():
       if line.len == 0: continue
       let lower = line.toLowerAscii()
       if lower.startsWith("content-disposition:"):
-        disposition = line[20 .. ^1].strip()
-        let (n, f) = parseContentDisposition(disposition)
+        let (n, f) = parseContentDisposition(line[20 .. ^1].strip())
         partName     = n
         partFilename = f
       elif lower.startsWith("content-type:"):
         partCT = line[13 .. ^1].strip()
 
-    if partName.len == 0:
-      continue
-
-    if partFilename.len > 0:
-      let f = UploadedFile(
-        fieldName:   partName,
-        filename:    partFilename,
-        contentType: partCT,
-        size:        partBody.len,
-        data:        partBody
-      )
-      if partName notin files:
-        files[partName] = @[]
-      files[partName].add(f)
-    else:
-      if partName notin fields:
-        fields[partName] = @[]
-      fields[partName].add(partBody)
+    if partName.len > 0:
+      if partFilename.len > 0:
+        files.mgetOrPut(partName, @[]).add UploadedFile(
+          fieldName:   partName,
+          filename:    partFilename,
+          contentType: partCT,
+          size:        partBody.len,
+          data:        partBody)
+      else:
+        fields.mgetOrPut(partName, @[]).add partBody
+    pos = next
 
   return (fields, files)

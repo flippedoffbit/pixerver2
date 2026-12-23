@@ -51,3 +51,10 @@ _install/
 *.swo
 
 /pixerver2
+/tests/*
+!/tests/*.nim
+!/tests/*.nims
+/examples/*
+!/examples/*.nim
+!/examples/*.nims
+/data/

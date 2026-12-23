@@ -1,0 +1,100 @@
+## Storage dispatch.
+##
+## Backends:
+##   directory  local disk under <dataDir>/tenants/<tenant>/<config.path>
+##   http       PUT/POST to a tenant endpoint        (backends/http.nim)
+##   s3, gcs    S3 API with SigV4                    (backends/s3.nim)
+##   azure      Azure Blob Put Blob                  (backends/azure.nim)
+##   ftp, sftp  FTP / FTPS / SFTP via libcurl         (backends/ftp.nim)
+##
+## Network backends go through the outbound network policy and never follow
+## redirects. The directory backend validates every path segment so a
+## tenant can never write outside its own directory.
+
+import std/[json, os, strutils]
+
+import pixerver2/ids
+import pixerver2/netpolicy
+import pixerver2/spec
+import pixerver2/backends/[common, http, s3, azure, ftp]
+
+export common
+
+proc directorySubPath(target: BackendTarget): seq[string] =
+  let cfg = parseObject(target.config, "directory backend config", required = false)
+  if cfg.hasKey("path"):
+    if cfg["path"].kind != JString:
+      raise newException(StorageError, "directory backend config.path must be a string")
+    return safeSegments(cfg["path"].getStr(), "directory backend path")
+
+proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
+                    data: openArray[uint8]): StoredObject =
+  let sub = directorySubPath(target)
+  let keyParts = safeSegments(key, "object key")
+  if keyParts.len == 0:
+    raise newException(StorageError, "object key is empty")
+  var path = plan.dataDir / "tenants" / plan.tenantId
+  for part in sub & keyParts:
+    path = path / part
+  let dir = parentDir(path)
+  # Write to a temporary sibling, then rename: readers never see a partial
+  # file and no second copy of the data is written.
+  let tmp = dir / ("." & extractFilename(path) & ".tmp-" & randomToken(8))
+  try:
+    createDir(dir)
+    writeFile(tmp, data)
+    moveFile(tmp, path)
+  except OSError, IOError:
+    let msg = getCurrentExceptionMsg()
+    try: removeFile(tmp)
+    except OSError: discard
+    raise newException(StorageError, "directory write failed: " & msg)
+  StoredObject(location: (sub & keyParts).join("/"))
+
+proc policyFor*(plan: JobPlan): NetPolicy =
+  NetPolicy(allowPrivate: plan.allowPrivateNetworks, allowedHosts: plan.allowedHosts)
+
+proc findBackend*(plan: JobPlan; name: string): BackendTarget =
+  for target in plan.backends:
+    if target.name == name:
+      return target
+  raise newException(StorageError, "backend '" & name & "' is not defined")
+
+proc validateBackends*(plan: JobPlan) =
+  ## Parses every backend's config and credentials and checks endpoint URLs
+  ## against the tenant's host allowlist, so mistakes are reported when the
+  ## job is submitted rather than when it runs. Raises `StorageError` or
+  ## `NetPolicyError`.
+  let policy = policyFor(plan)
+  for target in plan.backends:
+    let what = "backend '" & target.name & "'"
+    case target.kind
+    of backendDirectory:
+      discard directorySubPath(target)
+    of backendHttp:
+      let cfg = parseHttpBackend(target)
+      checkUrlShape(policy, objectUrl(cfg, "x"), what & " url")
+    of backendS3, backendGcs:
+      for url in endpointUrls(parseS3(target)):
+        checkUrlShape(policy, url, what & " endpoint")
+    of backendAzure:
+      checkUrlShape(policy, parseAzure(target).endpoint, what & " endpoint")
+    of backendFtp, backendSftp:
+      checkUrlShape(policy, serverUrl(parseFtp(target)), what & " host",
+                    ["ftp", "ftps", "sftp"])
+
+proc store*(plan: JobPlan; backendName, key: string; data: openArray[uint8];
+            contentType: string): StoredObject =
+  ## Writes `data` to the named backend under `key`.
+  let target = findBackend(plan, backendName)
+  case target.kind
+  of backendDirectory:
+    storeDirectory(plan, target, key, data)
+  of backendHttp:
+    putHttp(policyFor(plan), target, key, data, contentType)
+  of backendS3, backendGcs:
+    putS3(policyFor(plan), target, key, data, contentType)
+  of backendAzure:
+    putAzure(policyFor(plan), target, key, data, contentType)
+  of backendFtp, backendSftp:
+    putFtp(policyFor(plan), target, key, data)

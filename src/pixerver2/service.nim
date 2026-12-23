@@ -1,0 +1,134 @@
+## Service entry point configured from environment variables.
+##
+##   PIXERVER_HOST                 listen address (default 0.0.0.0)
+##   PIXERVER_PORT                 listen port (default 8080)
+##   PIXERVER_DATA_DIR             root for the directory backend (default ./data)
+##   PIXERVER_ADMIN_TOKEN          enables the admin API when set
+##   PIXERVER_WORKERS              processing threads (default: CPU count)
+##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
+##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
+##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##   PIXERVER_TENANTS_FILE         JSON file seeding tenants and keys at startup
+##                                 (see tenants.loadTenants)
+##   PIXERVER_STATE_DB             SQLite file holding tenants, keys and job
+##                                 records (default <data dir>/pixerver.db;
+##                                 "off" keeps everything in memory). The
+##                                 tenants file only seeds an empty database.
+##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
+##                                 reach loopback/private addresses (default false)
+##
+## Subcommands (for minimal container images that have no shell or curl):
+##
+##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
+##   pixerver2 version       print the version
+
+import std/[asyncdispatch, cpuinfo, httpclient, json, options, os, strutils, times]
+when defined(posix):
+  import std/posix
+
+const NimblePkgVersion {.strdefine.} = "dev"
+const Version* = NimblePkgVersion
+
+import pixerver2/api
+import pixerver2/jobs
+import pixerver2/server
+import pixerver2/statedb
+import pixerver2/tenants
+
+proc envInt(name: string; default: int): int =
+  let raw = getEnv(name).strip()
+  if raw.len == 0:
+    return default
+  try:
+    parseInt(raw)
+  except ValueError:
+    quit("invalid integer in " & name & ": " & raw, 2)
+
+proc healthcheck(): int =
+  let port = envInt("PIXERVER_PORT", 8080)
+  let client = newHttpClient(timeout = 2000)
+  try:
+    if client.get("http://127.0.0.1:" & $port & "/health").code == Http200: 0 else: 1
+  except CatchableError:
+    1
+  finally:
+    client.close()
+
+when defined(posix):
+  proc onTerminate(sig: cint) {.noconv.} =
+    # As PID 1 in a container, signals without a handler are ignored, so
+    # `docker stop` would wait for its timeout and then SIGKILL. Jobs and
+    # tenants live in memory only, so there is nothing to flush.
+    exitnow(0)
+
+proc runService*() =
+  if paramCount() >= 1:
+    case paramStr(1)
+    of "healthcheck":
+      quit(healthcheck())
+    of "version", "--version":
+      echo "pixerver2 ", Version
+      quit(0)
+    else:
+      quit("unknown command: " & paramStr(1) & " (expected healthcheck or version)", 2)
+
+  when defined(posix):
+    discard signal(SIGTERM, onTerminate)
+    discard signal(SIGINT, onTerminate)
+
+  let host = getEnv("PIXERVER_HOST", "0.0.0.0")
+  let port = envInt("PIXERVER_PORT", 8080)
+  let dataDir = absolutePath(getEnv("PIXERVER_DATA_DIR", "data"))
+  let adminToken = getEnv("PIXERVER_ADMIN_TOKEN").strip()
+  let workers = envInt("PIXERVER_WORKERS", max(1, countProcessors()))
+  let maxUpload = envInt("PIXERVER_MAX_UPLOAD_MB", 100) * 1024 * 1024
+  let maxPending = envInt("PIXERVER_MAX_PENDING_JOBS", 1000)
+  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN", 1440))
+  let allowPrivate = getEnv("PIXERVER_ALLOW_PRIVATE_NETWORKS").strip().toLowerAscii() in
+    ["1", "true", "yes"]
+
+  if adminToken.len == 0:
+    echo "warning: PIXERVER_ADMIN_TOKEN is not set; the admin API is disabled"
+  elif adminToken.len < 24:
+    quit("PIXERVER_ADMIN_TOKEN must be at least 24 characters", 2)
+
+  createDir(dataDir)
+  let manager = newJobManager(workers, retention, maxPending)
+  let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
+  if allowPrivate:
+    echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
+  let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
+  let dbSetting = getEnv("PIXERVER_STATE_DB").strip()
+  if dbSetting.toLowerAscii() notin ["off", "none", "memory"]:
+    let path = if dbSetting.len > 0: dbSetting else: dataDir / "pixerver.db"
+    try:
+      app.db = openStateDb(path)
+      manager.db = app.db
+      if app.db.tenantCount() > 0:
+        let count = app.tenants.loadTenants(app.db.loadTenantDocument())
+        echo "pixerver2: restored ", count, " tenants from ", path
+      elif tenantsFile.len > 0:
+        let doc = parseFile(tenantsFile)
+        let count = app.tenants.loadTenants(doc)
+        app.db.transaction:
+          for id, entry in doc["tenants"].pairs:
+            app.db.saveTenant(id, entry["token"].getStr(), app.tenants.getTenant(id).allowedHosts)
+            for name in app.tenants.getTenant(id).keyNames():
+              app.db.saveKey(id, name, app.tenants.getTenant(id).getKey(name).get())
+        echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
+      let jobs = manager.restoreJobs()
+      if jobs > 0:
+        echo "pixerver2: restored ", jobs, " job records"
+    except CatchableError as e:
+      quit("could not use the state database " & path & ": " & e.msg, 2)
+  elif tenantsFile.len > 0:
+    try:
+      let count = app.tenants.loadTenants(parseFile(tenantsFile))
+      echo "pixerver2: loaded ", count, " tenants from ", tenantsFile
+    except CatchableError as e:
+      quit("could not load PIXERVER_TENANTS_FILE: " & e.msg, 2)
+  # Leave room for multipart framing and the JSON spec on top of the file.
+  let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024)
+  mountApi(s, app)
+  echo "pixerver2: ", workers, " workers, data in ", dataDir
+  waitFor s.start()

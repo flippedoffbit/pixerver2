@@ -18,6 +18,7 @@ const
 
 {.passC: "-I" & WebPInclude.}
 {.passL: WebPBuild / "libwebp.a".}
+{.passL: WebPBuild / "libsharpyuv.a".} # used by libwebp; must follow it for GNU ld
 
 type
   ## Incremental decoder handle owned by libwebp.

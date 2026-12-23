@@ -194,7 +194,13 @@ proc dispatch*(r: Router, req: Request) {.async, gcsafe.} =
     ctx.chain = r.globalMiddlewares & route.middlewares
     ctx.finalHandler = route.handler
 
-    await ctx.next()
+    # An unhandled error in one handler must not take down the server loop.
+    try:
+      await ctx.next()
+    except CatchableError as e:
+      echo "handler error on ", req.reqMethod, " ", req.url.path, ": ", e.msg
+      if not ctx.responded:
+        await ctx.internalError()
     return
 
   let ctx = newContext(req)

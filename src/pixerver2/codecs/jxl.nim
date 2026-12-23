@@ -166,6 +166,14 @@ type
     JXL_CHANNEL_UNKNOWN
     JXL_CHANNEL_OPTIONAL
 
+  ## Encoder frame setting keys accepted by `JxlEncoderFrameSettingsSetOption`.
+  JxlEncoderFrameSetting* {.size: sizeof(cint).} = enum
+    JXL_ENC_FRAME_SETTING_EFFORT = 0
+    JXL_ENC_FRAME_SETTING_DECODING_SPEED = 1
+    JXL_ENC_FRAME_SETTING_RESAMPLING = 2
+    JXL_ENC_FRAME_SETTING_EXTRA_CHANNEL_RESAMPLING = 3
+    JXL_ENC_FRAME_SETTING_ALREADY_DOWNSAMPLED = 4
+
   ## Preview dimensions embedded in `JxlBasicInfo`.
   JxlPreviewHeader* {.importc: "JxlPreviewHeader",
                       header: "<jxl/codestream_header.h>".} = object
@@ -414,6 +422,13 @@ proc JxlEncoderFrameSettingsCreate*(enc: ptr JxlEncoder;
                                     ptr JxlEncoderFrameSettings {.
   importc, header: "<jxl/encode.h>".}
 
+## Sets an integer frame encoding option such as effort or resampling.
+proc JxlEncoderFrameSettingsSetOption*(
+  frameSettings: ptr JxlEncoderFrameSettings;
+  option: JxlEncoderFrameSetting;
+  value: int64
+): JxlEncoderStatus {.importc, header: "<jxl/encode.h>".}
+
 ## Sets lossy distance for frames using these settings.
 proc JxlEncoderSetFrameDistance*(frameSettings: ptr JxlEncoderFrameSettings;
                                  distance: cfloat): JxlEncoderStatus {.
@@ -460,7 +475,7 @@ proc JxlThreadParallelRunner*(runnerOpaque, jpegxlOpaque: pointer;
                               init: JxlParallelRunInit;
                               run: JxlParallelRunFunction;
                               startRange, endRange: uint32): JxlParallelRetCode {.
-  importc, header: "<jxl/thread_parallel_runner.h>".}
+  importc, cdecl, header: "<jxl/thread_parallel_runner.h>".}
 
 ## Creates an opaque thread-runner state object.
 proc JxlThreadParallelRunnerCreate*(memoryManager: ptr JxlMemoryManager;

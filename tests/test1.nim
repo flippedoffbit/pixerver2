@@ -1,10 +1,12 @@
-import unittest, tables, strutils
-import asyncdispatch, asynchttpserver
+import unittest, tables, strutils, json, base64
+import asyncdispatch, asynchttpserver, httpclient
 import ../src/pixerver2/types
 import ../src/pixerver2/multipart
 import ../src/pixerver2/context
 import ../src/pixerver2/router
+import ../src/pixerver2/server
 import ../src/pixerver2/rawimage
+import ../src/pixerver2/imagecodecs
 
 # ---------------------------------------------------------------------------
 suite "multipart parser":
@@ -122,6 +124,16 @@ suite "multipart parser":
     let (fields, files) = parseMultipart("", "multipart/form-data; boundary=B")
     check fields.len == 0
     check files.len  == 0
+
+  test "binary content with embedded blank lines survives intact":
+    let data = "\x00\x01\r\n\r\n--not-the-boundary\r\nabc\r\n"
+    let body = "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n" &
+               "Content-Type: application/octet-stream\r\n\r\n" & data & "\r\n" &
+               "--XyZ\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--XyZ--\r\n"
+    let (fields, files) = parseMultipart(body, "multipart/form-data; boundary=XyZ")
+    check files["file"][0].data == data
+    check files["file"][0].size == data.len
+    check fields["note"] == @["hi"]
 
   test "missing boundary returns empty tables":
     let (fields, files) = parseMultipart("anything", "text/plain")
@@ -272,6 +284,189 @@ suite "raw image storage":
     check not img.isValid()
 
 # ---------------------------------------------------------------------------
+suite "image codec raw round trips":
+
+  const Photo1Rgba16x12Base64 =
+    "QEY9/1xhVP+DhXr/bG5j/3R4af/d4Nn///////j7+//5/f//+Pz+/+ns7P/V1dL/" &
+    "x8S7/6qnnP+Ni4L/YmRh/19lXf91em3/mJuR/1NYTf9VWUr/hox+/8fLw/+opZ7/" &
+    "p6Wh/7GxrP+Tkon/gn91/0lLSv9gYFz/TE1M/xwiKP84PzX/Zm5h/2RtVP9FTTn/" &
+    "Mzwo/15oVP+LjXj/gHpr/4WAdv/Yz8H/lI+F/05OSP9BQkH/U1FL/1hWTv9uaV//" &
+    "rbKn/0pSPP8nMxT/S1M3/6eikv+Tk33/bm5e/2FdUv/FvK7/2cy8/4yFev9LSUL/" &
+    "Uk9I/0xKRP9GQz7/PT06/1JbRf9NUjv/MDQn/ygxIf+0q53/6NvK/8K3pv95cmb/" &
+    "0se5/8S5p/9nY1r/QkA6/1lWT/9ybWL/dG5h/3xwX/8ABQD/LjEl/19fTv9KSDL/" &
+    "ZVlC/5yOe//azLf/1cqx/9nMqv+3rJr/j4d0/4F8bf94alf/fnNc/4R5Y/+YgWP/" &
+    "nJSI/6Gaiv+poo//pJZ//6KRef+llYD/va+Y/92+a//JrmX/s6ia/8q+r//Tyr3/" &
+    "w7qu/7uxpP/CuKv/wbqt/9HGsv/Wyrf/28+8/9/Twv/UyLf/wbOh/8S3of/EspD/" &
+    "uKeP/7uvn/+jkn//saCO/7+zov/Jv7D/v7an/7yypP/DtqP/zsCr/8i6pf+RhXf/" &
+    "f3Nl/4l9bf9/dWb/iYJ8/9TKv/+onY7/b2NU/4F1Zv+PhHb/qp+S/7mun/+8saD/" &
+    "s6WT/7yumf+7q5X/t6eR/7SlkP+YjHn/kIRy/4+Bbv+xoo3/r6CL/7Kjj/+qno3/" &
+    "npOG/5mQhP+jmo3/qJ6Q/6aYg/+woYv/v7CZ/8W0nf/JuKH/yruk/86+pv/Rwqv/" &
+    "ybmi/8S0nf/EtJ//x7ml/8S3pP++sqH/tKiY/6ugkf+tnYj/taaP/8Cwmf/Ht5//" &
+    "x7ef/8W1nv+/sJn/vq+Z/76vmv+7rJf/vq+a/72umv+1ppP/rJ+N/6ygjv+toZD/"
+
+  proc photo1RgbaBytes(): seq[uint8] =
+    ## 16x12 RGBA8 sample derived from the attached `Photo 1.jpg`.
+    ##
+    ## Generated with:
+    ## `magick Photo\ 1.jpg -auto-orient -resize 16x12! -alpha set -depth 8 rgba:-`
+    ## SHA-256 of the raw 768-byte sample:
+    ## 5496c7c3fa18e0c40bab9fa104325c9f90d6c124dbc69e52fc528300c7e5a058
+    let decoded = base64.decode(Photo1Rgba16x12Base64)
+    result = newSeq[uint8](decoded.len)
+    for i, value in decoded:
+      result[i] = uint8(ord(value))
+
+  proc makePhotoPaddedRgba8(): RawImage =
+    let tight = photo1RgbaBytes()
+    result = initRawImage(16, 12, rgba8, stride = 80)
+    result.alphaMode = alphaStraight
+    check tight.len == tightBufferLen(result.width, result.height, result.format)
+
+    let rowBytes = minStride(result.width, result.format)
+    for y in 0 ..< result.height:
+      copyMem(addr result.data[result.rowOffset(y)], unsafeAddr tight[y * rowBytes], rowBytes)
+
+    # Padding bytes are deliberately non-zero so the test exercises row stride
+    # handling rather than accidentally reading a tightly packed buffer.
+    for y in 0 ..< result.height:
+      let padding = result.rowOffset(y) + minStride(result.width, result.format)
+      for i in padding ..< result.rowOffset(y) + result.stride:
+        result.data[i] = 0xEE'u8
+
+  proc tightBytes(image: RawImage): seq[uint8] =
+    let rowBytes = minStride(image.width, image.format)
+    result = newSeq[uint8](rowBytes * image.height)
+    for y in 0 ..< image.height:
+      copyMem(addr result[y * rowBytes], unsafeAddr image.data[image.rowOffset(y)], rowBytes)
+
+  proc checkRgba8RoundTrip(codec: ImageCodec; settings: JsonNode) =
+    let input = makePhotoPaddedRgba8()
+    let encoded = encode(codec, input, settings)
+    check encoded.len > 0
+
+    let decoded = decode(codec, encoded)
+    check decoded.width == input.width
+    check decoded.height == input.height
+    check decoded.format == rgba8
+    check decoded.isTightlyPacked()
+    check decoded.data == tightBytes(input)
+
+  test "WebP lossless preserves padded RGBA8 input":
+    checkRgba8RoundTrip(codecWebp, %*{
+      "lossless": true,
+      "quality": 100,
+      "exact": true,
+      "method": 0
+    })
+
+  test "AVIF lossless preserves padded RGBA8 input":
+    checkRgba8RoundTrip(codecAvif, %*{
+      "lossless": true,
+      "quality": 100,
+      "alphaQuality": 100,
+      "pixelFormat": "yuv444",
+      "speed": 10
+    })
+
+  test "JPEG XL lossless preserves padded RGBA8 input":
+    checkRgba8RoundTrip(codecJxl, %*{
+      "lossless": true,
+      "quality": 100,
+      "effort": 1
+    })
+
+  test "PNG preserves padded RGBA8 input":
+    checkRgba8RoundTrip(codecPng, %*{"compressionLevel": 9})
+
+  test "PNG drops an all-opaque alpha channel unless asked to keep it":
+    let input = makePhotoPaddedRgba8()
+    let auto = decode(codecPng, encode(codecPng, input, nil))
+    check auto.alphaMode == alphaNone
+    check auto.data == tightBytes(input)
+    let kept = decode(codecPng, encode(codecPng, input, %*{"alpha": "keep"}))
+    check kept.alphaMode == alphaStraight
+    check kept.data == tightBytes(input)
+
+  test "PNG preserves padded RGBA16 samples":
+    var input = initRawImage(5, 3, rgba16, stride = 5 * 8 + 6)
+    input.alphaMode = alphaStraight
+    for y in 0 ..< input.height:
+      for x in 0 ..< input.width:
+        let px = cast[ptr array[4, uint16]](addr input.data[input.rowOffset(y) + x * 8])
+        px[0] = uint16(x * 13000 + y * 7)
+        px[1] = uint16(65535 - x * 9000 - y)
+        px[2] = uint16((x * 4099 + y * 30011) mod 65536)
+        px[3] = uint16(65535 - (x + y) * 1001)
+    let decoded = decode(codecPng, encode(codecPng, input, nil))
+    check decoded.format == rgba16
+    check decoded.alphaMode == alphaStraight
+    check decoded.data == tightBytes(input)
+
+  test "JPEG encodes and decodes the sample within tolerance":
+    let input = makePhotoPaddedRgba8()
+    let decoded = decode(codecJpeg, encode(codecJpeg, input, %*{
+      "quality": 95, "subsampling": "444"}))
+    check decoded.width == input.width
+    check decoded.height == input.height
+    check decoded.format == rgba8
+    check decoded.alphaMode == alphaNone
+    let want = tightBytes(input)
+    var totalDiff = 0
+    for i in 0 ..< want.len:
+      if i mod 4 == 3:
+        check decoded.data[i] == 0xFF'u8
+      else:
+        totalDiff += abs(decoded.data[i].int - want[i].int)
+    check totalDiff / (want.len div 4 * 3) < 6.0
+
+  test "JPEG flattens transparency onto the background color":
+    var input = initRawImage(8, 8, rgba8) # all zero: fully transparent black
+    input.alphaMode = alphaStraight
+    let decoded = decode(codecJpeg, encode(codecJpeg, input, %*{
+      "quality": 95, "background": "#fff"}))
+    for i in 0 ..< decoded.data.len:
+      check decoded.data[i] >= 250'u8
+
+  test "JPEG decode reads EXIF orientation":
+    let plain = encode(codecJpeg, makePhotoPaddedRgba8(), nil)
+    check decode(codecJpeg, plain).orientation == orientIdentity
+    # APP1 Exif, big-endian TIFF, IFD0 with one entry: Orientation (SHORT) = 6.
+    let app1 = @[
+      0xFF'u8, 0xE1, 0x00, 0x22,
+      0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+      0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08,
+      0x00, 0x01,
+      0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00]
+    let tagged = plain[0 .. 1] & app1 & plain[2 .. ^1]
+    let decoded = decode(codecJpeg, tagged)
+    check decoded.orientation == orientRotate90Cw
+    check jpegExifOrientation(tagged) == orientRotate90Cw
+
+  test "corrupt JPEG and PNG input raises CodecError":
+    let junk = @[0xFF'u8, 0xD8, 0xFF, 0x00, 0x01, 0x02, 0x03]
+    expect CodecError:
+      discard decode(codecJpeg, junk)
+    expect CodecError:
+      discard decode(codecPng, junk)
+    let png = encode(codecPng, makePhotoPaddedRgba8(), nil)
+    expect CodecError:
+      discard decode(codecPng, png[0 ..< png.len div 2])
+
+  test "JPEG and PNG names and MIME types resolve":
+    check parseCodec("jpg") == codecJpeg
+    check parseCodec("JPEG") == codecJpeg
+    check parseCodec(".png") == codecPng
+    check codecFromMime("image/jpeg; charset=binary") == codecJpeg
+    check codecFromMime("image/png") == codecPng
+    check mimeString(canonicalMime(codecJpeg)) == "image/jpeg"
+    check typeString(canonicalType(codecPng)) == "png"
+
+  test "HEIF encode remains intentionally unsupported":
+    expect UnsupportedCodecError:
+      discard encode(codecHeif, makePhotoPaddedRgba8(), nil)
+
+# ---------------------------------------------------------------------------
 suite "router":
 
   test "router creation":
@@ -336,3 +531,37 @@ suite "router":
     proc h(ctx: Context)   {.async, gcsafe.} = await ctx.text("ok")
     r.get("/chain", mws(mw1, mw2, mw3), h)
     check r.routes[0].middlewares.len == 3
+
+# ---------------------------------------------------------------------------
+suite "server body limit":
+
+  proc postStatus(port: int; body: string): Future[int] {.async.} =
+    let client = newAsyncHttpClient()
+    try:
+      let resp = await client.request("http://127.0.0.1:" & $port & "/echo-size",
+                                      HttpPost, body)
+      result = resp.code.int
+    finally:
+      client.close()
+
+  proc newEchoServer(port, limit: int): Server =
+    result = newServer(port = port, host = "127.0.0.1", maxBodySize = limit)
+    result.router.post("/echo-size") do (ctx: Context) {.async.}:
+      await ctx.text($ctx.req.body.len)
+
+  test "bodies above asynchttpserver's 8 MB default pass a larger limit":
+    let s = newEchoServer(18731, 10 * 1024 * 1024)
+    asyncCheck s.start()
+    try:
+      check waitFor(postStatus(18731, newString(9 * 1024 * 1024))) == 200
+    finally:
+      s.close()
+
+  test "bodies above maxBodySize are rejected with 413":
+    let s = newEchoServer(18732, 16)
+    asyncCheck s.start()
+    try:
+      check waitFor(postStatus(18732, newString(32))) == 413
+      check waitFor(postStatus(18732, newString(8))) == 200
+    finally:
+      s.close()
