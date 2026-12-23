@@ -421,7 +421,7 @@ suite "service end to end":
     check s3Errors == 2
     check "secret" notin $done
 
-  test "an unsupported transformer fails only its outputs":
+  test "a misconfigured transformer fails only its outputs":
     var spec = baseSpec()
     spec["transformers"]["watermark"] = %"rotate-90"
     spec["conversionJobs"][1]["transformers"] = %*["watermark"]
@@ -606,6 +606,39 @@ suite "service end to end":
     finally:
       app.allowPrivateNetworks = true
       manager.allowPrivateNetworks = true
+
+  test "the watermark transformer composites the tenant's logo":
+    var logo = initRawImage(8, 8, rgba8)
+    logo.alphaMode = alphaStraight
+    for i in 0 ..< 64:
+      logo.data[i * 4] = 255
+      logo.data[i * 4 + 3] = 255
+    let logoPng = encode(codecPng, logo, nil)
+    var logoStr = newString(logoPng.len)
+    for i, b in logoPng: logoStr[i] = char(b)
+    check call(HttpPut, "/admin/v1/tenants/acme/keys/logo", AdminToken, $(%*{"value": {
+      "image": base64Encode(logoStr), "position": "bottom-right", "opacity": 1.0,
+      "width": 0.25, "margin": 0}}))[0] == 204
+    var spec = baseSpec()
+    spec["transformers"]["watermark:logo"] = %"logo"
+    spec["resolutions"]["full"] = newJObject()
+    spec["conversionJobs"] = %*[{"type": "png", "resolutions": ["full"],
+                                 "transformers": ["watermark:logo"],
+                                 "destinationBackends": ["directory"]}]
+    let (_, accepted) = submit(AcmeToken, gradientJpeg(40, 32), spec)
+    let id = accepted["jobId"].getStr()
+    let done = waitForJob(id, AcmeToken)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    let path = dataDir / "tenants" / "acme" / "out" / id / "png" / "full.png"
+    let bytes = readFile(path)
+    let img = decode(codecPng, bytes.toOpenArrayByte(0, bytes.high))
+    check img.width == 40
+    proc at(x, y: int): (int, int, int) =
+      let o = img.rowOffset(y) + x * 4
+      (img.data[o].int, img.data[o + 1].int, img.data[o + 2].int)
+    check at(38, 30) == (255, 0, 0) # inside the 10x10 logo at the corner
+    check at(5, 5) != (255, 0, 0)
 
   test "invalid specs are rejected before queueing":
     var missingKey = baseSpec()

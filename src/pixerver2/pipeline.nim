@@ -2,7 +2,7 @@
 ## and store every requested output. Runs on worker threads; it only touches
 ## its `JobPlan` and the input bytes.
 
-import std/[json, monotimes, options, strutils, times]
+import std/[base64, json, math, monotimes, options, strutils, times]
 
 import pixerver2/rawimage
 import pixerver2/imagecodecs
@@ -106,6 +106,42 @@ proc parseSettings(text, what: string): JsonNode =
   if result.kind != JObject:
     raise newException(ValueError, what & " must be a JSON object")
 
+proc applyWatermark(image: RawImage; s: JsonNode): RawImage =
+  ## Settings: `image` (base64 of any supported format, required),
+  ## `position` (default bottom-right), `opacity` 0..1 (default 0.5),
+  ## `width` as a fraction of the image width (default 0.2), `margin` as a
+  ## fraction of the shorter side (default 0.02).
+  if not s.hasKey("image") or s["image"].kind != JString:
+    raise newException(ValueError, "watermark needs a base64 \"image\"")
+  var raw: string
+  try:
+    raw = base64.decode(s["image"].getStr().strip())
+  except ValueError:
+    raise newException(ValueError, "watermark image is not valid base64")
+  let codec = sniffCodec(raw.toOpenArrayByte(0, raw.high))
+  if codec.isNone:
+    raise newException(ValueError, "watermark image format is not recognized")
+  var mark = applyOrientation(decodeWith(codec.get, raw.toOpenArrayByte(0, raw.high)))
+  if mark.format != image.format and image.format == rgba8:
+    mark = toRgba8(mark)
+
+  proc num(key: string; default: float): float =
+    if not s.hasKey(key): return default
+    if s[key].kind notin {JInt, JFloat}:
+      raise newException(ValueError, "watermark " & key & " must be a number")
+    s[key].getFloat()
+
+  let widthFraction = num("width", 0.2)
+  if widthFraction <= 0 or widthFraction > 1:
+    raise newException(ValueError, "watermark width must be in (0, 1]")
+  let targetW = max(1, int(round(image.width.float * widthFraction)))
+  let targetH = max(1, int(round(mark.height.float * targetW.float / mark.width.float)))
+  mark = resize(mark, targetW, targetH)
+  let margin = int(round(min(image.width, image.height).float * num("margin", 0.02)))
+  let anchor = parseAnchor(if s.hasKey("position"): s["position"].getStr() else: "bottom-right")
+  let (x, y) = anchorOffset(anchor, image.width, image.height, mark.width, mark.height, margin)
+  compositeOver(image, mark, x, y, num("opacity", 0.5))
+
 proc applyTransforms(image: RawImage; transforms: seq[TransformPlan]): RawImage =
   result = image
   for t in transforms:
@@ -144,7 +180,7 @@ proc applyTransforms(image: RawImage; transforms: seq[TransformPlan]): RawImage 
         of "none", "": discard
         else: raise newException(ValueError, "rotate flip must be horizontal or vertical")
     of "watermark":
-      raise newException(ValueError, "the watermark transformer is not available yet")
+      result = applyWatermark(result, s)
     else:
       raise newException(ValueError, "unknown transformer '" & t.kind & "'")
 

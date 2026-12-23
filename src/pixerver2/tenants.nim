@@ -16,7 +16,7 @@ import pixerver2/netpolicy
 
 const
   MinTokenLength* = 24
-  MaxKeyValueBytes* = 64 * 1024
+  MaxKeyValueBytes* = 1024 * 1024 ## room for watermark images
   MaxKeysPerTenant* = 1024
 
 type

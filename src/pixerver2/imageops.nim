@@ -344,3 +344,94 @@ proc resizeToFit*(image: RawImage; boxWidth, boxHeight: int; fit = fitInside;
                        (image.height - cropH) div 2, cropW, cropH)
     return resize(cropped, outW, outH, filter)
   resize(image, outW, outH, filter)
+
+# ---------------------------------------------------------------------------
+# Compositing
+
+type Anchor* = enum
+  anchorTopLeft, anchorTop, anchorTopRight, anchorLeft, anchorCenter,
+  anchorRight, anchorBottomLeft, anchorBottom, anchorBottomRight
+
+proc parseAnchor*(value: string): Anchor =
+  case value.strip().toLowerAscii().replace("_", "-")
+  of "top-left", "northwest": anchorTopLeft
+  of "top", "north": anchorTop
+  of "top-right", "northeast": anchorTopRight
+  of "left", "west": anchorLeft
+  of "center", "centre": anchorCenter
+  of "right", "east": anchorRight
+  of "bottom-left", "southwest": anchorBottomLeft
+  of "bottom", "south": anchorBottom
+  of "bottom-right", "southeast": anchorBottomRight
+  else: raise newException(ValueError, "position must be one of top-left, top, top-right, " &
+    "left, center, right, bottom-left, bottom, bottom-right")
+
+proc anchorOffset*(anchor: Anchor; baseW, baseH, overW, overH, margin: int): (int, int) =
+  let left = margin
+  let right = baseW - overW - margin
+  let top = margin
+  let bottom = baseH - overH - margin
+  let cx = (baseW - overW) div 2
+  let cy = (baseH - overH) div 2
+  case anchor
+  of anchorTopLeft: (left, top)
+  of anchorTop: (cx, top)
+  of anchorTopRight: (right, top)
+  of anchorLeft: (left, cy)
+  of anchorCenter: (cx, cy)
+  of anchorRight: (right, cy)
+  of anchorBottomLeft: (left, bottom)
+  of anchorBottom: (cx, bottom)
+  of anchorBottomRight: (right, bottom)
+
+proc readPixel(img: RawImage; x, y: int): array[4, float32] {.inline.} =
+  case img.format
+  of rgba8:
+    let o = img.rowOffset(y) + x * 4
+    for c in 0 .. 3: result[c] = img.data[o + c].float32 / 255'f32
+  of rgba16:
+    let p = cast[ptr array[4, uint16]](unsafeAddr img.data[img.rowOffset(y) + x * 8])
+    for c in 0 .. 3: result[c] = p[c].float32 / 65535'f32
+  of rgbaF16:
+    raise newException(ValueError, "compositing rgbaF16 images is not supported")
+  if img.alphaMode == alphaNone:
+    result[3] = 1'f32
+
+proc writePixel(img: var RawImage; x, y: int; px: array[4, float32]) {.inline.} =
+  case img.format
+  of rgba8:
+    let o = img.rowOffset(y) + x * 4
+    for c in 0 .. 3: img.data[o + c] = uint8(clamp(px[c], 0'f32, 1'f32) * 255'f32 + 0.5'f32)
+  of rgba16:
+    let p = cast[ptr array[4, uint16]](addr img.data[img.rowOffset(y) + x * 8])
+    for c in 0 .. 3: p[c] = uint16(clamp(px[c], 0'f32, 1'f32) * 65535'f32 + 0.5'f32)
+  of rgbaF16:
+    raise newException(ValueError, "compositing rgbaF16 images is not supported")
+
+proc compositeOver*(base: RawImage; overlay: RawImage; x, y: int;
+                    opacity = 1.0): RawImage =
+  ## Draws `overlay` over `base` with its top-left corner at (x, y), using
+  ## straight alpha and an extra `opacity` factor. Parts outside the base are
+  ## clipped. Premultiplied inputs are not supported.
+  if base.alphaMode == alphaPremultiplied or overlay.alphaMode == alphaPremultiplied:
+    raise newException(ValueError, "compositing expects straight alpha")
+  result = base
+  let op = clamp(opacity, 0.0, 1.0).float32
+  let x0 = max(0, x)
+  let y0 = max(0, y)
+  let x1 = min(base.width, x + overlay.width)
+  let y1 = min(base.height, y + overlay.height)
+  for by in y0 ..< y1:
+    for bx in x0 ..< x1:
+      let o = readPixel(overlay, bx - x, by - y)
+      let oa = o[3] * op
+      if oa <= 0'f32:
+        continue
+      let b = readPixel(base, bx, by)
+      let outA = oa + b[3] * (1'f32 - oa)
+      var px: array[4, float32]
+      if outA > 0'f32:
+        for c in 0 .. 2:
+          px[c] = (o[c] * oa + b[c] * b[3] * (1'f32 - oa)) / outA
+      px[3] = outA
+      writePixel(result, bx, by, px)

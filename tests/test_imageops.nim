@@ -150,6 +150,44 @@ suite "resampling":
     check out1.width == 10
     check out1.height == 10
 
+suite "compositing":
+  proc px(img: RawImage; x, y: int): (int, int, int, int) =
+    let o = img.rowOffset(y) + x * 4
+    (img.data[o].int, img.data[o + 1].int, img.data[o + 2].int, img.data[o + 3].int)
+
+  test "an opaque overlay replaces pixels and opacity blends":
+    let base = solid(10, 10, 0, 0, 255, 255)
+    let over = solid(4, 4, 255, 0, 0, 255)
+    let full = compositeOver(base, over, 6, 6, 1.0)
+    check full.px(8, 8) == (255, 0, 0, 255)
+    check full.px(2, 2) == (0, 0, 255, 255)
+    let half = compositeOver(base, over, 6, 6, 0.5)
+    let (r, _, b, a) = half.px(8, 8)
+    check abs(r - 128) <= 1
+    check abs(b - 127) <= 1
+    check a == 255
+
+  test "overlays are clipped at the edges":
+    let base = solid(10, 10, 0, 0, 255, 255)
+    let over = solid(4, 4, 255, 0, 0, 255)
+    let out1 = compositeOver(base, over, 8, -2, 1.0)
+    check out1.px(9, 0) == (255, 0, 0, 255)
+    check out1.px(9, 2) == (0, 0, 255, 255)
+    discard compositeOver(base, over, 50, 50, 1.0)
+
+  test "transparent overlay pixels leave the base alone":
+    let base = solid(4, 4, 10, 20, 30, 255)
+    let over = solid(4, 4, 255, 255, 255, 0)
+    check compositeOver(base, over, 0, 0, 1.0).data == base.data
+
+  test "anchors place the overlay with a margin":
+    check anchorOffset(anchorBottomRight, 100, 80, 20, 10, 5) == (75, 65)
+    check anchorOffset(anchorCenter, 100, 80, 20, 10, 5) == (40, 35)
+    check anchorOffset(anchorTopLeft, 100, 80, 20, 10, 5) == (5, 5)
+    check parseAnchor("Bottom_Right") == anchorBottomRight
+    expect ValueError:
+      discard parseAnchor("middle-ish")
+
 suite "job ids":
   test "ids are 26 lowercase base32 characters and sort by time":
     let a = newJobId()
