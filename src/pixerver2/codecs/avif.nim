@@ -9,7 +9,7 @@
 ## must be destroyed with their matching libavif destroy functions.
 ##
 ## The binding links `build/vendor/libavif/libavif.a` and its vendored AOM,
-## libyuv, and SharpYUV dependencies. Run `make codecs` before importing this
+## libyuv, and SharpYUV dependencies. Run `./build.sh deps` before importing this
 ## module in a fresh checkout.
 
 import std/os

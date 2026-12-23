@@ -228,10 +228,17 @@ proc decodeJxl*(data: openArray[uint8]): RawImage =
   finally:
     JxlDecoderDestroy(decoder)
 
-let jxlCodec* = ImageCodecBinding(
-  codec: codecJxl,
-  canonicalType: imageTypeJxl,
-  canonicalMime: mimeImageJxl,
+proc sniffJxl(data: openArray[uint8]): bool =
+  hasBytes(data, 0, [0xFF'u8, 0x0A]) or # bare codestream
+    hasBytes(data, 0, [0x00'u8, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20,
+                       0x0D, 0x0A, 0x87, 0x0A])
+
+const jxlCodec* = CodecDef(
+  name: "jxl",
+  aliases: @["jpegxl", "jpeg-xl"],
+  mimes: @["image/jxl", "image/jpegxl", "image/jpeg-xl"],
+  sniff: sniffJxl,
   decode: decodeJxl,
-  encode: encodeJxl
+  encode: encodeJxl,
+  encodes: {rgba16, rgbaF16}
 )

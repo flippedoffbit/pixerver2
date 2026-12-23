@@ -1,4 +1,4 @@
-## Minimal bindings to the vendored static libcurl (built by `make curl`,
+## Minimal bindings to the vendored static libcurl (built by `./build.sh deps`,
 ## with libssh2, OpenSSL and zlib), plus a small blocking request helper
 ## for worker threads.
 ##

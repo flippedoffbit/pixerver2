@@ -28,7 +28,8 @@ proc avifFormatFromSettings(settings: JsonNode; lossless: bool): avifPixelFormat
     raise newException(ValueError, "unsupported AVIF pixelFormat")
 
 proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
-  ## Encodes RGBA8/RGBA16 pixels as AVIF.
+  ## Encodes RGBA8/RGBA16 pixels as AVIF. 16-bit pixels are stored with 10
+  ## bits per channel, or 12 with `lossless`.
   ##
   ## Settings: `quality` 0..100, `alphaQuality` 0..100, `lossless`, `effort`
   ## 0..10 or `speed` 0..10, `threads`, `pixelFormat`, `tileRowsLog2`,
@@ -51,8 +52,9 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
       6
 
   let yuvFormat = avifFormatFromSettings(settings, lossless)
-  let imagePtr = avifImageCreate(input.width.uint32, input.height.uint32,
-                                 pixelDepth(input.format).uint32, yuvFormat)
+  # AVIF stores at most 12 bits per channel; 10 is what every decoder reads.
+  let depth = if input.format == rgba8: 8'u32 elif lossless: 12'u32 else: 10'u32
+  let imagePtr = avifImageCreate(input.width.uint32, input.height.uint32, depth, yuvFormat)
   if imagePtr == nil:
     raise newException(CodecError, "could not allocate AVIF image")
   try:
@@ -136,10 +138,15 @@ proc decodeAvif*(data: openArray[uint8]): RawImage =
   finally:
     avifDecoderDestroy(decoder)
 
-let avifCodec* = ImageCodecBinding(
-  codec: codecAvif,
-  canonicalType: imageTypeAvif,
-  canonicalMime: mimeImageAvif,
+proc sniffAvif(data: openArray[uint8]): bool =
+  hasBrand(data, ["avif", "avis"])
+
+const avifCodec* = CodecDef(
+  name: "avif",
+  aliases: @["av1"],
+  mimes: @["image/avif"],
+  sniff: sniffAvif,
   decode: decodeAvif,
-  encode: encodeAvif
+  encode: encodeAvif,
+  encodes: {rgba16}
 )

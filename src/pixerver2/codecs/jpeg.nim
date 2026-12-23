@@ -5,7 +5,7 @@
 ## TurboJPEG must be released with `tj3Free`.
 ##
 ## The default link path points at the vendored static install prefix
-## populated by `make jpeg` (or `make codecs`):
+## populated by `./build.sh deps`:
 ##
 ##   build/vendor/jpeg-prefix/include
 ##   build/vendor/jpeg-prefix/lib

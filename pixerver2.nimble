@@ -2,7 +2,7 @@
 
 version       = "0.1.0"
 author        = "flippedpffbit"
-description   = "A new awesome nimble package"
+description   = "Image conversion service and command line converter with pluggable formats"
 license       = "MIT"
 srcDir        = "src"
 installExt    = @["nim"]

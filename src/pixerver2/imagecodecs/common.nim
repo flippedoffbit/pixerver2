@@ -11,54 +11,77 @@ type
   UnsupportedCodecError* = object of CodecError
     ## Raised when a codec operation is intentionally unavailable.
 
-  ImageCodec* = enum
-    ## Codec families supported by the high-level image codec dispatch layer.
-    codecWebp
-    codecAvif
-    codecJxl
-    codecHeif
-    codecJpeg
-    codecPng
+  ImageCodec* = distinct int
+    ## Handle of a registered format. Get one from `parseCodec`, `sniffCodec`
+    ## or the `codecJpeg`-style constants; the numbers mean nothing.
 
-  ImageCodecType* = enum
-    ## Bounded type-string aliases accepted by the registry layer.
-    imageTypeWebp
-    imageTypeAvif
-    imageTypeAv1
-    imageTypeJxl
-    imageTypeJpegXl
-    imageTypeHeif
-    imageTypeHeic
-    imageTypeJpeg
-    imageTypeJpg
-    imageTypePng
+  SniffProc* = proc(data: openArray[uint8]): bool {.nimcall, gcsafe.}
+    ## True when `data` starts like a file of this format. Must be cheap.
 
-  ImageMimeType* = enum
-    ## Bounded image MIME types accepted by the registry layer.
-    mimeImageWebp
-    mimeImageAvif
-    mimeImageJxl
-    mimeImageJpegXl
-    mimeImageHeif
-    mimeImageHeic
-    mimeImageHeifSequence
-    mimeImageHeicSequence
-    mimeImageJpeg
-    mimeImagePng
+  DecodeProc* = proc(data: openArray[uint8]): RawImage {.nimcall, gcsafe.}
+    ## Turns a file into pixels. The data is untrusted; raise `CodecError` for
+    ## anything malformed.
 
-  ImageDecodeProc* = proc(data: openArray[uint8]): RawImage
-    ## Per-codec decode function shape used by `ImageCodecBinding`.
+  EncodeProc* = proc(image: RawImage; settings: JsonNode): seq[uint8] {.nimcall, gcsafe.}
+    ## Turns pixels into a file. `settings` is the request's `settings`
+    ## object, or nil; read it with `settingInt` and friends.
 
-  ImageEncodeProc* = proc(image: RawImage; settings: JsonNode): seq[uint8]
-    ## Per-codec encode function shape used by `ImageCodecBinding`.
+  CodecDef* = object
+    ## Everything pixerver2 knows about a format. The built-in formats and the
+    ## ones in `extensions/` are described the same way.
+    name*: string
+      ## Lowercase name used in requests, reports and output names.
+    aliases*: seq[string]
+      ## Other accepted names and file extensions, without the dot.
+    extension*: string
+      ## Extension of written files, without the dot; `name` when empty.
+    mimes*: seq[string]
+      ## MIME types; written files get the first one.
+    sniff*: SniffProc
+      ## Recognizes the format by content. Nil when it has no signature: the
+      ## file name or MIME type then decides.
+    decode*: DecodeProc
+      ## Nil for a format that can only be written.
+    encode*: EncodeProc
+      ## Nil for a format that can only be read.
+    encodes*: set[PixelFormat]
+      ## Pixel formats `encode` accepts besides `rgba8`. Other images are
+      ## converted to `rgba8` first.
 
-  ImageCodecBinding* = object
-    ## Unified per-codec function table exported by codec wrapper modules.
-    codec*: ImageCodec
-    canonicalType*: ImageCodecType
-    canonicalMime*: ImageMimeType
-    decode*: ImageDecodeProc
-    encode*: ImageEncodeProc
+proc `==`*(a, b: ImageCodec): bool {.borrow.}
+
+proc hasBytes*(data: openArray[uint8]; offset: int; expected: openArray[uint8]): bool =
+  ## True when `data` has these bytes at `offset`. Never reads past the end.
+  if offset < 0 or offset + expected.len > data.len:
+    return false
+  for i, b in expected:
+    if data[offset + i] != b:
+      return false
+  true
+
+proc hasAscii*(data: openArray[uint8]; offset: int; expected: string): bool =
+  ## Like `hasBytes`, for a text signature.
+  if offset < 0 or offset + expected.len > data.len:
+    return false
+  for i, c in expected:
+    if data[offset + i] != uint8(ord(c)):
+      return false
+  true
+
+proc hasBrand*(data: openArray[uint8]; brands: openArray[string]): bool =
+  ## True for an ISO media file (AVIF, HEIF and relatives) whose `ftyp` box
+  ## lists one of these four-letter brands.
+  if data.len < 16 or not hasAscii(data, 4, "ftyp"):
+    return false
+  let boxSize = (data[0].int shl 24) or (data[1].int shl 16) or
+                (data[2].int shl 8) or data[3].int
+  let stop = if boxSize >= 16: min(boxSize, data.len) else: min(data.len, 64)
+  var at = 8 # major brand; 12..15 is the minor version
+  while at + 4 <= stop:
+    for brand in brands:
+      if at != 12 and hasAscii(data, at, brand):
+        return true
+    at += 4
 
 const MaxDecodePixels* {.intdefine: "pixerverMaxDecodePixels".} = 268_435_456
   ## Upper bound on width * height accepted by decoders (default 16384^2),

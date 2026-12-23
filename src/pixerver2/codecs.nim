@@ -12,7 +12,7 @@
 ## `pixerver2/codecs/png` directly when only one
 ## codec surface is needed.
 ## These bindings expect the static libraries under `build/vendor`, which are
-## produced by `make codecs`.
+## produced by `./build.sh deps`.
 
 import pixerver2/codecs/[avif, jpeg, jxl, png, webp]
 export avif, jpeg, jxl, png, webp

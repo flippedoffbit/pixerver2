@@ -328,6 +328,13 @@ suite "daemon end to end":
 
 suite "command line conversion":
 
+  test "formats lists built-in formats and extensions":
+    let (output, code) = execCmdEx(quoteShell(binary) & " formats")
+    check code == 0
+    check output.splitLines().len == 8 # seven formats and the final newline
+    for mime in ["image/jpeg", "image/heif", "image/qoi"]:
+      check mime in output
+
   proc convertFrom(input: string; args: seq[string]): tuple[code: int, output: string] =
     ## Runs in an empty environment: the CLI needs no service settings.
     let cwd = work / "cli"

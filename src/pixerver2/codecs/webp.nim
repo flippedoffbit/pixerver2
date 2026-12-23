@@ -5,7 +5,7 @@
 ## memory ownership rules. Functions that return encoded or decoded buffers
 ## generally allocate with libwebp and must be released with `WebPFree`.
 ##
-## The binding links `build/vendor/libwebp/libwebp.a`; run `make codecs` before
+## The binding links `build/vendor/libwebp/libwebp.a`; run `./build.sh deps` before
 ## importing this module in a fresh checkout.
 
 import std/os

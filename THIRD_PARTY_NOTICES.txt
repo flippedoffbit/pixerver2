@@ -6,7 +6,7 @@ Their exact sources are the git submodules in vendor/ of
 https://github.com/flippedoffbit/pixerver2.
 
 libheif and libde265 (LGPL) are only part of builds with HEIC input. The
-container image leaves them out unless it is built with HEIC=1. Their terms
+container image leaves them out unless it is built with --heic. Their terms
 are at the end of this file.
 
 SQLite is in the public domain and needs no notice.

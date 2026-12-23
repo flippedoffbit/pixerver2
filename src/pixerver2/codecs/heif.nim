@@ -1,7 +1,7 @@
 ## Raw libheif bindings plus first HEIF/HEIC decode helpers.
 ##
 ## The default link path points at a vendored static install prefix populated by
-## `make codecs` or `make heif`:
+## `./build.sh deps`:
 ##
 ##   build/vendor/heif-prefix/include
 ##   build/vendor/heif-prefix/lib

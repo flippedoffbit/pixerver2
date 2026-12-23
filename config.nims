@@ -1,7 +1,7 @@
 # Project-wide Nim settings (read for src/, tests/ and examples/ builds).
 #
 # HTTPS: Nim's std/net and libcurl talk to OpenSSL. --dynlibOverride makes it link the
-# vendored static OpenSSL (built by `make openssl`) instead of dlopen()ing a
+# vendored static OpenSSL (built by `./build.sh deps`) instead of dlopen()ing a
 # system libssl at runtime. Override the library directory with
 # PIXERVER_OPENSSL_LIB if needed.
 import std/os

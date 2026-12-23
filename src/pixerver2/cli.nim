@@ -14,9 +14,9 @@ import pixerver2/spec
 const ConvertUsage* = """
 usage: pixerver2 convert INPUT OUTPUT... [options]
 
-Converts INPUT to every OUTPUT. The output format comes from its extension:
-jpg, png, webp, avif or jxl. Input may also be
-HEIC, unless the build leaves it out. Use "-" for standard input or output (writing to "-" needs --format).
+Converts INPUT to every OUTPUT. The output format comes from the file
+extension; 'pixerver2 formats' lists what this build reads and writes. Use
+"-" for standard input or output (writing to "-" needs --format).
 
   --width N, --height N     size limit; the aspect ratio is kept
   --fit inside|cover|fill   how to use both limits (default inside)
@@ -182,9 +182,9 @@ proc outputCodec(options: ConvertOptions; path: string): ImageCodec =
   try:
     result = parseCodec(name)
   except ValueError:
-    usage("unsupported output format '" & name & "'")
-  if result == codecHeif:
-    usage("HEIC output is not supported; use avif, webp, jxl, jpg or png")
+    usage("unknown output format '" & name & "'; use one of: " & outputNames())
+  if not canEncode(result):
+    usage(name & " output is not supported; use one of: " & outputNames())
 
 proc writeOutput(path: string; data: seq[uint8]) =
   if path == "-":
@@ -208,6 +208,17 @@ proc writeOutput(path: string; data: seq[uint8]) =
       raise newException(IOError, msg)
   else:
     writeFile(path, data) # e.g. /dev/null
+
+proc printFormats*() =
+  ## Prints one line per format: name, directions, extensions, MIME type.
+  for codec in allCodecs():
+    let def = definition(codec)
+    var names = @[extensionFor(codec)]
+    for name in @[def.name] & def.aliases:
+      if name notin names: names.add name
+    let modes = (if canDecode(codec): "read" else: "-") & "  " &
+                (if canEncode(codec): "write" else: "-")
+    echo alignLeft(def.name, 8), alignLeft(modes, 13), alignLeft(codecMime(codec), 20), names.join(" ")
 
 proc runConvert*(args: seq[string]): int =
   ## Exit code: 0 done, 1 when anything could not be converted, 2 for bad

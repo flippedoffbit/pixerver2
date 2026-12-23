@@ -1,0 +1,76 @@
+# Architecture
+
+## Life of a request
+
+1. **`server`** reads the request head, with limits on size and time.
+2. **`api`** checks the tenant's token before any of the body is read, then
+   takes the upload and the JSON request.
+3. **`spec`** turns the request into a plan and rejects mistakes with 400:
+   unknown formats, backends, resolutions and keys.
+4. **`jobs`** queues the plan for a worker thread and answers 202.
+5. **`pipeline`** decodes once, turns the image upright, and for every output
+   crops and rotates, resizes, draws watermarks and encodes.
+6. **`storage`** hands each file to its backends. A failed write affects only
+   that destination.
+7. **`jobs`** records the result and sends the callback, with retries.
+
+`pixerver2 convert` uses step 5 directly.
+
+## Source layout
+
+| Path | |
+|---|---|
+| `src/pixerver2/server`, `router`, `context`, `multipart` | HTTP layer |
+| `src/pixerver2/service`, `api`, `tenants`, `spec`, `jobs`, `statedb` | the service |
+| `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |
+| `src/pixerver2/imagecodecs` | the format registry |
+| `src/pixerver2/imagecodecs/` | built-in formats, one file each, ending in a `CodecDef` |
+| `src/pixerver2/codecs/` | raw C bindings of the built-in formats |
+| `src/pixerver2/codecapi` | what extensions import |
+| `src/pixerver2/storage`, `backends/` | storage |
+| `src/pixerver2/netpolicy`, `httpout`, `curl`, `crypto` | outbound connections |
+| `src/pixerver2/cli` | the `convert` and `formats` commands |
+| `extensions/` | added formats |
+| `vendor/`, `scripts/deps/` | native libraries and how to build them |
+| `examples/demo.nim` | using only the router and middleware |
+
+## Formats
+
+`imagecodecs/extensions` lists the folders in `extensions/` while compiling and
+imports each `codec.nim`. `imagecodecs` puts those after the built-in formats
+in one constant table and checks it for clashes. The rest of the program only
+uses that table (`sniffCodec`, `parseCodec`, `decode`, `encode`), and the
+built-in formats have no privileges that an added one lacks. Being constant,
+the table can be used from every worker thread without locks.
+
+## Tests
+
+`./build.sh test` runs every suite:
+
+- `test_codecs`: the rules for every format, including added ones.
+- `test1`, `test_imageops`, `test_signing`, `test_crypto_net`, `test_tenants`,
+  `test_statedb`: unit tests, including the AWS SigV4 documentation vectors and
+  network policy edge cases.
+- `test_server`: the HTTP reader over raw sockets: size limits, chunked bodies,
+  authentication before upload, malformed requests and timeouts.
+- `test_color`: ICC profiles and orientation through every codec, and watermark
+  placement.
+- `test_service`: the app in-process over real HTTP, with fake S3/Azure/HTTP
+  stores, a fake FTP server with explicit TLS, HTTPS callbacks with a trusted
+  and an untrusted certificate, retries, tenant isolation and the state
+  database.
+- `test_sftp`: the SFTP backend against a throwaway OpenSSH server on
+  127.0.0.1 with key-only login. Skipped when `sshd` isn't installed.
+- `test_daemon`: a black-box test of the real binary. It builds
+  `src/pixerver2.nim` and runs it as its own process, configured only through
+  environment variables. It then covers:
+  - one job reaching every backend, and the callback;
+  - EXIF orientation;
+  - SIGTERM, then a restart on the same database;
+  - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
+  - `pixerver2 convert`.
+
+`scripts/image-test.sh IMAGE` tests a built container image on any Linux host
+with Docker: a locked-down run, conversions, outbound HTTPS, the
+private-network refusal and a restart. It removes everything it creates.
+

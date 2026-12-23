@@ -239,10 +239,15 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
   finally:
     tj3Destroy(handle)
 
-let jpegCodec* = ImageCodecBinding(
-  codec: codecJpeg,
-  canonicalType: imageTypeJpeg,
-  canonicalMime: mimeImageJpeg,
+proc sniffJpeg(data: openArray[uint8]): bool =
+  hasBytes(data, 0, [0xFF'u8, 0xD8, 0xFF])
+
+const jpegCodec* = CodecDef(
+  name: "jpeg",
+  aliases: @["jpg", "jpe", "jfif"],
+  extension: "jpg",
+  mimes: @["image/jpeg", "image/jpg", "image/pjpeg"],
+  sniff: sniffJpeg,
   decode: decodeJpeg,
   encode: encodeJpeg
 )
