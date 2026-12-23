@@ -6,7 +6,8 @@ import pixerver2/router
 import pixerver2/context
 import pixerver2/types
 import pixerver2/rawimage
-export server, router, context, types, rawimage
+import pixerver2/imagecodecs
+export server, router, context, types, rawimage, imagecodecs
 
 # ---------------------------------------------------------------------------
 when isMainModule:
