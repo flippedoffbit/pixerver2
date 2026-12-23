@@ -2,8 +2,10 @@
 #
 # Builds pixerver2 as one fully static musl binary and ships it in an empty
 # (scratch) image: no shell, no libc, no package manager. Every native
-# dependency comes from vendor/ (git submodules); the only download is the
-# Nim compiler tarball, pinned by SHA-256.
+# dependency comes from vendor/ (git submodules), including OpenSSL for
+# HTTPS; the only downloads are the Nim compiler tarball (pinned by SHA-256)
+# and Alpine packages for the build stage. The runtime image also carries the
+# Mozilla CA bundle from Alpine's ca-certificates package.
 #
 #   docker build -t pixerver2 .
 #   docker run -p 8080:8080 -e PIXERVER_ADMIN_TOKEN=... -v pixerver-data:/data pixerver2
@@ -14,7 +16,8 @@ ARG ALPINE_VERSION=3.21
 
 # ---------------------------------------------------------------- toolchain
 FROM alpine:${ALPINE_VERSION} AS toolchain
-RUN apk add --no-cache build-base cmake perl nasm linux-headers curl xz binutils
+RUN apk add --no-cache build-base cmake perl nasm linux-headers curl xz binutils \
+    ca-certificates
 ARG NIM_VERSION=2.2.10
 ARG NIM_SHA256=7957b7ed004206bcf10bcc4f3b4744153878e62f2431552a9a8e9d3f40e8d5d5
 RUN curl -fsSLo /tmp/nim.tar.xz https://nim-lang.org/download/nim-${NIM_VERSION}.tar.xz \
@@ -35,7 +38,7 @@ RUN make codecs BUILD_TYPE=Release
 
 # ---------------------------------------------------------------- binary
 FROM codecs AS build
-COPY pixerver2.nimble ./
+COPY pixerver2.nimble config.nims ./
 COPY src ./src
 RUN make static \
  && if readelf -d build/pixerver2 | grep -q NEEDED; then \
@@ -49,6 +52,7 @@ RUN make static \
 FROM scratch
 COPY --from=build --chown=65532:65532 /out/data /data
 COPY --from=build /out/pixerver2 /pixerver2
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 65532:65532
 ENV PIXERVER_HOST=0.0.0.0 \
     PIXERVER_PORT=8080 \

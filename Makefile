@@ -8,7 +8,9 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif jpeg zlib png clean-codecs release static image
+.PHONY: codecs webp avif jxl heif jpeg zlib png openssl clean-codecs release static image
+
+JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
 NIM ?= nim
 DOCKER ?= docker
@@ -20,7 +22,7 @@ NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERS
 NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
 	--passL:-Wl,-z,stack-size=8388608
 
-codecs: webp avif jxl heif jpeg png
+codecs: webp avif jxl heif jpeg png openssl
 	@echo "All codec static builds completed."
 
 webp:
@@ -177,6 +179,21 @@ png: zlib
 		-DPNG_TOOLS=OFF
 	$(CMAKE) --build "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
 	$(CMAKE) --install "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
+
+# Static OpenSSL for HTTPS (callbacks, cloud backends). Libraries only; the
+# certificate directory defaults to /etc/ssl, where the container image puts
+# its CA bundle. no-dso: nothing is ever dlopen()ed.
+openssl:
+	@echo "==> Building OpenSSL"
+	mkdir -p "$(BUILD)/openssl"
+	cd "$(BUILD)/openssl" && perl "$(VENDOR)/openssl/Configure" \
+		--prefix="$(BUILD)/openssl-prefix" \
+		--libdir=lib \
+		--openssldir=/etc/ssl \
+		no-shared no-dso no-module no-engine no-legacy no-tests no-docs \
+		no-comp no-ssl3 no-weak-ssl-ciphers
+	$(MAKE) -C "$(BUILD)/openssl" -j$(JOBS) build_libs
+	$(MAKE) -C "$(BUILD)/openssl" install_dev
 
 release:
 	$(NIM) c $(NIMFLAGS_RELEASE) -o:build/pixerver2 src/pixerver2.nim

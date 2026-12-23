@@ -26,7 +26,11 @@ Use the project-local commands where possible:
 - `nimble test` to run the test suite
 - `nimble build` to build the package binary
 - `nim c -r src/pixerver2.nim` to run the demo server locally
-- `make codecs` to build vendored static codec libraries, if codec work needs it
+- `make codecs` to build the vendored static native libraries (image codecs and
+  OpenSSL); all builds, including `nimble test`, link them
+- `make release` for an optimized local binary, `make static` for a fully static
+  Linux (musl) binary, `make image` to build the scratch container image
+- `config.nims` enables HTTPS by statically linking the vendored OpenSSL
 
 The `vendor/` and `build/` directories can be large or generated. Avoid editing
 vendored sources or generated build outputs unless the task explicitly requires

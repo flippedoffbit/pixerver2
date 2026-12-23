@@ -1,7 +1,7 @@
 ## End-to-end tests: admin provisioning, upload, async processing, polling,
 ## directory storage and callbacks, over real HTTP on localhost.
 
-import std/[asyncdispatch, asynchttpserver, httpclient, json, os, strutils]
+import std/[asyncdispatch, asynchttpserver, asyncnet, httpclient, json, net, os, strutils]
 import unittest
 
 import pixerver2/rawimage
@@ -14,6 +14,8 @@ import pixerver2/ids
 const
   ApiPort = 18741
   HookPort = 18742
+  TlsHookPort = 18743
+  UntrustedTlsPort = 18744
   AdminToken = "admin-token-0123456789abcdef"
   AcmeToken = "acme-token-0123456789abcdefgh"
   BetaToken = "beta-token-0123456789abcdefgh"
@@ -39,6 +41,155 @@ proc startHookServer(port: int): (AsyncHttpServer, HookLog) =
       await req.respond(Http200, "ok")
   asyncCheck srv.serve(Port(port), cb, "127.0.0.1")
   (srv, log)
+
+# Self-signed certificate for localhost/127.0.0.1, generated for these tests
+# only (100-year validity). Never use it for anything else.
+const TestCert = """
+-----BEGIN CERTIFICATE-----
+MIIDBjCCAe6gAwIBAgIUR9S2b0oz+MM5nncu2bn5bWzwb/owDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyMzExNTU1NloYDzIxMjYx
+MTI5MTE1NTU2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDWw7v78e0lZwj4ekjtnuKS6j2pQkIdk0RBc0BOicaS
+/7SIfV/PCAQV3kYm4KCDhkeccGKckqtfH9s3PMO54TID/fqO1YB9ZyyGIRQIk7zf
+sGjjBhAvqEs6FQEJDubZ/dJIFvMfq5rIktUvHq34YAAh/1tuHVEPWN99LVbGy5IG
+cVqAB+bU+hyCsD8aHUE27RmnX2xctZurmKsqmWZSSlNcj/6dpnoc+AZbcTU0wlot
+aCqCSYcgwQ0DcTlAjTge6D5AkBApoHltMzKDiP4hE2M1zF+OfvFDx6ql6vZrab4r
+AuZwJ6Ca8rizhxIKQBxqBoqKhOgXMpjLZaAFZD1MVqv7AgMBAAGjTjBMMB0GA1Ud
+DgQWBBQOtK2yPVdChTD4WiDWG1McPqtDyTAPBgNVHRMBAf8EBTADAQH/MBoGA1Ud
+EQQTMBGCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAJlJa92bo
+aUq3ipLR3MSwzqcsHi/VUy9E55PLJPlyn14SXBhqEanrbGMmExWzLpup1LBLLYOA
+P9fKUbPb64eA8lg3sUVOnS5YAiA4aIctvJogdwpqB7B0SVgaN/1MYSjSmpaqBiUi
+TKVY01kOq3Fz6MtfNM4IFxakkhfV4BXXn4Qm02CjpQZoYI9cjyeKjvHXYgiyMpnl
+aBIKU9isO4HkskZppbbDZIGSFNdOmM109XTIRKfD2du/ypmEeOC8BMNR6iFZNkoy
+1JeT8nEO8R6g3Hj0iSsAvOErvZ7J/YT5+hfXPcWrHdlzyfvVSO1AC1l6i4bnQEfL
+PqiBZ0G+BYROOA==
+-----END CERTIFICATE-----
+"""
+const TestKey = """
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDWw7v78e0lZwj4
+ekjtnuKS6j2pQkIdk0RBc0BOicaS/7SIfV/PCAQV3kYm4KCDhkeccGKckqtfH9s3
+PMO54TID/fqO1YB9ZyyGIRQIk7zfsGjjBhAvqEs6FQEJDubZ/dJIFvMfq5rIktUv
+Hq34YAAh/1tuHVEPWN99LVbGy5IGcVqAB+bU+hyCsD8aHUE27RmnX2xctZurmKsq
+mWZSSlNcj/6dpnoc+AZbcTU0wlotaCqCSYcgwQ0DcTlAjTge6D5AkBApoHltMzKD
+iP4hE2M1zF+OfvFDx6ql6vZrab4rAuZwJ6Ca8rizhxIKQBxqBoqKhOgXMpjLZaAF
+ZD1MVqv7AgMBAAECggEABYCIPWEqUS39ldgULDpI1bi4kbCH3xgZxI9+U0TGWJfC
+eUi0/qnW6PSD2ZUhp5z2ErTyYc6EI3C+fgDJhuaVEHMeSzB/FTdidaE9USbvzM9J
+MJ/EJGRsYPWOzDucgHM3Qu+LlQEhewf//DAOBvH2ruhK4FxR6lG9kAhsU7V9bTrI
+MYsZphUQE8pOvgwy48b/ZyPXhFadqKMLX4qiBKNlnX8Nil5vtRBWtd8ZE+qshTAO
+9lKWEVFqlAs0sU1NyNSql0ZR2YF2gemqtRUkj2KcLQVr+ZB9pS0HPLJfJo/yqgum
+1lRmeLsrti9/1gU3ok/nJ9iCJHJ4wHJrIf8GW/sxwQKBgQDu65YehsXrIY1izLSB
+XUQNEkw6uMS1la/JgQMmX9fCtOfR7WF4S9oYzBBwMGmRxKrU4o+p3rT3prEx2HOw
+STAHBz3qXGi/wqV3Zp/J1uxm3bdivXdKuDptjTuM+z86hwrZsKyYLUt5pIwcife0
++OqcIFGK3U7F/2cQZX78h4pFoQKBgQDmHhTl22/I9W6100nOpMUTkzU/Vdrxe4BI
+y+Rh6CsrbhK/JklDwscNsxXp6bO96OFLgLDPF70ecMG/DsB5VFrWt+LTCT5ul8Xl
+/uWZc0swPZz+MN0UOR1C7qmkJlrQLquG4XIRQGx6Kch80RWvBdbxWaHocIidcbSG
+G62y+BjUGwKBgQCshui/oHj5YyAy8TmDlTLX8Zeka9p4eeAXtZbtthYbHwGsASv6
+b2PNtkZEjWEehxMJaZVuiEjL8M5R/UkFSsRovt0CCLsHhmpwP2YxnYbWfVK49bJX
+/ZMLmwoesyukevHl4wOvXD39WEppLWP3hiv8lAXuLgN9TQJCv9gkSUgbIQKBgEcT
+L303Y7V8KO+8DOXoen5rT1z6lZ9Ud/EEGMwsu3i0jNHBb4ugU37lu3T+G+giT8PU
+QcgVGvKV/SGX2tceuNftAAASsNfTxOoe6qeUtrp1rVHNodsnMOSFdpwexJnccFo+
+s86kSV0KHsR+h+YBNbxh5OI4L9oBTrLFRccrXe/VAoGAI80K4nDBkgYzg0cMTwrI
+x2kP2RPF1fBzhu6xP1a7W4r5qNz3ZfcH5SYDCIBeHglKWV1LYUwGRoON8arhPjkX
+TzyyORIXdEdatU6APVZQWvFccF/4U4YPPfiVPqZEG7zcCCJnz75z448sr7YW9OWl
+Wm6q6rpwCJS7A9wO+HtL6Cg=
+-----END PRIVATE KEY-----
+"""
+
+# A second, unrelated self-signed certificate that the client does not trust.
+const UntrustedCert = """
+-----BEGIN CERTIFICATE-----
+MIIDBjCCAe6gAwIBAgIULx/ZUtZDKSpWymYxDSX9l0gIC2YwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyMzExNTY1OVoYDzIxMjYx
+MTI5MTE1NjU5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQC8vWH13h9OO5G7PXhL5ZLBb3KvYSQyin3YSvG+7onR
+nvYtcdnSqWNl0xbxTmAzv+AYzXMxApNQXYZCM7Qd679QvAPg1UyhLbHbeSYSM3Ek
+UTNh8JF90Dm7ZuuxZT4UpuTAUZBHa2mO19VeHg7U9wmpIFGdgsTW4NGyyzuAOIpq
+dzDbC4UHJC1PPmoWg6C5namjF5SrgV029fUh19UyYoCOZR1rsu1d8mlE9Rrb9Bxa
+Cv0t5TndAAVryLzpSUP8R88RuaXvVl0DcCTCjMU6Ri/XB/zgfa8QwjF/vwQZecsp
+A6IVElOQICSTizjceGG5yoNT562FjD651P/9dMIX2YLbAgMBAAGjTjBMMB0GA1Ud
+DgQWBBSnSCQ72CbI5oPtKAMqUYqZ156yCTAPBgNVHRMBAf8EBTADAQH/MBoGA1Ud
+EQQTMBGCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAp4JDns+O
+Vs869MqlUTLa56FCDhxLYZuHb6hne4NAql1QcEW/V1RcWGJFNPq8JrN3VTsWof5o
+tDYL5IrG+mtV2dOca+9YgwVxvpc7awl8qmQyY6+BVLUEqwSdSc69KWVKfRTLY1fU
+36+ojxXjlWo6UbkaMKE3RKCBkZjCjKBAA+TAtKHxsIVYm6DS6101U2Sw8389Nzg7
+pg/y6qHFVyNhjEW0X/zSQg/IGuUF/hc9iMy1jNhMHTefF/YkMiQJq/oaLae3628h
+ODZa2Tr0/4o0jlSMZJ1hLLajje141tNf7B0PhKTSEPWk1gQ+b7PvxImGcedz5ijY
+kBSGvK8Een8GFA==
+-----END CERTIFICATE-----
+"""
+const UntrustedKey = """
+-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC8vWH13h9OO5G7
+PXhL5ZLBb3KvYSQyin3YSvG+7onRnvYtcdnSqWNl0xbxTmAzv+AYzXMxApNQXYZC
+M7Qd679QvAPg1UyhLbHbeSYSM3EkUTNh8JF90Dm7ZuuxZT4UpuTAUZBHa2mO19Ve
+Hg7U9wmpIFGdgsTW4NGyyzuAOIpqdzDbC4UHJC1PPmoWg6C5namjF5SrgV029fUh
+19UyYoCOZR1rsu1d8mlE9Rrb9BxaCv0t5TndAAVryLzpSUP8R88RuaXvVl0DcCTC
+jMU6Ri/XB/zgfa8QwjF/vwQZecspA6IVElOQICSTizjceGG5yoNT562FjD651P/9
+dMIX2YLbAgMBAAECggEABIvBMMVVVrKLm4lq/NT+OGeBSSUbVJZOWqfPc8xWCHT+
+M/ECkJbg3IJ9knlTStvLv30vUZZgyvY9thl9tJzJgl3M8BzjGBy8JG+iEZ0ok/na
+tXiwYGnkAhYEBkVMff3ZE6LDSV0WcUjUjExICiwbEPZE0Pjl2dEXa+mGONvjxZWn
+vAmd8e3QSgVBfKmHOcz1ASViTNQOV31ZAUtXq+9YS7ARsdujffQuppOYYtZIETbx
+rcKxA9PncYm3BTtRnzN8LgAPeMupMIkAyjHvySeovb0JTpC//Jp/KG1Jmx2XQpYH
+TK8zrDB/n19xabdxUomej5YuD2/Dks0PHLRF4cRgCQKBgQDrWGwXzMa21zUlObOi
+1sBn2SAp6KNg8qn50JxWmJyPIgJMt2qv0ydQaSCWnjuepjTKEb9Q/WapOrRKcErh
+BYGNpKzuFavtiEqJLC1EILHDK68QQcOwa25v8uaqaS89544VXSK9lA5kR8bACpzG
+Q14GgXvy130IzaTZWveOlCzHowKBgQDNTduEVMIkBxIwCSqBhb5kuMsmnIj506Hw
+BdgAySB7mEcFQxuqWXZsLUkMZs5R1WfvXe7OHFksmfvy2J/cG9CnhSzqT7Xz3l6P
+opSzxB7Hv+Ys05Z4D46qc7dXbxAv+VLco2uDmE0jptIMdUbh7sUvBgkudQA1Geay
+okOx2HPraQKBgFZnX0AZqXcladih56bIS1mVKK7aP2lvjiIuicdtPkV6ifeae2vU
+DSIDhrhlnaPwh38Mpv3YGuHUsK6HraYRvG/BXtAGWtnZaOwVsQTLMBhkqGBClNLn
+jmNBfZhhB7wlkE+dowyRF/uPMpP9EXPk9ddToKsWnEwoG/bE5BCPrCUbAoGAdiw5
+jcsn0IsNaf7sq48rT1ia/sedhIfPr5P9iD4850d4ocvF8eD67DuIz42hdrMq1zov
+Sg5BOg4MWvVb1ttf1/0tJFXresrljTHc/DiIKxwHRogoFUWHLg/bWYWBQMv3aS7b
+pOyWgk30m90phsTkVTPZNxd7nhUhmHMUGhtoZfkCgYBaszEHNaAepXsqGTmn9cvo
+VAS42jd9uxvjQFR8drTDBV9bWlqF4nu5N/VlAIf1wBSahsqXqyF84JrnySQWSYly
+HFFZdDC6qvdzljxK/r+fOHpRtShRpte8JSt7Bbrf843h0u5xx8LUkAaKL5OaPnUu
+EYQR7nOX9yLHguK7DCG86w==
+-----END PRIVATE KEY-----
+"""
+
+proc startTlsHookServer(port: int; certFile, keyFile: string): HookLog =
+  ## Minimal HTTPS endpoint that records one request per connection.
+  let log = HookLog()
+  let ctx = newContext(certFile = certFile, keyFile = keyFile, verifyMode = CVerifyNone)
+  let server = newAsyncSocket()
+  server.setSockOpt(OptReuseAddr, true)
+  server.bindAddr(Port(port), "127.0.0.1")
+  server.listen()
+
+  proc serveOne(client: AsyncSocket) {.async.} =
+    try:
+      wrapConnectedSocket(ctx, client, handshakeAsServer, "localhost")
+      let requestParts = (await client.recvLine()).split(' ')
+      if requestParts.len < 2:
+        return # client gave up, e.g. after rejecting the certificate
+      var hook = Hook(path: requestParts[1])
+      var contentLength = 0
+      while true:
+        let line = await client.recvLine()
+        if line.len == 0 or line == "\c\L":
+          break
+        let lower = line.toLowerAscii()
+        if lower.startsWith("content-length:"):
+          contentLength = parseInt(line.split(':', 1)[1].strip())
+        elif lower.startsWith("authorization:"):
+          hook.auth = line.split(':', 1)[1].strip()
+      hook.body = await client.recv(contentLength)
+      log.hooks.add hook
+      await client.send("HTTP/1.1 200 OK\c\LContent-Length: 2\c\LConnection: close\c\L\c\Lok")
+    except CatchableError:
+      discard
+    finally:
+      client.close()
+
+  proc acceptLoop() {.async.} =
+    while true:
+      let client = await server.accept()
+      asyncCheck serveOne(client)
+
+  asyncCheck acceptLoop()
+  log
 
 proc call(meth: HttpMethod; path, token: string; body = ""): (int, JsonNode) =
   let client = newAsyncHttpClient()
@@ -124,6 +275,17 @@ proc baseSpec(): JsonNode =
   }
 
 let dataDir = getTempDir() / ("pixerver2-e2e-" & randomToken(6))
+createDir(dataDir)
+writeFile(dataDir / "test-cert.pem", TestCert)
+writeFile(dataDir / "test-key.pem", TestKey)
+# The callback client trusts SSL_CERT_FILE, so the test CA is the only one.
+putEnv("SSL_CERT_FILE", dataDir / "test-cert.pem")
+let tlsHookLog = startTlsHookServer(TlsHookPort, dataDir / "test-cert.pem",
+                                    dataDir / "test-key.pem")
+writeFile(dataDir / "untrusted-cert.pem", UntrustedCert)
+writeFile(dataDir / "untrusted-key.pem", UntrustedKey)
+let untrustedHookLog = startTlsHookServer(UntrustedTlsPort, dataDir / "untrusted-cert.pem",
+                                          dataDir / "untrusted-key.pem")
 let manager = newJobManager(2)
 manager.callbackDelaysMs = @[50, 50]
 manager.callbackTimeoutMs = 2000
@@ -256,6 +418,32 @@ suite "service end to end":
     check settled["callback"]["status"].getStr() == "failed"
     check settled["callback"]["attempts"].getInt() == 3
     check "500" in settled["callback"]["error"].getStr()
+
+  test "callbacks are delivered over HTTPS with certificate verification":
+    var spec = baseSpec()
+    spec["callbackUrl"] = %("https://localhost:" & $TlsHookPort & "/secure-hook")
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
+    check code == 202
+    let id = accepted["jobId"].getStr()
+    let settled = waitForCallback(id, AcmeToken)
+    checkpoint($settled)
+    check settled["callback"]["status"].getStr() == "delivered"
+    var found = false
+    for hook in tlsHookLog.hooks:
+      if hook.path == "/secure-hook" and id in hook.body:
+        found = true
+        check hook.auth == "Bearer cb-secret-123"
+    check found
+
+  test "an HTTPS callback to an untrusted certificate is not delivered":
+    var spec = baseSpec()
+    spec["callbackUrl"] = %("https://localhost:" & $UntrustedTlsPort & "/x")
+    let (_, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
+    let settled = waitForCallback(accepted["jobId"].getStr(), AcmeToken)
+    checkpoint($settled)
+    check settled["callback"]["status"].getStr() == "failed"
+    check "certificate" in settled["callback"]["error"].getStr().toLowerAscii()
+    check untrustedHookLog.hooks.len == 0
 
   test "invalid specs are rejected before queueing":
     var missingKey = baseSpec()

@@ -10,6 +10,8 @@
 ## (with the tenant's callback bearer token) and retried with backoff.
 
 import std/[asyncdispatch, httpclient, json, tables, times]
+when defined(ssl):
+  import std/net
 
 import pixerver2/pipeline
 import pixerver2/spec
@@ -63,6 +65,8 @@ type
     maxPending*: int
     callbackDelaysMs*: seq[int] ## waits before each retry
     callbackTimeoutMs*: int
+    when defined(ssl):
+      sslContext: SslContext
 
 var
   workQueue: Channel[WorkItem]
@@ -142,18 +146,29 @@ proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
 # ---------------------------------------------------------------------------
 # Callbacks
 
+proc newCallbackClient(m: JobManager): AsyncHttpClient =
+  when defined(ssl):
+    # Created on first use: verifies peers against SSL_CERT_FILE/SSL_CERT_DIR
+    # when set, otherwise the usual system CA bundle locations.
+    if m.sslContext == nil:
+      m.sslContext = newContext(verifyMode = CVerifyPeerUseEnvVars)
+    newAsyncHttpClient(userAgent = "pixerver2", sslContext = m.sslContext)
+  else:
+    newAsyncHttpClient(userAgent = "pixerver2")
+
 proc deliverCallback(m: JobManager; rec: JobRecord) {.async.} =
   let body = $rec.toJson(includeCallback = false)
   for attempt in 0 .. m.callbackDelaysMs.len:
     if attempt > 0:
       await sleepAsync(m.callbackDelaysMs[attempt - 1])
     inc rec.callbackAttempts
-    let client = newAsyncHttpClient(userAgent = "pixerver2")
-    client.headers = newHttpHeaders({"Content-Type": "application/json",
-                                     "X-Pixerver-Job": rec.id})
-    if rec.callback.token.len > 0:
-      client.headers["Authorization"] = "Bearer " & rec.callback.token
+    var client: AsyncHttpClient
     try:
+      client = m.newCallbackClient()
+      client.headers = newHttpHeaders({"Content-Type": "application/json",
+                                       "X-Pixerver-Job": rec.id})
+      if rec.callback.token.len > 0:
+        client.headers["Authorization"] = "Bearer " & rec.callback.token
       let fut = client.request(rec.callback.url, HttpPost, body)
       if await withTimeout(fut, m.callbackTimeoutMs):
         let code = fut.read().code.int
@@ -167,7 +182,8 @@ proc deliverCallback(m: JobManager; rec: JobRecord) {.async.} =
     except CatchableError as e:
       rec.callbackError = "callback failed: " & e.msg
     finally:
-      client.close()
+      if client != nil:
+        client.close()
   rec.callbackStatus = callbackFailed
 
 # ---------------------------------------------------------------------------

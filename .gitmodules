@@ -28,3 +28,6 @@
 [submodule "vendor/libyuv"]
 	path = vendor/libyuv
 	url = https://chromium.googlesource.com/libyuv/libyuv
+[submodule "vendor/openssl"]
+	path = vendor/openssl
+	url = https://github.com/openssl/openssl
