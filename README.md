@@ -29,6 +29,26 @@ make image           # scratch container image (docker build)
 PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 ```
 
+### Command line
+
+The same binary converts files directly, without a server or any setup:
+
+```sh
+pixerver2 convert photo.heic photo.avif photo.webp --width 1600 --quality 70
+pixerver2 convert in.jpg thumb.jpg --width 200 --height 200 --fit cover
+pixerver2 convert in.png out.jxl --set lossless=true
+cat in.jpg | pixerver2 convert - - --format webp > out.webp
+```
+
+The output format comes from the file extension. `pixerver2 convert --help`
+lists every option (crop, rotate, flip, watermark, color profile and more).
+It exits 0 on success, 1 when a file could not be converted and 2 for bad
+arguments. From the container image, mount a directory:
+
+```sh
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" pixerver2 convert /work/in.jpg /work/out.avif
+```
+
 ### Environment
 
 | Variable | Default | Meaning |
@@ -40,11 +60,14 @@ PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 | `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys and job records; `off` keeps everything in memory |
 | `PIXERVER_TENANTS_FILE` | unset | JSON file that seeds an empty state database (or the in-memory store) |
 | `PIXERVER_WORKERS` | CPU count | processing threads |
-| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload |
+| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
 | `PIXERVER_JOB_RETENTION_MIN` | `1440` | minutes a finished job stays pollable |
 | `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
+
+Tokens are checked before an upload is read. A connection is closed when a
+request's headers take longer than 15 seconds or its body pauses for 30.
 
 `pixerver2 healthcheck` exits 0 when `/health` answers, which is useful in
 images without a shell. `pixerver2 version` prints the version.
@@ -79,7 +102,7 @@ curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/s3-creds -H "$ADMIN" \
 
 | Route | |
 |---|---|
-| `PUT /admin/v1/tenants/:tenant` | create the tenant, or rotate its token: `{"token", "allowedHosts"?}` |
+| `PUT /admin/v1/tenants/:tenant` | create the tenant, or rotate its token: `{"token", "allowedHosts"?}`; leaving out `allowedHosts` keeps the current list, `[]` clears it |
 | `GET /admin/v1/tenants/:tenant` | allowed hosts and key count |
 | `DELETE /admin/v1/tenants/:tenant` | remove the tenant |
 | `GET /admin/v1/tenants/:tenant/keys` | key names (never values) |
@@ -146,16 +169,20 @@ A request:
   - jpeg: `quality`, `subsampling` (444/422/420/gray), `progressive`,
     `optimize`, `background`, `strip`.
   - png: `compressionLevel`, `alpha` (auto/keep/drop), `strip`.
-  - webp: `quality`, `lossless`, `method`, `alphaQuality`, `exact`.
+  - webp: `quality`, `lossless`, `method`, `alphaQuality`, `exact`, `strip`.
   - avif: `quality`, `speed`/`effort`, `lossless`, `pixelFormat`,
-    `alphaQuality`.
-  - jxl: `quality` or `distance`, `effort`, `lossless`.
+    `alphaQuality`, `threads`, `strip`.
+  - jxl: `quality` or `distance`, `effort`, `lossless`, `threads`, `strip`.
+
+  Every format keeps the source's ICC color profile, so wide-gamut photos
+  look right; `strip` leaves it out. `threads` is capped at the CPU count.
 - **Transformer settings** live in the referenced key:
   - crop: `{"x", "y", "width", "height"}` or `{"aspectRatio": "1:1"}`.
   - rotate: `{"degrees": 90|180|270, "flip": "horizontal"|"vertical"}`.
   - watermark: `{"image": "<base64>", "position": "bottom-right",
     "opacity": 0.5, "width": 0.2, "margin": 0.02}`. `width` and `margin`
-    are fractions of the image size.
+    are fractions of the output size. Watermarks are drawn last, on each
+    resized output, so `cover` never crops them away.
 
 The job status, which is also the callback body, reports every write
 separately:
@@ -213,6 +240,10 @@ Environment proxy variables are ignored.
 - `test1`, `test_imageops`, `test_signing`, `test_crypto_net`, `test_tenants`,
   `test_statedb`: unit tests, including the AWS SigV4 documentation vectors and
   network policy edge cases.
+- `test_server`: the HTTP reader over raw sockets: size limits, chunked bodies,
+  authentication before upload, malformed requests and timeouts.
+- `test_color`: ICC profiles and orientation through every codec, and watermark
+  placement.
 - `test_service`: the app in-process over real HTTP, with fake S3/Azure/HTTP
   stores, a fake FTP server with explicit TLS, HTTPS callbacks with a trusted
   and an untrusted certificate, retries, tenant isolation and the state
@@ -225,7 +256,8 @@ Environment proxy variables are ignored.
   - one job reaching every backend, and the callback;
   - EXIF orientation;
   - SIGTERM, then a restart on the same database;
-  - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off.
+  - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
+  - `pixerver2 convert`.
 
 `scripts/image-test.sh IMAGE` tests a built container image on any Linux host
 with Docker: a locked-down run, conversions, outbound HTTPS, the
@@ -239,6 +271,7 @@ On a shared machine, limit the image build's parallel compiles with
 - `src/pixerver2/`:
   - HTTP layer: `server`, `router`, `context`, `multipart`.
   - Image layer: `imagecodecs` (and `codecs/` raw bindings), `imageops`.
+  - Command line: `cli`.
   - Service layer: `service`, `api`, `tenants`, `spec`, `jobs`,
     `pipeline`, `storage` (and `backends/`), `netpolicy`, `httpout`,
     `crypto`.

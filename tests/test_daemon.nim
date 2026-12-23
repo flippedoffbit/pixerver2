@@ -11,6 +11,9 @@ import std/[asyncdispatch, asynchttpserver, base64, httpclient, json, os, osproc
 import std/[exitprocs, net]
 import unittest
 
+import pixerver2/imagecodecs
+import pixerver2/pipeline
+import pixerver2/rawimage
 import ./fakes
 import ./ftpfake
 
@@ -322,6 +325,76 @@ suite "daemon end to end":
     check "non-public" in done["callback"]["error"].getStr()
     check store.requests.len == before
     check hooks.hooks.len == hooksBefore
+
+suite "command line conversion":
+
+  proc convertFrom(input: string; args: seq[string]): tuple[code: int, output: string] =
+    ## Runs in an empty environment: the CLI needs no service settings.
+    let cwd = work / "cli"
+    createDir(cwd)
+    let p = startProcess(binary, workingDir = cwd, args = @["convert"] & args,
+                         env = newStringTable(), options = {})
+    if input.len > 0:
+      p.inputStream.write(input)
+    p.inputStream.close()
+    result.output = p.outputStream.readAll()
+    result.code = p.waitForExit(20000)
+    if result.code != 0 and result.output.len == 0:
+      result.output = p.errorStream.readAll()
+    p.close()
+
+  proc convert(args: varargs[string]): tuple[code: int, output: string] =
+    convertFrom("", @args)
+
+  proc load(name: string): RawImage =
+    let data = readFile(work / "cli" / name)
+    decodeSource(data.toOpenArrayByte(0, data.high)).image
+
+  createDir(work / "cli")
+  writeFile(work / "cli" / "in.jpg", gradientJpeg(64, 48, orientation = 6))
+
+  test "one input becomes several formats, upright and resized":
+    let (code, output) = convert("in.jpg", "a.webp", "a.avif", "a.jxl", "a.png", "a.jpg",
+                                 "--width", "24", "--quality=70")
+    checkpoint(output)
+    check code == 0
+    for ext in ["webp", "avif", "jxl", "png", "jpg"]:
+      let image = load("a." & ext)
+      check (image.width, image.height) == (24, 32)
+    check not dirExists(work / "cli" / "data") # no service state is created
+
+  test "crop, rotate, fit and watermark options":
+    check convert("in.jpg", "b.png", "--crop", "1:1", "--rotate", "90", "--width", "20",
+                  "--height", "10", "--fit", "cover", "--watermark", "a.png",
+                  "--watermark-position=center").code == 0
+    check (load("b.png").width, load("b.png").height) == (20, 10)
+
+  test "standard input and output":
+    let (code, output) = convertFrom(gradientJpeg(24, 24),
+                                     @["-", "-", "--format", "png", "--width", "12"])
+    check code == 0
+    check output.startsWith("\x89PNG")
+
+  test "the input can be its own output and nothing is left behind":
+    copyFile(work / "cli" / "a.png", work / "cli" / "self.png")
+    check convert("self.png", "self.png", "--width", "10").code == 0
+    check load("self.png").width == 10
+    for kind, path in walkDir(work / "cli"):
+      check ".tmp-" notin path
+
+  test "mistakes are reported with exit codes":
+    for args in [@["in.jpg"], @["in.jpg", "x.gif"], @["in.jpg", "x.heic"], @["in.jpg", "noext"],
+                 @["in.jpg", "x.png", "--width", "abc"], @["in.jpg", "x.png", "--bogus"],
+                 @["in.jpg", "x.png", "--width"], @["in.jpg", "x.png", "--crop", "1,2"],
+                 @["in.jpg", "x.png", "--watermark-width", "0.5"]]:
+      checkpoint($args)
+      check convert(args).code == 2
+    check convert("missing.jpg", "x.png").code == 1
+    writeFile(work / "cli" / "bad.jpg", "not an image")
+    check convert("bad.jpg", "x.png").code == 1
+    check convert("in.jpg", "nodir/x.png", "ok.png").code == 1
+    check fileExists(work / "cli" / "ok.png") # other outputs are still written
+    check not fileExists(work / "cli" / "x.png")
 
 hookServer.close()
 storeServer.close()

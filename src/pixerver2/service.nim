@@ -17,10 +17,14 @@
 ##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
 ##                                 reach loopback/private addresses (default false)
 ##
-## Subcommands (for minimal container images that have no shell or curl):
+## Subcommands:
 ##
+##   pixerver2 [serve]       run the service
+##   pixerver2 convert ...   convert files without a server (see cli.nim)
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
+##                           (for container images without a shell or curl)
 ##   pixerver2 version       print the version
+##   pixerver2 help          list the subcommands
 
 import std/[asyncdispatch, cpuinfo, httpclient, json, options, os, strutils, times]
 when defined(posix):
@@ -30,10 +34,18 @@ const NimblePkgVersion {.strdefine.} = "dev"
 const Version* = NimblePkgVersion
 
 import pixerver2/api
+import pixerver2/cli
 import pixerver2/jobs
 import pixerver2/server
 import pixerver2/statedb
 import pixerver2/tenants
+
+const Usage = """
+usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
+       pixerver2 convert IN OUT...    convert image files (--help lists the options)
+       pixerver2 healthcheck          exit 0 when the local service is healthy
+       pixerver2 version
+"""
 
 proc envInt(name: string; default: int): int =
   let raw = getEnv(name).strip()
@@ -57,8 +69,8 @@ proc healthcheck(): int =
 when defined(posix):
   proc onTerminate(sig: cint) {.noconv.} =
     # As PID 1 in a container, signals without a handler are ignored, so
-    # `docker stop` would wait for its timeout and then SIGKILL. Jobs and
-    # tenants live in memory only, so there is nothing to flush.
+    # `docker stop` would wait for its timeout and then SIGKILL. Every
+    # database change is its own transaction, so there is nothing to flush.
     exitnow(0)
 
 proc runService*() =
@@ -66,11 +78,18 @@ proc runService*() =
     case paramStr(1)
     of "healthcheck":
       quit(healthcheck())
+    of "convert":
+      quit(runConvert(commandLineParams()[1 .. ^1]))
+    of "serve":
+      discard
+    of "help", "--help", "-h":
+      stdout.write Usage
+      quit(0)
     of "version", "--version":
       echo "pixerver2 ", Version
       quit(0)
     else:
-      quit("unknown command: " & paramStr(1) & " (expected healthcheck or version)", 2)
+      quit("unknown command: " & paramStr(1) & "\n" & Usage, 2)
 
   when defined(posix):
     discard signal(SIGTERM, onTerminate)

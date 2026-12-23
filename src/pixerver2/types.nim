@@ -29,6 +29,9 @@ type
 
   HandlerFn*    = proc(ctx: Context): Future[void] {.gcsafe.}
   MiddlewareFn* = proc(ctx: Context): Future[void] {.gcsafe.}
+  BodyReader*   = proc(ctx: Context): Future[bool] {.gcsafe.}
+    ## Reads the request body into `ctx.req.body`. Yields false when that
+    ## failed and the client has already been answered.
 
   ContextObj* = object
     req*:          Request
@@ -38,6 +41,7 @@ type
     values*:       Table[string, RootRef]   # typed k/v — Go context.WithValue style
     formData*:     FormData
     responded*:    bool
+    bodyReader*:   BodyReader               # set while the body is still unread
     # internal middleware chain
     chain*:        seq[MiddlewareFn]
     chainIdx*:     int

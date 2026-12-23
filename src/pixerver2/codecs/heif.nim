@@ -150,6 +150,12 @@ proc heif_image_handle_has_alpha_channel*(handle: ptr heif_image_handle): cint {
 proc heif_image_handle_is_premultiplied_alpha*(handle: ptr heif_image_handle): cint {.
   importc, header: "<libheif/heif.h>".}
 
+proc heif_image_handle_get_raw_color_profile_size*(handle: ptr heif_image_handle): csize_t {.
+  importc, header: "<libheif/heif.h>".}
+proc heif_image_handle_get_raw_color_profile*(handle: ptr heif_image_handle;
+                                              outData: pointer): heif_error {.
+  importc, header: "<libheif/heif.h>".}
+
 proc heif_decode_image*(handle: ptr heif_image_handle;
                         outImage: ptr ptr heif_image;
                         colorspace: heif_colorspace;
@@ -244,6 +250,11 @@ proc decodePrimaryImage(ctx: ptr heif_context; format: PixelFormat): RawImage =
         else:
           alphaStraight
       copyHeifInterleavedPlane(decoded, result)
+      let iccSize = heif_image_handle_get_raw_color_profile_size(handle).int
+      if iccSize > 0:
+        result.iccProfile = newString(iccSize)
+        heif_image_handle_get_raw_color_profile(handle, addr result.iccProfile[0])
+          .raiseIfError()
     finally:
       heif_image_release(decoded)
   finally:

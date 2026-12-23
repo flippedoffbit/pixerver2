@@ -1,6 +1,6 @@
 ## Shared helpers for the high-level image codec wrappers.
 
-import std/[json, math, strutils]
+import std/[cpuinfo, json, math, strutils]
 
 import pixerver2/rawimage
 
@@ -149,6 +149,25 @@ proc settingString*(settings: JsonNode; key, default: string): string =
     node.getStr()
   else:
     $node
+
+proc settingThreads*(settings: JsonNode): int =
+  ## The `threads` setting, never more than the machine has cores: request
+  ## settings are untrusted and libjxl starts as many threads as it is told.
+  clampInt(settingInt(settings, "threads", 1), 1, max(1, countProcessors()))
+
+proc profileToEmbed*(image: RawImage; settings: JsonNode; gray = false): string =
+  ## ICC profile to store with an encoded image, or "" for none: `strip` is
+  ## set, the output is grayscale, or the profile is not an RGB one (a gray
+  ## or CMYK profile does not describe RGB pixels, and decoders reject it).
+  let icc = image.iccProfile
+  if gray or settingBool(settings, "strip", false) or icc.len < 128 or
+      icc[16 .. 19] != "RGB " or icc[36 .. 39] != "acsp":
+    ""
+  else:
+    icc
+
+proc profilePtr*(profile: string): ptr uint8 =
+  if profile.len == 0: nil else: cast[ptr uint8](unsafeAddr profile[0])
 
 proc copyCBuffer*(data: pointer; size: csize_t): seq[uint8] =
   let count = size.int

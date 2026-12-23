@@ -82,18 +82,14 @@ proc encodePng*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
     of "drop", "false": false
     else:
       raise newException(ValueError, "PNG alpha setting must be auto, keep or drop")
-  let strip = settingBool(settings, "strip", false)
-  let iccPtr =
-    if strip or input.iccProfile.len == 0: nil
-    else: cast[ptr uint8](unsafeAddr input.iccProfile[0])
-  let iccLen = if iccPtr == nil: 0 else: input.iccProfile.len
+  let profile = profileToEmbed(input, settings)
 
   var outData: ptr uint8
   var err: array[ErrLen, char]
   let size = pngEncode(dataPtr(input.data), input.width.uint32, input.height.uint32,
                        input.stride.csize_t, depth.cint,
                        (if writeAlpha: 1 else: 0).cint, level.cint,
-                       iccPtr, iccLen.csize_t, addr outData,
+                       profilePtr(profile), profile.len.csize_t, addr outData,
                        cast[cstring](addr err[0]), ErrLen)
   if size == 0 or outData == nil:
     raise newException(CodecError, "PNG encode failed: " & $cast[cstring](addr err[0]))

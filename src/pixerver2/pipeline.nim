@@ -1,5 +1,5 @@
-## Synchronous job execution: decode once, orient, transform, resize, encode
-## and store every requested output. Runs on worker threads; it only touches
+## Synchronous job execution: decode once, orient, crop/rotate, resize,
+## watermark, encode and store every requested output. Runs on worker threads; it only touches
 ## its `JobPlan` and the input bytes.
 
 import std/[base64, json, math, monotimes, options, strutils, times]
@@ -106,11 +106,17 @@ proc parseSettings(text, what: string): JsonNode =
   if result.kind != JObject:
     raise newException(ValueError, what & " must be a JSON object")
 
-proc applyWatermark(image: RawImage; s: JsonNode): RawImage =
+type
+  Watermark = object
+    image: RawImage
+    anchor: Anchor
+    opacity, width, margin: float
+
+proc loadWatermark(s: JsonNode): Watermark =
   ## Settings: `image` (base64 of any supported format, required),
   ## `position` (default bottom-right), `opacity` 0..1 (default 0.5),
-  ## `width` as a fraction of the image width (default 0.2), `margin` as a
-  ## fraction of the shorter side (default 0.02).
+  ## `width` as a fraction of the output width (default 0.2), `margin` as a
+  ## fraction of its shorter side (default 0.02).
   if not s.hasKey("image") or s["image"].kind != JString:
     raise newException(ValueError, "watermark needs a base64 \"image\"")
   var raw: string
@@ -121,9 +127,7 @@ proc applyWatermark(image: RawImage; s: JsonNode): RawImage =
   let codec = sniffCodec(raw.toOpenArrayByte(0, raw.high))
   if codec.isNone:
     raise newException(ValueError, "watermark image format is not recognized")
-  var mark = applyOrientation(decodeWith(codec.get, raw.toOpenArrayByte(0, raw.high)))
-  if mark.format != image.format and image.format == rgba8:
-    mark = toRgba8(mark)
+  result.image = applyOrientation(decodeWith(codec.get, raw.toOpenArrayByte(0, raw.high)))
 
   proc num(key: string; default: float): float =
     if not s.hasKey(key): return default
@@ -131,18 +135,30 @@ proc applyWatermark(image: RawImage; s: JsonNode): RawImage =
       raise newException(ValueError, "watermark " & key & " must be a number")
     s[key].getFloat()
 
-  let widthFraction = num("width", 0.2)
-  if widthFraction <= 0 or widthFraction > 1:
+  result.width = num("width", 0.2)
+  if not (result.width > 0 and result.width <= 1):
     raise newException(ValueError, "watermark width must be in (0, 1]")
-  let targetW = max(1, int(round(image.width.float * widthFraction)))
-  let targetH = max(1, int(round(mark.height.float * targetW.float / mark.width.float)))
-  mark = resize(mark, targetW, targetH)
-  let margin = int(round(min(image.width, image.height).float * num("margin", 0.02)))
-  let anchor = parseAnchor(if s.hasKey("position"): s["position"].getStr() else: "bottom-right")
-  let (x, y) = anchorOffset(anchor, image.width, image.height, mark.width, mark.height, margin)
-  compositeOver(image, mark, x, y, num("opacity", 0.5))
+  result.margin = num("margin", 0.02)
+  if not (result.margin >= 0 and result.margin <= 1):
+    raise newException(ValueError, "watermark margin must be in [0, 1]")
+  result.opacity = num("opacity", 0.5)
+  result.anchor = parseAnchor(
+    if s.hasKey("position"): s["position"].getStr() else: "bottom-right")
 
-proc applyTransforms(image: RawImage; transforms: seq[TransformPlan]): RawImage =
+proc draw(image: RawImage; w: Watermark): RawImage =
+  let targetW = max(1, int(round(image.width.float * w.width)))
+  let targetH = clamp(int(round(w.image.height.float * targetW.float / w.image.width.float)),
+                      1, MaxOutputDimension)
+  let mark = resize(w.image, targetW, targetH)
+  let margin = int(round(min(image.width, image.height).float * w.margin))
+  let (x, y) = anchorOffset(w.anchor, image.width, image.height, mark.width, mark.height, margin)
+  compositeOver(image, mark, x, y, w.opacity)
+
+proc applyGeometry(image: RawImage; transforms: seq[TransformPlan];
+                   marks: var seq[Watermark]): RawImage =
+  ## Applies crops and rotations and collects the watermarks, which are drawn
+  ## on each finished output instead: a mark drawn before a `cover` resize
+  ## would be cropped away with the edges.
   result = image
   for t in transforms:
     let s = parseSettings(t.settings, "transformer '" & t.name & "' settings")
@@ -180,7 +196,7 @@ proc applyTransforms(image: RawImage; transforms: seq[TransformPlan]): RawImage 
         of "none", "": discard
         else: raise newException(ValueError, "rotate flip must be horizontal or vertical")
     of "watermark":
-      result = applyWatermark(result, s)
+      marks.add loadWatermark(s)
     else:
       raise newException(ValueError, "unknown transformer '" & t.kind & "'")
 
@@ -201,13 +217,50 @@ proc writeTo(plan: JobPlan; backend, key: string; data: openArray[uint8];
   except CatchableError as e:
     result.error = e.msg
 
-proc detectSource(plan: JobPlan; data: openArray[uint8]): Option[ImageCodec] =
-  result = sniffCodec(data)
-  if result.isNone and plan.sourceHint.len > 0:
+type
+  PreparedOutput* = object
+    ## An output's shared work, done once for all of its resolutions.
+    base: RawImage
+    marks: seq[Watermark]
+    settings: JsonNode
+
+proc decodeSource*(data: openArray[uint8]; hint = ""): tuple[image: RawImage, codec: ImageCodec,
+                                                             source: SourceReport] =
+  ## Decodes an input image and turns it upright. The format comes from the
+  ## file's content; `hint` (MIME type or extension) is only a fallback.
+  var codec = sniffCodec(data)
+  if codec.isNone and hint.len > 0:
     try:
-      result = some(codecForDecode(plan.sourceHint))
+      codec = some(codecForDecode(hint))
     except ValueError:
       discard
+  if codec.isNone:
+    raise newException(ValueError, "unrecognized image format")
+  result.codec = codec.get
+  var image: RawImage
+  try:
+    image = decodeWith(codec.get, data)
+  except CatchableError as e:
+    raise newException(ValueError, "could not decode " & codecName(codec.get) & " input: " & e.msg)
+  result.source = SourceReport(codec: codecName(codec.get),
+                               mime: mimeString(canonicalMime(codec.get)),
+                               width: image.width, height: image.height,
+                               bytes: data.len, orientation: ord(image.orientation))
+  result.image = applyOrientation(image)
+
+proc prepareOutput*(image: RawImage; output: OutputPlan): PreparedOutput =
+  result.base = applyGeometry(image, output.transforms, result.marks)
+  result.settings = codecSettings(output.settings)
+
+proc render*(prepared: PreparedOutput; codec: ImageCodec;
+             res: ResolutionPlan): tuple[data: seq[uint8], width, height: int] =
+  ## Resizes, watermarks and encodes one resolution.
+  var sized = resizeToFit(prepared.base, res.width, res.height, res.fit, res.filter,
+                          res.enlarge)
+  for mark in prepared.marks:
+    sized = draw(sized, mark)
+  (encodeWith(codec, prepareForCodec(codec, sized), prepared.settings),
+   sized.width, sized.height)
 
 proc finish(report: var JobReport; started: MonoTime) =
   report.succeeded = 0
@@ -227,38 +280,26 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
   ## Runs every output in `plan`. Failures are recorded per destination; only
   ## a source that cannot be decoded fails the whole job.
   let started = getMonoTime()
-  let codec = detectSource(plan, data)
-  if codec.isNone:
-    result.error = "unrecognized image format"
-    finish(result, started)
-    return
-
   var image: RawImage
+  var codec: ImageCodec
   try:
-    image = decodeWith(codec.get, data)
+    (image, codec, result.source) = decodeSource(data, plan.sourceHint)
   except CatchableError as e:
-    result.error = "could not decode " & codecName(codec.get) & " input: " & e.msg
+    result.error = e.msg
     finish(result, started)
     return
-  result.source = SourceReport(codec: codecName(codec.get),
-                               mime: mimeString(canonicalMime(codec.get)),
-                               width: image.width, height: image.height,
-                               bytes: data.len, orientation: ord(image.orientation))
-  image = applyOrientation(image)
 
   if plan.keepOriginal:
-    let key = plan.jobId & "/original." & extensionFor(codec.get)
+    let key = plan.jobId & "/original." & extensionFor(codec)
     for backend in plan.originalBackends:
       result.original.add writeTo(plan, backend, key, data,
                                   result.source.mime)
 
   for output in plan.outputs:
-    var base: RawImage
+    var prepared: PreparedOutput
     var jobError = ""
-    var settings: JsonNode
     try:
-      base = applyTransforms(image, output.transforms)
-      settings = codecSettings(output.settings)
+      prepared = prepareOutput(image, output)
     except CatchableError as e:
       jobError = e.msg
 
@@ -271,12 +312,9 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
                              error: jobError)
       if rep.error.len == 0:
         try:
-          let sized = resizeToFit(base, res.width, res.height, res.fit, res.filter,
-                                  res.enlarge)
-          let encoded = encodeWith(output.codec, prepareForCodec(output.codec, sized),
-                                   settings)
-          rep.width = sized.width
-          rep.height = sized.height
+          let (encoded, width, height) = render(prepared, output.codec, res)
+          rep.width = width
+          rep.height = height
           rep.bytes = encoded.len
           for backend in output.destinations:
             rep.destinations.add writeTo(plan, backend, key, encoded, rep.mime)

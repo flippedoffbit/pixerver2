@@ -10,7 +10,8 @@ proc encodeWebp*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ## Encodes RGBA8 pixels as WebP.
   ##
   ## Settings: `quality` 0..100, `lossless`, `effort`/`method` 0..6,
-  ## `alphaQuality` 0..100, `exact`, `threads`, plus common `width`,
+  ## `alphaQuality` 0..100, `exact`, `threads`, `strip` to omit the ICC
+  ## profile, plus common `width`,
   ## `height`, `maxWidth`, `maxHeight`, and `resize: "nearest"`.
   let input = imageForEncode(image, settings)
   requireRgba8(input, "WebP")
@@ -22,7 +23,7 @@ proc encodeWebp*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   let webpMethod = clampInt(settingInt(settings, "method", methodDefault), 0, 6)
   let alphaQuality = clampInt(settingInt(settings, "alphaQuality", 100), 0, 100)
   let exact = settingBool(settings, "exact", true)
-  let threads = settingBool(settings, "threads", false) or settingInt(settings, "threads", 0) > 1
+  let threads = settingBool(settings, "threads", false) or settingThreads(settings) > 1
 
   let size = pixerver2WebpEncodeRgba(
     dataPtr(input.data),
@@ -40,7 +41,18 @@ proc encodeWebp*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   if size == 0 or outData == nil:
     raise newException(CodecError, "WebP encode failed")
   try:
-    copyCBuffer(outData, size)
+    let profile = profileToEmbed(input, settings)
+    if profile.len == 0:
+      return copyCBuffer(outData, size)
+    var tagged: ptr uint8
+    let taggedSize = pixerver2WebpWithIcc(outData, size, profilePtr(profile),
+                                          profile.len.csize_t, addr tagged)
+    if taggedSize == 0:
+      raise newException(CodecError, "WebP ICC profile setup failed")
+    try:
+      result = copyCBuffer(tagged, taggedSize)
+    finally:
+      pixerver2FreeCBuffer(tagged)
   finally:
     pixerver2FreeCBuffer(outData)
 
@@ -56,6 +68,7 @@ proc decodeWebp*(data: openArray[uint8]): RawImage =
     result = initRawImage(width.int, height.int, rgba8)
     result.alphaMode = alphaStraight
     copyMem(addr result.data[0], decoded, result.data.len)
+    result.iccProfile = webpIccProfile(dataPtr(data), data.len.csize_t)
   finally:
     WebPFree(decoded)
 
