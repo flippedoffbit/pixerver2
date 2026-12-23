@@ -5,8 +5,9 @@ Guidance for coding agents working in this repository.
 ## Project Overview
 
 `pixerver2` is a Nim web server/router package. The public entry point is
-`src/pixerver2.nim`, which re-exports the package modules and also contains a
-demo server under `when isMainModule`.
+`src/pixerver2.nim`, which re-exports the package modules and starts the image
+service (`pixerver2/service`) under `when isMainModule`. The router/middleware
+demo lives in `examples/demo.nim`.
 
 Core modules live in `src/pixerver2/`:
 
@@ -43,7 +44,7 @@ that.
   (`json`, `text`, `html`, `badRequest`, `tooLarge`, `header`, `query`,
   `field`, `file`, and related helpers).
 - Keep route and middleware behavior aligned with the demo in
-  `src/pixerver2.nim`; it doubles as a usage example.
+  `examples/demo.nim`; it doubles as a usage example.
 - For parser changes, add focused tests in `tests/test1.nim` or split tests only
   when a new file improves clarity.
 
