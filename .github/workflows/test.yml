@@ -1,9 +1,21 @@
 name: Tests
 
+# Only for the badge in the README, so it runs when code lands on main and not
+# for pull requests. Run ./build.sh test on your own computer before that.
 on:
   push:
     branches: [main]
-  pull_request:
+    paths:
+      - src/**
+      - tests/**
+      - examples/**
+      - extensions/**
+      - vendor/**
+      - scripts/**
+      - build.sh
+      - config.nims
+      - pixerver2.nimble
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -71,6 +83,7 @@ jobs:
 
   website:
     name: Website
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

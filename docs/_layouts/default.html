@@ -31,6 +31,7 @@ thead th:empty { padding: 0; border-bottom: 0; }
 <body>
 <nav aria-label="Guides"><div>
 <a class="name" href="{{ '/' | relative_url }}">pixerver2</a>
+<a href="{{ '/examples.html' | relative_url }}"{% if page.url == '/examples.html' %} aria-current="page"{% endif %}>Examples</a>
 <a href="{{ '/building.html' | relative_url }}"{% if page.url == '/building.html' %} aria-current="page"{% endif %}>Building</a>
 <a href="{{ '/api.html' | relative_url }}"{% if page.url == '/api.html' %} aria-current="page"{% endif %}>API</a>
 <a href="{{ '/configuration.html' | relative_url }}"{% if page.url == '/configuration.html' %} aria-current="page"{% endif %}>Configuration</a>

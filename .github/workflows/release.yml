@@ -1,18 +1,12 @@
 name: Release
 
 # A tag such as v0.2.0 builds, tests and publishes the downloads. The version
-# in pixerver2.nimble has to match. Pull requests that touch the build only
-# try it out. HEIC is left out; see docs/building.md.
+# in pixerver2.nimble has to match. Starting it by hand builds and tests the
+# same programs without publishing. HEIC is left out; see docs/building.md.
 
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - Dockerfile
-      - build.sh
-      - scripts/**
   workflow_dispatch:
 
 permissions:
@@ -20,7 +14,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   version:

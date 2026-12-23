@@ -38,3 +38,7 @@ defaults:
     values:
       title: "Storage: S3, Google Cloud, Azure, FTP and SFTP"
       description: "Deliver converted images to S3-compatible stores, Google Cloud Storage, Azure Blob, HTTP, FTP, SFTP or a local directory."
+  - scope: { path: "examples.md" }
+    values:
+      title: "Examples: AVIF and WebP conversion, thumbnails, watermarks, S3"
+      description: "Tested examples for converting images to AVIF, WebP and JPEG XL: responsive images, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript."

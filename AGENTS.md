@@ -66,7 +66,9 @@ rather than `nim c -r`, which can miss a newly added format.
   the macOS shell.
 - Outbound connections go through `httpout` or `curl`, which enforce the
   network policy.
-- Keep `examples/demo.nim` working; it documents the router.
+- Keep the programs in `examples/` working; they document the web toolkit.
+- Hardware encoding (`imagecodecs/hardware.nim`) is experimental. Do not describe
+  an encoder as working unless it was run on that hardware.
 
 ## Tests
 
@@ -74,7 +76,9 @@ rather than `nim c -r`, which can miss a newly added format.
 - Service behavior: `tests/test_service.nim` (in-process) and
   `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.
-- `.github/workflows/test.yml` runs everything on Linux for each pull request.
+- GitHub runners are for releases. `.github/workflows/test.yml` only runs when code
+  lands on `main`, for the badge. Do not add triggers for pull requests; run the
+  tests locally.
 - Run the closest suite first, then everything. Report failures as they are.
 
 ## Repository hygiene
@@ -82,6 +86,8 @@ rather than `nim c -r`, which can miss a newly added format.
 - Do not commit anything from `build/`, or binaries.
 - Do not run destructive cleanup commands without asking.
 - Documentation lives in `docs/`. Change it together with the behavior.
+- `docs/examples.md` has only commands that were run. Run what you add. Keep the
+  facts and limits in `docs/llms.txt`, which other AI agents read, up to date.
 - `docs/` is also the website, built by Jekyll. A new guide needs a title and a
   description in `docs/_config.yml` and a link in `docs/_layouts/default.html`.
   Link to files outside `docs/` with their full GitHub address.

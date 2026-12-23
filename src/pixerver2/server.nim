@@ -11,6 +11,7 @@ import std/[asyncdispatch, asynchttpserver, asyncnet, monotimes, nativesockets,
             parseutils, strutils, times, uri]
 import std/json except get
 when defined(posix):
+  from std/net import connectUnix, newSocket, close
   from std/posix import nil
 
 import router
@@ -36,6 +37,7 @@ type
     router*:      Router
     port*:        Port
     host*:        string
+    unixPath*:    string ## listen on this Unix socket instead of host and port
     ## Largest request body, declared or chunked (0 = unlimited). Larger
     ## ones get 413. Use parseMultipartForm(maxMemory) for per-route limits.
     maxBodySize*: int
@@ -51,8 +53,8 @@ type
   DisconnectedError = object of CatchableError
 
 proc newServer*(port: int = 8080, host: string = "0.0.0.0",
-               maxBodySize: int = 0): Server =
-  Server(router: newRouter(), port: Port(port), host: host,
+               maxBodySize: int = 0; unixPath = ""): Server =
+  Server(router: newRouter(), port: Port(port), host: host, unixPath: unixPath,
          maxBodySize: maxBodySize, maxConnections: 1000,
          headerTimeoutMs: 15_000, bodyTimeoutMs: 30_000)
 
@@ -299,12 +301,45 @@ proc serveConnection(s: Server; c: Connection) {.async.} =
     discard # disconnected, timed out or reset
   s.drop(c)
 
+when defined(posix):
+  proc listenUnix(s: Server) =
+    ## Only the user running the server can connect: the file has mode 0600.
+    var info: posix.Stat
+    if posix.lstat(s.unixPath.cstring, info) == 0:
+      # Left behind by a server that was killed, unless something answers.
+      if not posix.S_ISSOCK(info.st_mode):
+        raise newException(OSError, s.unixPath & " exists and is not a socket")
+      let probe = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+      var answered = true
+      try:
+        probe.connectUnix(s.unixPath)
+      except OSError:
+        answered = false
+      finally:
+        probe.close()
+      if answered:
+        raise newException(OSError, "another server is listening on " & s.unixPath)
+      discard posix.unlink(s.unixPath.cstring)
+    s.listener = newAsyncSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+    let previous = posix.umask(0o177)
+    try:
+      s.listener.bindUnix(s.unixPath)
+    finally:
+      discard posix.umask(previous)
+
 proc start*(s: Server) {.async.} =
-  s.listener = newAsyncSocket()
-  s.listener.setSockOpt(OptReuseAddr, true)
-  s.listener.bindAddr(s.port, s.host)
+  if s.unixPath.len > 0:
+    when defined(posix):
+      s.listenUnix()
+    else:
+      raise newException(OSError, "Unix sockets are not available here")
+  else:
+    s.listener = newAsyncSocket()
+    s.listener.setSockOpt(OptReuseAddr, true)
+    s.listener.bindAddr(s.port, s.host)
   s.listener.listen()
-  echo "pixerver2 listening on http://", s.host, ":", s.port.int
+  echo "pixerver2 listening on ",
+    (if s.unixPath.len > 0: "unix:" & s.unixPath else: "http://" & s.host & ":" & $s.port.int)
   asyncCheck s.enforceDeadlines()
   while not s.closed:
     if s.connections.len >= s.maxConnections:
@@ -331,3 +366,6 @@ proc close*(s: Server) =
   s.closed = true
   if s.listener != nil:
     s.listener.close()
+    when defined(posix):
+      if s.unixPath.len > 0:
+        discard posix.unlink(s.unixPath.cstring)

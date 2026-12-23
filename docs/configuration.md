@@ -17,6 +17,7 @@ and their storage settings are managed through the admin API.
 | `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
 | `PIXERVER_JOB_RETENTION_MIN` | `1440` | minutes a finished job stays pollable |
+| `PIXERVER_HARDWARE_ENCODER` | `off` | [experimental](#hardware-encoding-experimental): `nvenc`, `qsv`, `vaapi` or `amf` |
 | `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
 
@@ -37,6 +38,41 @@ vendored SQLite, compiled into the binary; the file is created with mode
 
 The in-memory copy serves requests, so run a single replica per database,
 or route each tenant to a fixed replica.
+
+## Hardware encoding (experimental)
+
+> **Untested.** Nobody has run this on real graphics hardware yet. If you have
+> some, please try it and [report the result](https://github.com/flippedoffbit/pixerver2/issues),
+> good or bad.
+
+AVIF files can be encoded by a graphics card that has an AV1 encoder. pixerver2
+does this through an `ffmpeg` that you install yourself, because a static
+program cannot load graphics drivers.
+
+| Value | Hardware |
+|---|---|
+| `nvenc` | NVIDIA RTX 40 series or newer |
+| `qsv` | Intel Arc or Core Ultra |
+| `vaapi` | AMD and Intel on Linux, through `/dev/dri/renderD128` |
+| `amf` | AMD Radeon RX 7000 series or newer |
+
+Try all of them, then use one:
+
+```sh
+pixerver2 hardware
+PIXERVER_HARDWARE_ENCODER=vaapi pixerver2 convert photo.jpg photo.avif
+```
+
+- **Used for** opaque 8-bit images with even sides of 256 to 8192 pixels, and
+  the default `pixelFormat`. Everything else, and every failure, goes to the
+  built-in encoder. The first failure is printed.
+- **Quality:** `quality` works, but the files differ from the built-in encoder's
+  and are usually larger. `speed` and `effort` have no effect.
+- **Not in the container image,** which has no ffmpeg. Run the program directly
+  on the computer with the graphics card.
+- **Not on Macs:** ffmpeg has no AV1 encoder for Apple's hardware.
+- `PIXERVER_FFMPEG` names another ffmpeg, and `PIXERVER_VAAPI_DEVICE` another
+  device.
 
 ## Tenants and keys
 

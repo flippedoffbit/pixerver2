@@ -134,6 +134,19 @@ callbacks, watermarks, crops and every setting.
 
 </details>
 
+## What it is good for
+
+- **A website or app with uploads:** [AVIF and WebP in every width](docs/examples.md#responsive-images-for-a-website),
+  [square avatars](docs/examples.md#square-thumbnails) and [watermarks](docs/examples.md#watermarks) from one upload.
+- **Scripts and build steps:** convert [a file](docs/examples.md#convert-one-file),
+  [a pipe](docs/examples.md#in-a-pipe) or [a whole folder](docs/examples.md#a-whole-folder).
+- **Your own storage:** deliver to [S3, R2 or MinIO](docs/examples.md#deliver-to-s3-r2-or-minio),
+  Google Cloud, Azure, FTP or SFTP, and get [a callback](docs/examples.md#get-a-callback).
+- **Several customers on one server,** [kept apart](docs/examples.md#several-customers).
+- **Unusual file types:** [add yours](docs/adding-a-format.md) and it works everywhere.
+
+Not for resizing while a visitor waits, video, or Windows.
+
 ## Formats
 
 | Format | Read | Write | Notes |
@@ -190,20 +203,21 @@ flowchart LR
 
 | Guide | What it covers |
 |---|---|
+| [Examples and use cases](docs/examples.md) | websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript, callbacks |
 | [Adding a format](docs/adding-a-format.md) | write a codec or file type, link a C library, test it |
-| [Command generator](https://flippedoffbit.github.io/pixerver2/) | pick options, copy the build and run commands |
-| [Building](docs/building.md) | `build.sh`, container image, HEIC, updating libraries, troubleshooting |
+| [Command generator](https://flippedoffbit.github.io/pixerver2/) | pick options, copy the download, build and run commands |
+| [Building](docs/building.md) | `build.sh`, container image, HEIC, releases, updating libraries, troubleshooting |
 | [Jobs API](docs/api.md) | requests, output settings, watermarks, callbacks |
-| [Configuration](docs/configuration.md) | environment variables, tenants and keys |
+| [Configuration](docs/configuration.md) | environment variables, tenants and keys, [hardware encoding](docs/configuration.md#hardware-encoding-experimental) (untested) |
 | [Storage](docs/storage.md) | every backend and its settings |
-| [Architecture](docs/architecture.md) | life of a request, source layout, tests |
+| [Architecture](docs/architecture.md) | life of a request, source layout, tests, [examples](docs/architecture.md#examples) such as a CSV checker and a token server |
 
 ## Working with an AI assistant
 
 [AGENTS.md](AGENTS.md) tells coding assistants how the project is built,
 tested and extended; Claude Code, Codex, Cursor and others read it on their
 own. For a chat without access to the files, start with
-[llms.txt](llms.txt). To add a format, a prompt like this is enough:
+[llms.txt](docs/llms.txt), which is also [on the website](https://flippedoffbit.github.io/pixerver2/llms.txt). To add a format, a prompt like this is enough:
 
 > Read AGENTS.md and docs/adding-a-format.md. Add read and write support for
 > the TGA image format as an extension, with no C library. Run
