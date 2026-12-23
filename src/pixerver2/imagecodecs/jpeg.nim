@@ -169,10 +169,9 @@ proc encodeJpeg*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
     let optimize = settingBool(settings, "optimize", true)
     handle.tjCheck(tj3Set(handle, TJPARAM_OPTIMIZE, (if optimize: 1 else: 0).cint),
                    "JPEG optimize setup")
-    if input.iccProfile.len > 0 and not settingBool(settings, "strip", false):
-      handle.tjCheck(tj3SetICCProfile(handle,
-                                      cast[ptr uint8](unsafeAddr input.iccProfile[0]),
-                                      input.iccProfile.len.csize_t),
+    let profile = profileToEmbed(input, settings, gray = subsampling(settings) == TJSAMP_GRAY)
+    if profile.len > 0:
+      handle.tjCheck(tj3SetICCProfile(handle, profilePtr(profile), profile.len.csize_t),
                      "JPEG ICC profile setup")
 
     var outData: ptr uint8

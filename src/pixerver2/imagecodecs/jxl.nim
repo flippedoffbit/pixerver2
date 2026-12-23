@@ -4,7 +4,7 @@ import std/json
 
 import pixerver2/rawimage
 import pixerver2/codecs/jxl
-import pixerver2/imagecodecs/common
+import pixerver2/imagecodecs/[cbridge, common]
 
 proc toJxlOrientation(orientation: ImageOrientation): JxlOrientation =
   case orientation
@@ -62,7 +62,8 @@ proc encodeJxl*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ## Encodes RGBA pixels as JPEG XL.
   ##
   ## Settings: `quality` 0..100 or direct `distance`, `lossless`, `effort`
-  ## 1..9, `container`, `threads`, plus common resize settings.
+  ## 1..9, `container`, `threads`, `strip` to omit the ICC profile, plus common
+  ## resize settings.
   let input = imageForEncode(image, settings)
   let encoder = JxlEncoderCreate(nil)
   if encoder == nil:
@@ -71,8 +72,8 @@ proc encodeJxl*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   var runner: pointer
   try:
     let lossless = settingBool(settings, "lossless", false)
-    let threads = settingInt(settings, "threads", 0)
-    if threads > 0:
+    let threads = settingThreads(settings)
+    if threads > 1:
       runner = JxlThreadParallelRunnerCreate(nil, threads.csize_t)
       if runner == nil:
         raise newException(CodecError, "could not allocate JXL thread runner")
@@ -98,6 +99,10 @@ proc encodeJxl*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
     info.orientation = toJxlOrientation(input.orientation)
     info.uses_original_profile = if lossless: JXL_TRUE else: JXL_FALSE
     JxlEncoderSetBasicInfo(encoder, addr info).raiseJxl("JXL basic info setup")
+    let profile = profileToEmbed(input, settings)
+    if profile.len > 0 and
+        pixerver2JxlSetIcc(encoder, profilePtr(profile), profile.len.csize_t) == 0:
+      raise newException(CodecError, "JXL ICC profile setup failed")
 
     let frameSettings = JxlEncoderFrameSettingsCreate(encoder, nil)
     if frameSettings == nil:
@@ -167,7 +172,8 @@ proc decodeJxl*(data: openArray[uint8]): RawImage =
   try:
     JxlDecoderSubscribeEvents(
       decoder,
-      cint(ord(JXL_DEC_BASIC_INFO)) or cint(ord(JXL_DEC_FULL_IMAGE))
+      cint(ord(JXL_DEC_BASIC_INFO)) or cint(ord(JXL_DEC_COLOR_ENCODING)) or
+        cint(ord(JXL_DEC_FULL_IMAGE))
     ).raiseJxlDec("JXL event subscription")
     JxlDecoderSetInput(decoder, dataPtr(data), data.len.csize_t).raiseJxlDec("JXL input setup")
     JxlDecoderCloseInput(decoder)
@@ -195,6 +201,8 @@ proc decodeJxl*(data: openArray[uint8]): RawImage =
             alphaStraight
         result.orientation = toImageOrientation(info.orientation)
         outBuffer = toJxlBuffer(result)
+      of JXL_DEC_COLOR_ENCODING:
+        result.iccProfile = jxlIccProfile(decoder)
       of JXL_DEC_NEED_IMAGE_OUT_BUFFER:
         if result.data.len == 0:
           raise newException(CodecError, "JXL decoder requested output before basic info")

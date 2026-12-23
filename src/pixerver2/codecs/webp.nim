@@ -17,6 +17,7 @@ const
   WebPBuild = PixerverRoot / "build/vendor/libwebp"
 
 {.passC: "-I" & WebPInclude.}
+{.passL: WebPBuild / "libwebpmux.a".} # ICC profiles; needs libwebp after it
 {.passL: WebPBuild / "libwebp.a".}
 {.passL: WebPBuild / "libsharpyuv.a".} # used by libwebp; must follow it for GNU ld
 

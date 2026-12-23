@@ -222,6 +222,10 @@ proc avifImageCreate*(width, height, depth: uint32;
 proc avifImageCreateEmpty*(): ptr avifImage {.importc, header: "<avif/avif.h>".}
 
 ## Destroys an image allocated by libavif.
+proc avifImageSetProfileICC*(image: ptr avifImage; icc: ptr uint8;
+                             iccSize: csize_t): avifResult {.
+  importc, header: "<avif/avif.h>".}
+
 proc avifImageDestroy*(image: ptr avifImage) {.importc, header: "<avif/avif.h>".}
 
 ## Allocates selected image planes on an `avifImage`.

@@ -177,7 +177,8 @@ defineVerb options, HttpOptions
 # ---------------------------------------------------------------------------
 # Dispatch
 
-proc dispatch*(r: Router, req: Request) {.async, gcsafe.} =
+proc dispatch*(r: Router, req: Request; reader: BodyReader = nil) {.async, gcsafe.} =
+  ## `reader` loads the request body; it runs after the middlewares.
   for route in r.routes:
     if route.meth != req.reqMethod:
       continue
@@ -189,6 +190,7 @@ proc dispatch*(r: Router, req: Request) {.async, gcsafe.} =
 
     let ctx = newContext(req)
 
+    ctx.bodyReader = reader
     ctx.params = params
     ctx.parseQuery()
     ctx.chain = r.globalMiddlewares & route.middlewares
@@ -204,5 +206,6 @@ proc dispatch*(r: Router, req: Request) {.async, gcsafe.} =
     return
 
   let ctx = newContext(req)
+  ctx.bodyReader = reader
   ctx.parseQuery()
   await r.notFoundHandler(ctx)

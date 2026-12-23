@@ -181,8 +181,12 @@ proc mountApi*(s: Server; app: App) =
     if body == nil or not body.hasKey("token") or body["token"].kind != JString:
       await ctx.fail(Http400, "body must be {\"token\": \"...\", \"allowedHosts\": [...]}")
       return
-    var hosts: seq[string]
+    let id = ctx.params.getOrDefault("tenant")
+    let existing = app.tenants.getTenant(id)
+    # Rotating a token must not silently lift the tenant's restrictions.
+    var hosts = if existing != nil: existing.allowedHosts else: @[]
     if body.hasKey("allowedHosts"):
+      hosts = @[]
       if body["allowedHosts"].kind != JArray:
         await ctx.fail(Http400, "allowedHosts must be an array of host patterns")
         return
@@ -191,7 +195,6 @@ proc mountApi*(s: Server; app: App) =
           await ctx.fail(Http400, "allowedHosts must be an array of host patterns")
           return
         hosts.add h.getStr()
-    let id = ctx.params.getOrDefault("tenant")
     try:
       # Validate the allowlist before touching the store.
       Tenant(id: id).setAllowedHosts(hosts)

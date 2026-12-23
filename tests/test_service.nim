@@ -241,6 +241,20 @@ suite "service end to end":
     check code == 200
     check body["keys"].len == 5
 
+  test "rotating a token keeps the host allowlist unless one is given":
+    const Path = "/admin/v1/tenants/rotating"
+    proc hosts(): seq[string] =
+      for h in call(HttpGet, Path, AdminToken)[1]["allowedHosts"]: result.add h.getStr()
+    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000001",
+                                               "allowedHosts": ["*.acme.com"]}))[0] == 201
+    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000002"}))[0] == 200
+    check hosts() == @["*.acme.com"]
+    check app.db.loadTenantDocument()["tenants"]["rotating"]["allowedHosts"] == %*["*.acme.com"]
+    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000002",
+                                               "allowedHosts": []}))[0] == 200
+    check hosts().len == 0
+    check call(HttpDelete, Path, AdminToken)[0] == 204
+
   test "tenant endpoints reject missing or unknown tokens":
     check call(HttpGet, "/v1/jobs/" & newJobId(), "")[0] == 401
     check call(HttpGet, "/v1/jobs/" & newJobId(), "nope-nope-nope-nope-nope-nope")[0] == 401

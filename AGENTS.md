@@ -11,11 +11,13 @@ demo lives in `examples/demo.nim`.
 
 Core modules live in `src/pixerver2/`:
 
-- `server.nim`: server construction and request dispatch
+- `server.nim`: HTTP reader (limits, timeouts), connections and dispatch; bodies
+  are read after the middlewares, right before the route handler
 - `router.nim`: route registration, groups, params, middleware chaining
 - `context.nim`: request/response helpers, body/form parsing, context values
 - `multipart.nim`: multipart parser and upload support
 - `types.nim`: shared types and exceptions
+- `cli.nim`: the `convert` subcommand, on the same `pipeline` steps as jobs
 - service layer: `service`, `api`, `tenants`, `spec`, `jobs`, `pipeline`,
   `storage` + `backends/`, `netpolicy`, `httpout`, `crypto` (see README.md)
 
@@ -27,7 +29,7 @@ Use the project-local commands where possible:
 
 - `nimble test` to run the test suite
 - `nimble build` to build the package binary
-- `nim c -r src/pixerver2.nim` to run the demo server locally
+- `nim c -r --path:src src/pixerver2.nim` to run the service locally
 - `make codecs` to build the vendored static native libraries (image codecs,
   OpenSSL, libcurl/libssh2 and SQLite); all builds, including `nimble test`,
   link them

@@ -32,7 +32,8 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ##
   ## Settings: `quality` 0..100, `alphaQuality` 0..100, `lossless`, `effort`
   ## 0..10 or `speed` 0..10, `threads`, `pixelFormat`, `tileRowsLog2`,
-  ## `tileColsLog2`, `autoTiling`, plus common resize settings.
+  ## `tileColsLog2`, `autoTiling`, `strip` to omit the ICC profile, plus
+  ## common resize settings.
   let input = imageForEncode(image, settings)
   if input.format == rgbaF16:
     raise newException(ValueError, "AVIF wrapper currently does not accept rgbaF16 input")
@@ -57,6 +58,11 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   try:
     if lossless:
       pixerver2AvifConfigureImageForRgbLossless(imagePtr)
+    pixerver2AvifSetOrientation(imagePtr, ord(input.orientation).cint)
+    let profile = profileToEmbed(input, settings, gray = yuvFormat == AVIF_PIXEL_FORMAT_YUV400)
+    if profile.len > 0:
+      avifImageSetProfileICC(imagePtr, profilePtr(profile), profile.len.csize_t)
+        .raiseAvif("AVIF ICC profile setup")
 
     var rgb: avifRGBImage
     avifRGBImageSetDefaults(addr rgb, imagePtr)
@@ -79,7 +85,7 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
         quality.cint,
         alphaQuality.cint,
         speed.cint,
-        max(1, settingInt(settings, "threads", 1)).cint,
+        settingThreads(settings).cint,
         clampInt(settingInt(settings, "tileRowsLog2", 0), 0, 6).cint,
         clampInt(settingInt(settings, "tileColsLog2", 0), 0, 6).cint,
         (if settingBool(settings, "autoTiling", false): 1 else: 0).cint
@@ -116,6 +122,9 @@ proc decodeAvif*(data: openArray[uint8]): RawImage =
       let format = if rgb.depth > 8: rgba16 else: rgba8
       result = initRawImage(rgb.width.int, rgb.height.int, format)
       result.alphaMode = if avifImageIsOpaque(imagePtr) != 0: alphaNone else: alphaStraight
+
+      result.iccProfile = avifIccProfile(imagePtr)
+      result.orientation = ImageOrientation(pixerver2AvifOrientation(imagePtr))
 
       rgb.format = AVIF_RGB_FORMAT_RGBA
       rgb.depth = pixelDepth(format).uint32

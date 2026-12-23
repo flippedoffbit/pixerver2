@@ -62,6 +62,16 @@ proc newContext*(req: Request): Context =
 # ---------------------------------------------------------------------------
 # Middleware chain
 
+proc loadBody*(ctx: Context): Future[bool] {.async, gcsafe.} =
+  ## Reads the body if it has not been read yet. Middlewares run before
+  ## that, so one that needs `ctx.req.body` calls this first and returns
+  ## when it yields false.
+  if ctx.bodyReader == nil:
+    return true
+  let reader = ctx.bodyReader
+  ctx.bodyReader = nil
+  return await reader(ctx)
+
 proc next*(ctx: Context) {.async, gcsafe.} =
   let idx = ctx.chainIdx
   inc ctx.chainIdx
@@ -69,7 +79,8 @@ proc next*(ctx: Context) {.async, gcsafe.} =
   if idx < ctx.chain.len:
     await ctx.chain[idx](ctx)
   elif ctx.finalHandler != nil and not ctx.responded:
-    await ctx.finalHandler(ctx)
+    if await ctx.loadBody():
+      await ctx.finalHandler(ctx)
 
 # ---------------------------------------------------------------------------
 # Typed context value store
@@ -177,7 +188,12 @@ proc send*(
     return
 
   ctx.responded = true
-  await ctx.req.respond(status, body, headers)
+  var sent = headers
+  if ctx.bodyReader != nil:
+    # Answering without reading the body: the connection cannot be reused.
+    if sent == nil: sent = newHttpHeaders()
+    sent["Connection"] = "close"
+  await ctx.req.respond(status, body, sent)
 
 template makeResponder(name, mime: untyped) =
   proc name*(ctx: Context; body: string; status: HttpCode = Http200) {.async.} =
