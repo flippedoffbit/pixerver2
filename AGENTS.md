@@ -35,6 +35,10 @@ Use the project-local commands where possible:
   link them
 - `make release` for an optimized local binary, `make static` for a fully static
   Linux (musl) binary, `make image` to build the scratch container image
+- `HEIC=0` on any make target leaves out libheif/libde265 (Nim define
+  `pixerverNoHeic`); the container image is built that way by default
+- `make notices` regenerates `THIRD_PARTY_NOTICES.txt`; run it after adding or
+  updating anything in `vendor/`
 - `config.nims` enables HTTPS by statically linking the vendored OpenSSL
 
 The `vendor/` and `build/` directories can be large or generated. Avoid editing

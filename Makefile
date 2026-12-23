@@ -8,23 +8,30 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl sqlite clean-codecs release static image
+.PHONY: codecs webp avif jxl heif jpeg zlib png openssl libssh2 curl sqlite clean-codecs release static image notices
 
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 # cmake --build is serial unless told otherwise.
 export CMAKE_BUILD_PARALLEL_LEVEL ?= $(JOBS)
 
+# HEIC input uses libheif and libde265 (LGPL, and HEVC is patented in some
+# countries). HEIC=0 leaves both out; the container image does so by default.
+HEIC ?= 1
+WITH_HEIC := $(filter 1 yes on true,$(HEIC))
+
 NIM ?= nim
+NIM_LICENSE ?= $(dir $(shell command -v $(NIM)))../copying.txt
 DOCKER ?= docker
 IMAGE ?= pixerver2:latest
 VERSION := $(shell sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
-NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERSION)
+NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERSION) \
+	$(if $(WITH_HEIC),,-d:pixerverNoHeic)
 # Fully static Linux binary (musl). An 8 MiB default thread stack: musl's
 # 128 KiB default is too small for codec threads started by the libraries.
 NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
 	--passL:-Wl,-z,stack-size=8388608
 
-codecs: webp avif jxl heif jpeg png openssl curl sqlite
+codecs: webp avif jxl $(if $(WITH_HEIC),heif) jpeg png openssl curl sqlite
 	@echo "All codec static builds completed."
 
 webp:
@@ -301,7 +308,13 @@ static:
 	$(NIM) c $(NIMFLAGS_STATIC) -o:build/pixerver2 src/pixerver2.nim
 
 image:
-	$(DOCKER) build -t "$(IMAGE)" .
+	$(DOCKER) build $(if $(filter-out file,$(origin HEIC)),--build-arg HEIC=$(HEIC)) -t "$(IMAGE)" .
+
+# Regenerate after changing anything in vendor/.
+notices:
+	mkdir -p "$(ROOT)/build"
+	NIM_LICENSE="$(NIM_LICENSE)" sh scripts/third-party-notices.sh > "$(ROOT)/build/notices.tmp"
+	mv "$(ROOT)/build/notices.tmp" "$(ROOT)/THIRD_PARTY_NOTICES.txt"
 
 clean-codecs:
 	rm -rf "$(BUILD)"

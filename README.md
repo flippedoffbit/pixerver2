@@ -11,7 +11,7 @@ from vendored sources in `vendor/`. The container image is `FROM scratch`.
 
 | | |
 |---|---|
-| Input | JPEG, PNG, WebP, AVIF, JPEG XL, HEIF/HEIC (detected by content) |
+| Input | JPEG, PNG, WebP, AVIF, JPEG XL, and HEIF/HEIC [if built in](#license) (detected by content) |
 | Output | JPEG, PNG, WebP, AVIF, JPEG XL |
 | Storage | local directory, HTTP endpoint, S3 and S3-compatible APIs, GCS, Azure Blob, FTP/FTPS, SFTP |
 | Transformers | crop, rotate, watermark |
@@ -24,7 +24,8 @@ make codecs          # build the vendored static libraries once (build/vendor)
 nimble test
 make release         # ./pixerver2, optimized
 make static          # fully static Linux (musl) binary
-make image           # scratch container image (docker build)
+make image           # scratch container image (docker build), without HEIC input
+make image HEIC=1    # the same with HEIC input
 
 PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 ```
@@ -34,7 +35,7 @@ PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24) ./pixerver2
 The same binary converts files directly, without a server or any setup:
 
 ```sh
-pixerver2 convert photo.heic photo.avif photo.webp --width 1600 --quality 70
+pixerver2 convert photo.jpg photo.avif photo.webp --width 1600 --quality 70
 pixerver2 convert in.jpg thumb.jpg --width 200 --height 200 --fit cover
 pixerver2 convert in.png out.jxl --set lossless=true
 cat in.jpg | pixerver2 convert - - --format webp > out.webp
@@ -277,3 +278,20 @@ On a shared machine, limit the image build's parallel compiles with
     `crypto`.
 - `examples/demo.nim`: router and middleware usage.
 - `tests/`: unit tests plus end-to-end tests against local fake servers.
+
+## License
+
+pixerver2 is under the [MIT license](LICENSE). Its binaries are statically
+linked with other projects' libraries; their licenses are in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which the container image
+carries under `/licenses`. Include both files when you pass on a binary.
+
+HEIC input is optional, because it adds two kinds of conditions:
+
+- libheif and libde265 are under the LGPL. If you distribute a binary with
+  them, recipients must be able to relink it with their own versions.
+- HEVC, the compression inside HEIC, is covered by patents in some countries.
+
+Local builds (`make codecs`, `make release`, `make static`) include HEIC;
+add `HEIC=0` to each to leave it out. The container image leaves it out unless
+built with `HEIC=1`. Without it, HEIC uploads fail with a clear message.

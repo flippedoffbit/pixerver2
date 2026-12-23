@@ -10,6 +10,10 @@
 #   docker build -t pixerver2 .
 #   docker run -p 8080:8080 -e PIXERVER_ADMIN_TOKEN=... -v pixerver-data:/data pixerver2
 #
+# HEIC input is left out by default, which keeps the LGPL libraries libheif and
+# libde265 out of the image; add --build-arg HEIC=1 to include it. License
+# texts are in /licenses.
+#
 # Check out submodules first: git submodule update --init --recursive
 
 ARG ALPINE_VERSION=3.21
@@ -36,13 +40,15 @@ COPY Makefile ./
 COPY vendor ./vendor
 # Limit parallel compiles on shared or small machines with --build-arg JOBS=4.
 ARG JOBS=
-RUN make codecs BUILD_TYPE=Release ${JOBS:+JOBS=$JOBS}
+ARG HEIC=0
+RUN make codecs BUILD_TYPE=Release HEIC=$HEIC ${JOBS:+JOBS=$JOBS}
 
 # ---------------------------------------------------------------- binary
 FROM codecs AS build
+ARG HEIC=0
 COPY pixerver2.nimble config.nims ./
 COPY src ./src
-RUN make static \
+RUN make static HEIC=$HEIC \
  && if readelf -d build/pixerver2 | grep -q NEEDED; then \
       echo "build/pixerver2 is not fully static" >&2; exit 1; fi \
  && ./build/pixerver2 version \
@@ -53,9 +59,11 @@ RUN make static \
 
 # ---------------------------------------------------------------- runtime
 FROM scratch
+LABEL org.opencontainers.image.source="https://github.com/flippedoffbit/pixerver2"
 COPY --from=build --chown=65532:65532 /out/data /data
 COPY --from=build /out/pixerver2 /pixerver2
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY LICENSE THIRD_PARTY_NOTICES.txt /licenses/
 USER 65532:65532
 ENV PIXERVER_HOST=0.0.0.0 \
     PIXERVER_PORT=8080 \

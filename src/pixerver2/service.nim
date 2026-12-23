@@ -35,6 +35,7 @@ const Version* = NimblePkgVersion
 
 import pixerver2/api
 import pixerver2/cli
+from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
 import pixerver2/server
 import pixerver2/statedb
@@ -149,5 +150,6 @@ proc runService*() =
   # Leave room for multipart framing and the JSON spec on top of the file.
   let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024)
   mountApi(s, app)
-  echo "pixerver2: ", workers, " workers, data in ", dataDir
+  echo "pixerver2: ", workers, " workers, data in ", dataDir,
+    (if HeicSupported: "" else: ", built without HEIC input")
   waitFor s.start()
