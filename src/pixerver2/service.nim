@@ -8,8 +8,18 @@
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
 ##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##
+## Subcommands (for minimal container images that have no shell or curl):
+##
+##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
+##   pixerver2 version       print the version
 
-import std/[asyncdispatch, cpuinfo, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, httpclient, os, strutils, times]
+when defined(posix):
+  import std/posix
+
+const NimblePkgVersion {.strdefine.} = "dev"
+const Version* = NimblePkgVersion
 
 import pixerver2/api
 import pixerver2/jobs
@@ -24,7 +34,38 @@ proc envInt(name: string; default: int): int =
   except ValueError:
     quit("invalid integer in " & name & ": " & raw, 2)
 
+proc healthcheck(): int =
+  let port = envInt("PIXERVER_PORT", 8080)
+  let client = newHttpClient(timeout = 2000)
+  try:
+    if client.get("http://127.0.0.1:" & $port & "/health").code == Http200: 0 else: 1
+  except CatchableError:
+    1
+  finally:
+    client.close()
+
+when defined(posix):
+  proc onTerminate(sig: cint) {.noconv.} =
+    # As PID 1 in a container, signals without a handler are ignored, so
+    # `docker stop` would wait for its timeout and then SIGKILL. Jobs and
+    # tenants live in memory only, so there is nothing to flush.
+    exitnow(0)
+
 proc runService*() =
+  if paramCount() >= 1:
+    case paramStr(1)
+    of "healthcheck":
+      quit(healthcheck())
+    of "version", "--version":
+      echo "pixerver2 ", Version
+      quit(0)
+    else:
+      quit("unknown command: " & paramStr(1) & " (expected healthcheck or version)", 2)
+
+  when defined(posix):
+    discard signal(SIGTERM, onTerminate)
+    discard signal(SIGINT, onTerminate)
+
   let host = getEnv("PIXERVER_HOST", "0.0.0.0")
   let port = envInt("PIXERVER_PORT", 8080)
   let dataDir = absolutePath(getEnv("PIXERVER_DATA_DIR", "data"))

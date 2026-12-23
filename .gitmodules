@@ -22,3 +22,9 @@
 [submodule "vendor/zlib"]
 	path = vendor/zlib
 	url = https://github.com/madler/zlib
+[submodule "vendor/aom"]
+	path = vendor/aom
+	url = https://aomedia.googlesource.com/aom
+[submodule "vendor/libyuv"]
+	path = vendor/libyuv
+	url = https://chromium.googlesource.com/libyuv/libyuv

@@ -8,7 +8,17 @@ ROOT := $(CURDIR)
 VENDOR := $(ROOT)/vendor
 BUILD := $(ROOT)/build/vendor
 
-.PHONY: codecs webp avif jxl heif jpeg zlib png clean-codecs
+.PHONY: codecs webp avif jxl heif jpeg zlib png clean-codecs release static image
+
+NIM ?= nim
+DOCKER ?= docker
+IMAGE ?= pixerver2:latest
+VERSION := $(shell sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
+NIMFLAGS_RELEASE := -d:release --opt:speed --path:src -d:NimblePkgVersion=$(VERSION)
+# Fully static Linux binary (musl). An 8 MiB default thread stack: musl's
+# 128 KiB default is too small for codec threads started by the libraries.
+NIMFLAGS_STATIC := $(NIMFLAGS_RELEASE) --passL:-static --passL:-s \
+	--passL:-Wl,-z,stack-size=8388608
 
 codecs: webp avif jxl heif jpeg png
 	@echo "All codec static builds completed."
@@ -38,7 +48,10 @@ avif:
 		-DAVIF_BUILD_TESTS=OFF \
 		-DAVIF_BUILD_EXAMPLES=OFF \
 		-DAVIF_LIBYUV=LOCAL \
-		-DAVIF_CODEC_AOM=LOCAL
+		-DAVIF_CODEC_AOM=LOCAL \
+		-DFETCHCONTENT_SOURCE_DIR_LIBAOM="$(VENDOR)/aom" \
+		-DFETCHCONTENT_SOURCE_DIR_LIBYUV="$(VENDOR)/libyuv" \
+		-DFETCHCONTENT_FULLY_DISCONNECTED=ON
 	$(CMAKE) --build "$(BUILD)/libavif" --config "$(BUILD_TYPE)"
 
 jxl:
@@ -65,6 +78,7 @@ heif:
 	$(CMAKE) -S "$(VENDOR)/libde265" -B "$(BUILD)/libde265" \
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_INSTALL_PREFIX="$(BUILD)/heif-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
 		-DBUILD_SHARED_LIBS=OFF \
 		-DENABLE_SDL=OFF \
 		-DENABLE_DECODER=ON \
@@ -78,6 +92,7 @@ heif:
 	$(CMAKE) -S "$(VENDOR)/libheif" -B "$(BUILD)/libheif" \
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_INSTALL_PREFIX="$(BUILD)/heif-prefix" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
 		-DCMAKE_PREFIX_PATH="$(BUILD)/heif-prefix" \
 		-DBUILD_SHARED_LIBS=OFF \
 		-DENABLE_PLUGIN_LOADING=OFF \
@@ -162,6 +177,15 @@ png: zlib
 		-DPNG_TOOLS=OFF
 	$(CMAKE) --build "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
 	$(CMAKE) --install "$(BUILD)/libpng" --config "$(BUILD_TYPE)"
+
+release:
+	$(NIM) c $(NIMFLAGS_RELEASE) -o:build/pixerver2 src/pixerver2.nim
+
+static:
+	$(NIM) c $(NIMFLAGS_STATIC) -o:build/pixerver2 src/pixerver2.nim
+
+image:
+	$(DOCKER) build -t "$(IMAGE)" .
 
 clean-codecs:
 	rm -rf "$(BUILD)"
