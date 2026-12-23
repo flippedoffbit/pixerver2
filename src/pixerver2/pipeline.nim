@@ -223,11 +223,11 @@ proc finish(report: var JobReport; started: MonoTime) =
     else: outcomePartial
   report.processingMs = int((getMonoTime() - started).inMilliseconds)
 
-proc processJob*(plan: JobPlan; data: string): JobReport =
+proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
   ## Runs every output in `plan`. Failures are recorded per destination; only
   ## a source that cannot be decoded fails the whole job.
   let started = getMonoTime()
-  let codec = detectSource(plan, data.toOpenArrayByte(0, data.high))
+  let codec = detectSource(plan, data)
   if codec.isNone:
     result.error = "unrecognized image format"
     finish(result, started)
@@ -235,7 +235,7 @@ proc processJob*(plan: JobPlan; data: string): JobReport =
 
   var image: RawImage
   try:
-    image = decodeWith(codec.get, data.toOpenArrayByte(0, data.high))
+    image = decodeWith(codec.get, data)
   except CatchableError as e:
     result.error = "could not decode " & codecName(codec.get) & " input: " & e.msg
     finish(result, started)
@@ -249,7 +249,7 @@ proc processJob*(plan: JobPlan; data: string): JobReport =
   if plan.keepOriginal:
     let key = plan.jobId & "/original." & extensionFor(codec.get)
     for backend in plan.originalBackends:
-      result.original.add writeTo(plan, backend, key, data.toOpenArrayByte(0, data.high),
+      result.original.add writeTo(plan, backend, key, data,
                                   result.source.mime)
 
   for output in plan.outputs:

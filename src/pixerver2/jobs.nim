@@ -46,7 +46,8 @@ type
 
   WorkItem = object
     plan: JobPlan
-    data: string
+    data: pointer ## allocShared buffer owned by the worker once sent
+    len: int
 
   WorkEventKind = enum
     eventStarted
@@ -83,9 +84,16 @@ proc workerLoop() {.thread.} =
     workEvents.send(WorkEvent(kind: eventStarted, jobId: item.plan.jobId))
     var report: JobReport
     try:
-      report = processJob(item.plan, item.data)
+      if item.len > 0:
+        report = processJob(item.plan,
+          toOpenArray(cast[ptr UncheckedArray[uint8]](item.data), 0, item.len - 1))
+      else:
+        report = processJob(item.plan, newSeq[uint8]())
     except CatchableError as e:
       report = JobReport(outcome: outcomeFailed, error: "internal error: " & e.msg)
+    finally:
+      if item.data != nil:
+        deallocShared(item.data)
     workEvents.send(WorkEvent(kind: eventFinished, jobId: item.plan.jobId, report: report))
 
 # ---------------------------------------------------------------------------
@@ -266,9 +274,15 @@ proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
     raise newException(QueueFullError, "too many jobs are queued; retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      createdAt: getTime(), callback: callback)
+  # One copy into shared memory; the channel then only carries the pointer
+  # (sending the string itself would copy it twice more).
+  var buffer: pointer = nil
+  if data.len > 0:
+    buffer = allocShared(data.len)
+    copyMem(buffer, unsafeAddr data[0], data.len)
   m.jobs[result.id] = result
   inc m.pending
-  workQueue.send(WorkItem(plan: plan, data: data))
+  workQueue.send(WorkItem(plan: plan, data: buffer, len: data.len))
 
 proc find*(m: JobManager; tenantId, jobId: string): JobRecord =
   ## Returns the job only when it belongs to `tenantId`.

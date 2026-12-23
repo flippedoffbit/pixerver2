@@ -125,6 +125,16 @@ suite "multipart parser":
     check fields.len == 0
     check files.len  == 0
 
+  test "binary content with embedded blank lines survives intact":
+    let data = "\x00\x01\r\n\r\n--not-the-boundary\r\nabc\r\n"
+    let body = "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n" &
+               "Content-Type: application/octet-stream\r\n\r\n" & data & "\r\n" &
+               "--XyZ\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--XyZ--\r\n"
+    let (fields, files) = parseMultipart(body, "multipart/form-data; boundary=XyZ")
+    check files["file"][0].data == data
+    check files["file"][0].size == data.len
+    check fields["note"] == @["hi"]
+
   test "missing boundary returns empty tables":
     let (fields, files) = parseMultipart("anything", "text/plain")
     check fields.len == 0
