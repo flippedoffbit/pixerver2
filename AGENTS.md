@@ -74,6 +74,7 @@ rather than `nim c -r`, which can miss a newly added format.
 - Service behavior: `tests/test_service.nim` (in-process) and
   `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.
+- `.github/workflows/test.yml` runs everything on Linux for each pull request.
 - Run the closest suite first, then everything. Report failures as they are.
 
 ## Repository hygiene
