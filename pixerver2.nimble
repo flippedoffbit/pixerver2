@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.1.2"
+version       = "0.1.3"
 author        = "flippedpffbit"
 description   = "Image conversion service and command line converter with pluggable formats"
 license       = "MIT"

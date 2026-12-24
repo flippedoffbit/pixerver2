@@ -280,7 +280,7 @@ You, with the admin token:
 curl -s $API/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 # {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
 curl -s $API/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-# {"version":"0.1.2","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
+# {"version":"0.1.3","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
 ```
 
 To stop a client's uploads without deleting it, suspend it. Its users then get 403,
