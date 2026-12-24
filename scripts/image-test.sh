@@ -37,7 +37,6 @@ fi
 new_token() { python3 -I -c 'import secrets; print(secrets.token_hex(24))'; }
 RUN_ID=$(python3 -I -c 'import secrets; print(secrets.token_hex(6))') || exit 2
 ADMIN_TOKEN=$(new_token) || exit 2
-TENANT_TOKEN=$(new_token) || exit 2
 [ "${#RUN_ID}" -eq 12 ] || { echo "could not generate a run id" >&2; exit 2; }
 
 CONTAINER="pixerver-test-svc-$RUN_ID"
@@ -192,7 +191,7 @@ def files(path, root):
     problems, count, total = [], 0, 0
     for o in d["outputs"]:
         key = o["destinations"][0]["key"]
-        if not re.fullmatch(r"[0-9a-z]{26}/[a-z]+/[a-z]+\.[a-z]+", key):
+        if not re.fullmatch(r"upload-[0-9]+/[a-z]+/[a-z]+\.[a-z]+", key):
             problems.append("unexpected key %r" % key)
             continue
         try:
@@ -216,6 +215,26 @@ def files(path, root):
     print("%d files, %d bytes, magic bytes and sizes match" % (count, total))
 
 
+def bearer(path, key, out):
+    with open(out, "w") as f:
+        f.write("Authorization: Bearer %s\n" % load(path)[key])
+
+
+def token(answer, upload_id, request, tenant, out):
+    """Signs an upload token as a tenant's backend would: the claims are the
+    request plus the name and the expiry of one upload."""
+    import base64, hashlib, hmac, time
+
+    def part(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    claims = dict(load(request), jti=upload_id, exp=int(time.time()) + 600)
+    signed = part(b'{"alg":"HS256","typ":"JWT"}') + "." + part(json.dumps(claims).encode())
+    mac = hmac.new(load(answer)["secret"].encode(), signed.encode(), hashlib.sha256).digest()
+    with open(out, "w") as f:
+        f.write("Authorization: Bearer %s.%s\nX-Pixerver-Tenant: %s\n" % (signed, part(mac), tenant))
+
+
 def desterror(path):
     d = load(path)
     if d.get("error"):
@@ -231,7 +250,7 @@ try:
         png(int(args[0]), int(args[1]), args[2])
     else:
         {"get": get, "watermark": watermark, "job": job, "files": files,
-         "desterror": desterror}[cmd](*args)
+         "desterror": desterror, "bearer": bearer, "token": token}[cmd](*args)
 except (KeyError, IndexError, TypeError, ValueError, OSError) as e:
     sys.exit("%s: %s: %s" % (cmd, type(e).__name__, e))
 PY
@@ -241,11 +260,11 @@ helper() { python3 -I "$WORK/helper.py" "$@"; }
 # HTTP helpers. Tokens go through 0600 files, never through argv.
 
 printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" > "$WORK/admin.hdr"
-printf 'Authorization: Bearer %s\n' "$TENANT_TOKEN" > "$WORK/tenant.hdr"
 BASE=""
 CODE=""
 
-# api admin|tenant METHOD PATH OUTFILE [curl args...]; sets CODE (000: no answer)
+# api admin|tenant|upload METHOD PATH OUTFILE [curl args...]; sets CODE (000: no
+# answer). tenant.hdr and upload.hdr are written once the service issued them.
 api() {
   local who=$1 method=$2 path=$3 out=$4
   shift 4
@@ -277,11 +296,18 @@ wait_healthy() {
   return 1
 }
 
-# submit IMAGE SPEC; sets JOB_ID, or REASON on failure
+# submit IMAGE SPEC; signs an upload token for the request and uploads with it.
+# Sets JOB_ID and UPLOAD_ID, or REASON on failure
+UPLOADS=0
 submit() {
   JOB_ID=""
-  api tenant POST /v1/jobs "$WORK/submit.json" \
-    -F "file=@$1;type=image/png" -F "request=@$2;type=application/json"
+  UPLOADS=$((UPLOADS + 1))
+  UPLOAD_ID="upload-$UPLOADS"
+  if ! helper token "$WORK/secret.json" "$UPLOAD_ID" "$2" "$TENANT" "$WORK/upload.hdr"; then
+    REASON="could not sign an upload token"
+    return 1
+  fi
+  api upload POST /v1/jobs "$WORK/submit.json" -F "file=@$1;type=image/png"
   if [ "$CODE" != 202 ]; then
     REASON="submit returned HTTP $CODE: $(head -c 300 "$WORK/submit.json")"
     return 1
@@ -357,13 +383,14 @@ docker volume create "$VOLUME" >/dev/null || { fail "setup" "volume create faile
 
 # "-e NAME" without a value takes it from this environment, not from argv.
 # Two workers match --cpus 2; the default would be the host's CPU count.
+# Without retries a refused write ends the job at once instead of in minutes.
 export PIXERVER_ADMIN_TOKEN=$ADMIN_TOKEN
 TRIED_CONTAINER=1
 if ! docker run -d --pull never --name "$CONTAINER" \
     --memory 1g --memory-swap 1g --cpus 2 --pids-limit 256 \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --network "$NETWORK" -p 127.0.0.1::8080 -v "$VOLUME:/data" \
-    -e PIXERVER_ADMIN_TOKEN -e PIXERVER_WORKERS=2 \
+    -e PIXERVER_ADMIN_TOKEN -e PIXERVER_WORKERS=2 -e PIXERVER_JOB_RETRY_MIN=off \
     "$IMAGE" >/dev/null; then
   fail "2 start" "docker run failed"
   finish
@@ -392,12 +419,20 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Admin API
 
-printf '{"token": "%s"}' "$TENANT_TOKEN" > "$WORK/tenant.json"
-api admin PUT "/admin/v1/tenants/$TENANT" "$WORK/out.json" --data-binary "@$WORK/tenant.json"
-if [ "$CODE" = 201 ]; then
-  pass "3 tenant" "created"
+api admin PUT "/admin/v1/tenants/$TENANT" "$WORK/tenant.json"
+if [ "$CODE" = 201 ] && helper bearer "$WORK/tenant.json" token "$WORK/tenant.hdr"; then
+  pass "3 tenant" "created, with a tenant token"
 else
-  fail "3 tenant" "HTTP $CODE: $(head -c 300 "$WORK/out.json")"
+  fail "3 tenant" "HTTP $CODE"
+  finish
+fi
+
+# The tenant sets itself up with that token: a signing secret for upload tokens.
+api tenant PUT /v1/secrets/main "$WORK/secret.json"
+if [ "$CODE" = 201 ] && [[ "$(helper get "$WORK/secret.json" secret 2>/dev/null)" == pxs_* ]]; then
+  pass "3 secret" "signing secret issued"
+else
+  fail "3 secret" "HTTP $CODE"
   finish
 fi
 
@@ -434,8 +469,10 @@ cat > "$WORK/request.json" <<'EOF'
   {"type": "png", "name": "png", "resolutions": ["small", "large"], "destinationBackends": ["directory"]}]}
 EOF
 MAIN_JOB=""
+MAIN_UPLOAD=""
 if submit "$WORK/photo.png" "$WORK/request.json" && settle "$JOB_ID" "$WORK/status.json"; then
   MAIN_JOB=$JOB_ID
+  MAIN_UPLOAD=$UPLOAD_ID
   if out=$(helper job "$WORK/status.json" 2>&1); then
     pass "4 job" "$out"
   else
@@ -445,6 +482,18 @@ else
   fail "4 job" "$REASON"
 fi
 
+# An upload token works once, and afterwards still reads its own job.
+if [ -n "$MAIN_JOB" ]; then
+  api upload POST /v1/jobs "$WORK/out.json" -F "file=@$WORK/tiny.png;type=image/png"
+  again=$CODE
+  api upload GET "/v1/jobs/$MAIN_UPLOAD" "$WORK/out.json"
+  if [ "$again" = 409 ] && [ "$CODE" = 200 ]; then
+    pass "4 upload token" "a second upload is refused (409), its own job is readable"
+  else
+    fail "4 upload token" "second upload: HTTP $again (expected 409), own job: HTTP $CODE"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # 5. Output files
 
@@ -452,7 +501,7 @@ if [ -z "$MAIN_JOB" ]; then
   fail "5 files" "not checked, the job did not finish"
 else
   mkdir "$WORK/outputs"
-  if ! out=$(docker cp "$CONTAINER:/data/tenants/$TENANT/out/$MAIN_JOB" "$WORK/outputs/" 2>&1); then
+  if ! out=$(docker cp "$CONTAINER:/data/tenants/$TENANT/out/$MAIN_UPLOAD" "$WORK/outputs/" 2>&1); then
     fail "5 files" "docker cp failed: $out"
   elif out=$(helper files "$WORK/status.json" "$WORK/outputs" 2>&1); then
     pass "5 files" "$out"

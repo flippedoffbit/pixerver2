@@ -105,7 +105,10 @@ proc startStoreServer*(port: int): (AsyncHttpServer, StoreLog) =
     log.requests.add StoredRequest(meth: $req.reqMethod, path: req.url.path,
                                    query: req.url.query, headers: headers,
                                    body: req.body)
-    await req.respond(Http200, "")
+    if "/archived/" in req.url.path: # as Azure answers for an archived blob
+      await req.respond(Http409, "<Error><Code>BlobArchived</Code></Error>")
+    else:
+      await req.respond(Http200, "")
   asyncCheck srv.serve(Port(port), cb, "127.0.0.1")
   (srv, log)
 

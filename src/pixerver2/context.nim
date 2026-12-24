@@ -189,6 +189,10 @@ proc send*(
 
   ctx.responded = true
   var sent = headers
+  if ctx.responseHeaders != nil:
+    if sent == nil: sent = newHttpHeaders()
+    for name, value in ctx.responseHeaders.pairs:
+      sent[name] = value
   if ctx.bodyReader != nil:
     # Answering without reading the body: the connection cannot be reused.
     if sent == nil: sent = newHttpHeaders()

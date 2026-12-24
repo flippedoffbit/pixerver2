@@ -3,12 +3,15 @@
 ## Life of a request
 
 1. **`server`** reads the request head, with limits on size and time.
-2. **`api`** checks the tenant's token before any of the body is read, then
-   takes the upload and the JSON request.
+2. **`api`** checks the upload token before any of the body is read:
+   **`uploadtoken`** reads it, and its signature has to match a signing secret of
+   the tenant that the request names (**`tenants`**). It must not have expired or
+   been used. Then the upload is taken. The request is the rest of the token.
 3. **`spec`** turns the request into a plan and rejects mistakes with 400:
-   unknown formats, backends, resolutions and keys.
+   unknown formats, backends, resolutions and keys. The token is then still unused.
 4. **`jobs`** saves the request in the database and the upload beside it, queues
-   the plan for a worker thread and answers 202.
+   the plan for a worker thread and answers 202. Splitting the form and writing the
+   upload happen on two upload threads, so a big upload holds up nobody else.
 5. **`pipeline`** decodes once, turns the image upright, and for every output
    crops and rotates, resizes, draws watermarks and encodes.
 6. **`storage`** hands each file to its backends. A failed write affects only
@@ -22,7 +25,7 @@
 | Path | |
 |---|---|
 | `src/pixerver2/server`, `router`, `context`, `multipart` | HTTP layer |
-| `src/pixerver2/service`, `api`, `tenants`, `spec`, `jobs`, `statedb` | the service |
+| `src/pixerver2/service`, `api`, `tenants`, `uploadtoken`, `spec`, `jobs`, `statedb` | the service |
 | `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |
 | `src/pixerver2/imagecodecs` | the format registry |
 | `src/pixerver2/imagecodecs/` | built-in formats, one file each, ending in a `CodecDef` |
@@ -50,23 +53,28 @@ the table can be used from every worker thread without locks.
 The HTTP server, router and upload handling work without the image service.
 
 - `examples/demo.nim`: routes, middleware, forms and JSON.
-- `examples/tokenserver.nim`: issues short-lived signed tokens over HTTP on a
-  Unix socket. There is no port; only programs of the same user can connect.
+- `examples/tokenserver.nim`: what a tenant's backend does. It issues upload
+  tokens over HTTP on a Unix socket: a base token, which is the request, plus the
+  name and the expiry of one upload, signed. There is no port; only programs of
+  the same user can connect.
 - `examples/csvcheck.nim` (experimental): checks uploaded CSV files and lists the
   problems by line. It can require a token from the token server.
 
 ```sh
-export TOKEN_SECRET=$(openssl rand -hex 32)
+export TOKEN_SECRET=$(openssl rand -hex 32)   # for pixerver2: a signing secret of the tenant
+export BASE_TOKEN=basetoken.json              # the request that every token carries
 nim c -r examples/tokenserver.nim     # in one terminal
 nim c -r examples/csvcheck.nim        # in another, with the same TOKEN_SECRET
 
-curl --unix-socket token.sock http://local/tokens -d '{"subject": "alice", "minutes": 10}'
+curl --unix-socket token.sock http://local/tokens -d '{"id": "avatar-42", "minutes": 10}'
 curl -H "Authorization: Bearer $TOKEN" -F file=@people.csv \
   'http://127.0.0.1:8090/check?require=email'
 ```
 
-The image service does not accept these tokens; its tenants have fixed ones, set
-through the [admin API](configuration.md#tenants-and-keys).
+The image service accepts these tokens when `TOKEN_SECRET` is one of the tenant's
+[signing secrets](configuration.md#tenants) and the keys that the base token names
+exist. `basetoken.json` is the owner's sketch of a request; its key names are
+placeholders.
 
 ## Tests
 
@@ -99,6 +107,9 @@ through the [admin API](configuration.md#tenants-and-keys).
   - SIGKILL with eight unfinished jobs, which all finish after a restart;
   - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
   - `pixerver2 convert`.
+
+`scripts/dev.sh test` runs the suites on a Linux machine over SSH, from your own
+working tree. `scripts/dev.sh help` explains the setup.
 
 `scripts/image-test.sh IMAGE` tests a built container image on any Linux host
 with Docker: a locked-down run, conversions, outbound HTTPS, the

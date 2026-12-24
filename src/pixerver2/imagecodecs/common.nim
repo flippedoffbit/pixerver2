@@ -87,12 +87,15 @@ const MaxDecodePixels* {.intdefine: "pixerverMaxDecodePixels".} = 268_435_456
   ## Upper bound on width * height accepted by decoders (default 16384^2),
   ## so a small malicious file cannot request a huge pixel buffer.
 
+var decodePixelLimit* = MaxDecodePixels
+  ## The limit in use; the service lowers it. Set before any thread starts.
+
 proc checkDecodeDimensions*(width, height: int; codec: string) =
   if width <= 0 or height <= 0:
     raise newException(CodecError, codec & " image has invalid dimensions")
-  if width > MaxDecodePixels div height:
+  if width > decodePixelLimit div height:
     raise newException(CodecError, codec & " image exceeds the decode pixel limit (" &
-      $width & "x" & $height & ")")
+      $width & "x" & $height & ", at most " & $(decodePixelLimit div 1_000_000) & " megapixels)")
 
 proc clampInt*(value, low, high: int): int =
   max(low, min(value, high))

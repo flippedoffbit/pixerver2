@@ -21,7 +21,7 @@ import context
 export router, types, context
 
 const
-  MaxLine = 8 * 1024
+  MaxLine = 16 * 1024 ## an upload token travels in one header
   MaxHeaders = 100
   SliceBytes = 64 * 1024
   LingerMs = 2_000

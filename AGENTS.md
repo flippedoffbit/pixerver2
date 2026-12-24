@@ -4,15 +4,28 @@ Guidance for coding agents and people working in this repository.
 
 ## What this is
 
-`pixerver2` is a multi-tenant image conversion service and command line
-converter in Nim, shipped as one static binary. Its main promise is that
-anyone can add a codec or file type as a folder in `extensions/`.
+`pixerver2` is an open source image upload pipeline that small developers host
+themselves, and a command line converter, in Nim, shipped as one static binary.
+Its main promise is that anyone can add a codec or file type as a folder in
+`extensions/`.
 
 Read next, depending on the task:
 
 - a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
 - how the parts fit together: `docs/architecture.md`
 - the build: `docs/building.md`
+- what a job request is meant to be: `basetoken.json`, the owner's own example of
+  a base token. The request is a signed contract: a tenant's backend adds the
+  name and expiry of one upload and signs it (`uploadtoken.nim`), and the tenant's
+  user uploads with that, directly. It shows the intent: named storage, sizes and edits, settings and secrets only by
+  key name, the original kept in private storage, and a callback. Sizes and
+  destinations are chosen per output on purpose: every format and size can go to
+  the storage that suits it, such as the original to cold archive storage and
+  thumbnails straight to the CDN's bucket. Don't merge them into one shared list.
+  The service only writes: it never serves or reads back stored files, so don't
+  add downloads, resizing by URL or reprocessing of stored originals. New request
+  features should fit it. Its key names are placeholders. Don't delete or
+  "clean up" this file.
 
 ## Commands
 
@@ -29,6 +42,11 @@ Read next, depending on the task:
 
 The first library build takes minutes; let it finish. Use `./build.sh test`
 rather than `nim c -r`, which can miss a newly added format.
+
+When `git config pixerver.devhost` names a machine, build and test there with
+`scripts/dev.sh test [SUITE]`. It copies the working tree over SSH and runs in a
+container without network access and with limits, because that machine is shared:
+don't run builds or tests on it any other way. macOS-only work still runs locally.
 
 ## Task: add a format
 
@@ -50,6 +68,22 @@ rather than `nim c -r`, which can miss a newly added format.
 9. Say in the format's module comment what it cannot store, such as color
    profiles or transparency.
 
+## Who may do what
+
+Three credentials, each for one purpose. Don't merge them, let one stand in for
+another, or add a fourth:
+
+- the admin token: the operator onboards tenants and issues their tenant tokens;
+- a tenant token: the tenant's backend sets its signing secrets, limits and keys,
+  and reads all of its jobs. Only its SHA-256 is stored;
+- an upload token: signed by the tenant's backend, for one upload by its user.
+  Its `jti` is the tenant's own name for the upload: usable once, the start of the
+  stored files' names, and what the tenant polls by. It is the only way to upload,
+  and it reads only its own job.
+
+The file goes from the user straight to the service; only the signing happens on
+the tenant's backend.
+
 ## Rules for the code
 
 - Nim 2.2.10 or newer. Handlers and middleware are
@@ -64,6 +98,13 @@ rather than `nim c -r`, which can miss a newly added format.
   dependency on a system library: the container image is empty.
 - `build.sh` and the recipes are POSIX sh. They run in dash, in BusyBox and in
   the macOS shell.
+- The server thread only reads requests, answers and keeps the job table. Anything
+  that takes time with size (converting, splitting forms, writing uploads, sending
+  files or callbacks) runs on the worker, upload or callback threads in `jobs.nim`.
+- Settings of a backend or format use the names, structure and values of its own
+  official documentation: `storageClass` for S3, `accessTier` for Azure. Don't invent
+  common names across them or translate between them: an infrastructure expert
+  should recognize a config at once and find each setting in the provider's docs.
 - Outbound connections go through `httpout` or `curl`, which enforce the
   network policy.
 - Keep the programs in `examples/` working; they document the web toolkit.

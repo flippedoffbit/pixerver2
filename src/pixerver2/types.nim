@@ -41,6 +41,7 @@ type
     values*:       Table[string, RootRef]   # typed k/v — Go context.WithValue style
     formData*:     FormData
     responded*:    bool
+    responseHeaders*: HttpHeaders ## added to whatever is sent; nil for none
     bodyReader*:   BodyReader               # set while the body is still unread
     # internal middleware chain
     chain*:        seq[MiddlewareFn]

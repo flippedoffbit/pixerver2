@@ -5,7 +5,8 @@ import std/[asyncdispatch, asynchttpserver, asyncnet, httpclient, json, nativeso
 import unittest
 
 import pixerver2/server
-import ../examples/[tokens, tokenserver, csvcheck]
+import pixerver2/uploadtoken
+import ../examples/[tokenserver, csvcheck]
 
 const
   Secret = "an-example-secret-of-32-characters"
@@ -24,26 +25,40 @@ proc request(body: string): Future[string] {.async.} =
   sock.close()
 
 suite "Unix sockets and tokens":
-  let server = newTokenServer(socketPath, Secret)
+  let base = %*{"backends": {"directory": {"configKey": "dir"}},
+                "conversionJobs": [{"type": "png", "destinationBackends": ["directory"]}]}
+  let server = newTokenServer(socketPath, Secret, base)
   asyncCheck server.start()
 
   test "a token is issued over the socket, which only this user can open":
-    let answer = waitFor request("""{"subject": "alice", "minutes": 5}""")
+    let answer = waitFor request("""{"id": "avatar-42", "minutes": 5, "reference": {"user": 7}}""")
     check answer.startsWith("HTTP/1.1 201")
-    let token = parseJson(answer.split("\r\n\r\n", 1)[1])["token"].getStr()
-    check readToken(Secret, token, getTime().toUnix()) == "alice"
+    let issued = parseJson(answer.split("\r\n\r\n", 1)[1])
+    check issued["uploadId"].getStr() == "avatar-42"
+    # It is the base token plus this upload, signed.
+    let token = parseUploadToken(issued["token"].getStr())
+    check token.signedBy(Secret)
+    check token.id == "avatar-42"
+    check token.contract == base
+    check token.reference == %*{"user": 7}
+    token.checkTimes(getTime().toUnix(), 300)
+    expect TokenError: token.checkTimes(getTime().toUnix() + 301, 300)
+    # Without a name, each upload gets one.
+    let unnamed = parseJson((waitFor request("")).split("\r\n\r\n", 1)[1])
+    check isUploadId(unnamed["uploadId"].getStr())
+    check unnamed["uploadId"].getStr() != parseJson((waitFor request("{}")).split("\r\n\r\n", 1)[1])["uploadId"].getStr()
     check getFilePermissions(socketPath) == {fpUserRead, fpUserWrite}
 
   test "bad requests are refused":
-    for body in ["", "{", "[]", "{}", """{"subject": "a b"}""", """{"subject": "a", "minutes": 0}""",
-                 """{"subject": "a", "minutes": 100000}"""]:
+    for body in ["{", "[]", """{"id": "a b"}""", """{"id": "../a"}""", """{"id": "a", "minutes": 0}""",
+                 """{"id": "a", "minutes": 100000}"""]:
       checkpoint(body)
       check (waitFor request(body)).startsWith("HTTP/1.1 400")
 
   test "a second server does not take over a socket in use":
     expect OSError:
       waitFor newTokenServer(socketPath, Secret).start()
-    check (waitFor request("""{"subject": "bob"}""")).startsWith("HTTP/1.1 201")
+    check (waitFor request("""{"id": "bob"}""")).startsWith("HTTP/1.1 201")
 
   test "the socket disappears with the server; a leftover one is replaced":
     server.close()
@@ -53,7 +68,7 @@ suite "Unix sockets and tokens":
     leftover.close()
     let next = newTokenServer(socketPath, Secret)
     asyncCheck next.start()
-    check (waitFor request("""{"subject": "bob"}""")).startsWith("HTTP/1.1 201")
+    check (waitFor request("""{"id": "bob"}""")).startsWith("HTTP/1.1 201")
     next.close()
 
   test "an ordinary file is not deleted":
@@ -63,17 +78,9 @@ suite "Unix sockets and tokens":
     check readFile(socketPath) == "keep"
     removeFile(socketPath)
 
-  test "changed, foreign and expired tokens are refused":
-    let token = makeToken(Secret, "alice", 1000)
-    check readToken(Secret, token, 999) == "alice"
-    expect TokenError: discard readToken(Secret, token, 1000)
-    expect TokenError: discard readToken("another-secret-of-32-characters!!", token, 999)
-    expect TokenError: discard readToken(Secret, "", 999)
-    expect TokenError: discard readToken(Secret, "a.b.c", 999)
-    let other = makeToken(Secret, "mallory", 1000).split('.')
-    let mixed = token.split('.')
-    expect TokenError: discard readToken(Secret, mixed[0] & "." & other[1] & "." & mixed[2], 999)
-    expect TokenError: discard makeToken("short", "alice", 1000)
+  test "a short secret or a base token that is no object is refused":
+    expect TokenError: discard newTokenServer(socketPath, "short")
+    expect TokenError: discard newTokenServer(socketPath, Secret, %*[])
 
 suite "CSV checker":
   proc problems(data: string; required: seq[string] = @[]): string =
@@ -110,7 +117,10 @@ suite "CSV checker":
       let answer = waitFor client.post("http://127.0.0.1:" & $CsvPort & "/check?require=b", multipart = form)
       result = (answer.code.int, parseJson(waitFor answer.body))
       client.close()
-    let token = makeToken(Secret, "alice", getTime().toUnix() + 60)
+    let token = signUploadToken(Secret, %*{"jti": "people", "exp": getTime().toUnix() + 60})
+    check upload(signUploadToken("another-secret-of-32-characters!!",
+                                 %*{"jti": "people", "exp": getTime().toUnix() + 60}), "a,b\n1,2\n").code == 401
+    check upload(signUploadToken(Secret, %*{"jti": "people", "exp": getTime().toUnix() - 1}), "a,b\n1,2\n").code == 401
     check upload("wrong", "a,b\n1,2\n").code == 401
     let good = upload(token, "a,b\n1,2\n")
     check good.code == 200

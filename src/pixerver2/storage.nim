@@ -51,6 +51,40 @@ proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
     raise newException(StorageError, "directory write failed: " & msg)
   StoredObject(location: (sub & keyParts).join("/"))
 
+const PrivateFolder* = "private"
+  ## Reported as the backend of originals the service keeps itself. They are
+  ## never put next to the outputs unasked: whoever sees the address of an
+  ## output could guess the original's, and photos often contain a location.
+
+proc originalsDir(dataDir, tenantId: string): string = dataDir / "originals" / tenantId
+
+proc keepOriginal*(plan: JobPlan; data: openArray[uint8]; uploadPath, extension: string): StoredObject =
+  ## Keeps the upload in the private folder. A saved upload only gets a second
+  ## name there, so nothing is written twice.
+  let dir = originalsDir(plan.dataDir, plan.tenantId)
+  let path = dir / (plan.jobId & "." & extension)
+  try:
+    createDir(dir)
+    setFilePermissions(plan.dataDir / "originals", {fpUserRead, fpUserWrite, fpUserExec})
+    if not fileExists(path): # else kept before a restart
+      var linked = false
+      if uploadPath.len > 0:
+        try:
+          createHardlink(uploadPath, path)
+          linked = true
+        except OSError: discard # another volume, or no links there
+      if not linked:
+        let tmp = dir / (".tmp-" & randomToken(8))
+        try:
+          writeFile(tmp, data)
+          moveFile(tmp, path)
+        except OSError, IOError:
+          discard tryRemoveFile(tmp)
+          raise
+  except OSError, IOError:
+    raise newException(StorageError, "could not keep the original: " & getCurrentExceptionMsg())
+  StoredObject(location: "originals/" & plan.tenantId & "/" & extractFilename(path))
+
 proc policyFor*(plan: JobPlan): NetPolicy =
   NetPolicy(allowPrivate: plan.allowPrivateNetworks, allowedHosts: plan.allowedHosts)
 

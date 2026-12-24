@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pixerver2: self-hosted image conversion to AVIF, WebP and JPEG XL</title>
-<meta name="description" content="Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.">
+<title>pixerver2: self-hosted image uploads, converted to AVIF, WebP and JPEG XL</title>
+<meta name="description" content="Open source, self-hosted image upload pipeline: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need, delivered to your storage. One small program for Linux and macOS.">
 <link rel="canonical" href="https://flippedoffbit.github.io/pixerver2/">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
-<meta property="og:title" content="pixerver2: self-hosted image conversion">
-<meta property="og:description" content="Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.">
+<meta property="og:title" content="pixerver2: self-hosted image upload pipeline">
+<meta property="og:description" content="Open source, self-hosted image upload pipeline: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need, delivered to your storage. One small program for Linux and macOS.">
 <meta property="og:url" content="https://flippedoffbit.github.io/pixerver2/">
 <meta property="og:image" content="https://flippedoffbit.github.io/pixerver2/assets/social.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -18,7 +18,7 @@
  "@context": "https://schema.org",
  "@type": "SoftwareApplication",
  "name": "pixerver2",
- "description": "Self-hosted image conversion: turn one upload into AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need. One small program for Linux and macOS, with an HTTP API and a command line.",
+ "description": "Open source, self-hosted image upload pipeline: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI in every size you need, delivered to your storage. One small program for Linux and macOS.",
  "url": "https://flippedoffbit.github.io/pixerver2/",
  "image": "https://flippedoffbit.github.io/pixerver2/assets/social.png",
  "applicationCategory": "DeveloperApplication",
@@ -97,10 +97,11 @@ a { color: var(--accent); }
 </head>
 <body>
 <main>
-<header><img src="assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary"></header>
-<h1>Convert images to AVIF, WebP and JPEG XL on your own server</h1>
-<p class="lead">pixerver2 turns one upload into every format and size you need and delivers the files to your storage. It is a single small program with an HTTP API and a command line, free and open source under the MIT license.</p>
+<header><img src="assets/banner.svg" alt="pixerver2: self-hosted image upload pipeline, in one small static binary"></header>
+<h1>Image uploads on your own server, converted to AVIF, WebP and JPEG XL</h1>
+<p class="lead">Your users upload a picture straight to pixerver2, with a token that your backend signed. It makes every format and size you asked for, writes them to your storage and tells your backend what happened. It is a single small program with an HTTP API and a command line, free and open source under the MIT license.</p>
 <ul class="facts">
+  <li><b>Direct uploads</b> with <a href="api.html#upload-tokens">signed upload tokens</a> that work once. Several apps or clients share one server, each as its own tenant.</li>
   <li><b>Reads and writes</b> JPEG, PNG, WebP, AVIF, JPEG XL and QOI. Reads HEIC when built with it.</li>
   <li><b>Delivers to</b> S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder.</li>
   <li><b>Yours to extend</b> <a href="adding-a-format.html">Add an image codec or file type</a> as one folder, in Nim, C or C++.</li>
@@ -267,6 +268,10 @@ function buildSteps(options) {
     steps.push({ title: "Run the service", code: token +
       (o.port ? "PIXERVER_PORT=" + o.port + " " : "") +
       (o.upload ? "PIXERVER_MAX_UPLOAD_MB=" + o.upload + " " : "") + program });
+  }
+  steps.push({ title: "Onboard your first client", note: "In a second terminal with the same PIXERVER_ADMIN_TOKEN. The answer has the client's tenant token, once.",
+    code: "curl -X PUT http://localhost:" + (o.port || "8080") + "/admin/v1/tenants/acme \\\n  -H \"Authorization: Bearer $PIXERVER_ADMIN_TOKEN\"" });
+  if (!image) {
     steps.push({ title: "Or convert a file", code: program + " convert photo.jpg photo.avif --width 1600" });
   }
   return steps;

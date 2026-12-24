@@ -1,7 +1,7 @@
 ## End-to-end tests: admin provisioning, upload, async processing, polling,
 ## directory storage and callbacks, over real HTTP on localhost.
 
-import std/[asyncdispatch, asynchttpserver, asyncnet, base64, httpclient, json, net, os, strutils, tables]
+import std/[asyncdispatch, asynchttpserver, asyncnet, base64, httpclient, json, net, options, os, strutils, tables, times]
 
 proc base64Encode(s: string): string = base64.encode(s)
 import unittest
@@ -18,6 +18,7 @@ import ./ftpfake
 import ./fakes
 import pixerver2/statedb
 import pixerver2/tenants
+import pixerver2/uploadtoken
 
 const
   ApiPort = 18741
@@ -29,8 +30,6 @@ const
   FtpPort = 18747
   StoreBase = "http://127.0.0.1:" & $StorePort
   AdminToken = "admin-token-0123456789abcdef"
-  AcmeToken = "acme-token-0123456789abcdefgh"
-  BetaToken = "beta-token-0123456789abcdefgh"
   Base = "http://127.0.0.1:" & $ApiPort
   HookBase = "http://127.0.0.1:" & $HookPort
 
@@ -143,8 +142,52 @@ proc call(meth: HttpMethod; path, token: string; body = ""): (int, JsonNode) =
   finally:
     client.close()
 
+# Tenant tokens are issued by the service, so they are only known at run time.
+var AcmeToken, BetaToken, GammaToken: string
+var signing = initTable[string, tuple[tenant, secret: string]]() # by tenant token
+
+proc onboard(name: string; hosts: JsonNode = nil): string =
+  ## What the operator and then the tenant's backend do. Returns the tenant token.
+  let body = if hosts == nil: newJObject() else: %*{"allowedHosts": hosts}
+  let (code, created) = call(HttpPut, "/admin/v1/tenants/" & name, AdminToken, $body)
+  doAssert code == 201, $created
+  result = created["token"].getStr()
+  let (secretCode, secret) = call(HttpPut, "/v1/secrets/main", result)
+  doAssert secretCode == 201, $secret
+  signing[result] = (name, secret["secret"].getStr())
+
+proc mint(token: string; spec: JsonNode; id = ""; seconds = 300; extra: JsonNode = nil;
+          keyId = ""): string =
+  ## What the tenant's backend does for each upload of one of its users.
+  var claims = spec.copy()
+  claims["jti"] = %(if id.len > 0: id else: newJobId())
+  claims["exp"] = %(getTime().toUnix() + seconds)
+  if extra != nil:
+    for name, value in extra.pairs: claims[name] = value
+  signUploadToken(signing[token].secret, claims, keyId)
+
+proc upload(tenant, uploadToken, image: string; filename = "photo.jpg";
+            contentType = "image/jpeg"): (int, JsonNode) =
+  ## What the tenant's user does.
+  let client = newAsyncHttpClient()
+  try:
+    client.headers = newHttpHeaders({"Authorization": "Bearer " & uploadToken,
+                                     "X-Pixerver-Tenant": tenant})
+    var form = newMultipartData()
+    form.add("file", image, filename, contentType, useStream = false)
+    let resp = waitFor client.post(Base & "/v1/jobs", multipart = form)
+    let text = waitFor resp.body
+    (resp.code.int, parseJson(text))
+  finally:
+    client.close()
+
 proc submit(token: string; image: string; spec: JsonNode;
             filename = "photo.jpg"; contentType = "image/jpeg"): (int, JsonNode) =
+  upload(signing[token].tenant, mint(token, spec), image, filename, contentType)
+
+proc oldSubmit(token: string; image: string; spec: JsonNode;
+            filename = "photo.jpg"; contentType = "image/jpeg"): (int, JsonNode) =
+  ## The request as a form field, as it was before upload tokens.
   let client = newAsyncHttpClient()
   try:
     client.headers = newHttpHeaders({"Authorization": "Bearer " & token})
@@ -223,13 +266,20 @@ let (storeServer, storeLog) = startStoreServer(StorePort)
 suite "service end to end":
 
   test "admin API requires the admin token":
-    check call(HttpPut, "/admin/v1/tenants/acme", "", $(%*{"token": AcmeToken}))[0] == 401
-    check call(HttpPut, "/admin/v1/tenants/acme", AcmeToken, $(%*{"token": AcmeToken}))[0] == 401
+    check call(HttpPut, "/admin/v1/tenants/acme", "")[0] == 401
+    check call(HttpPut, "/admin/v1/tenants/acme", "pxt_" & randomToken(32))[0] == 401
+    check app.tenants.getTenant("acme") == nil
 
   test "tenants and keys are provisioned through the admin API":
-    check call(HttpPut, "/admin/v1/tenants/acme", AdminToken, $(%*{"token": AcmeToken}))[0] == 201
-    check call(HttpPut, "/admin/v1/tenants/beta", AdminToken, $(%*{"token": BetaToken}))[0] == 201
-    check call(HttpPut, "/admin/v1/tenants/bad", AdminToken, $(%*{"token": "short"}))[0] == 400
+    AcmeToken = onboard("acme")
+    BetaToken = onboard("beta")
+    check AcmeToken.startsWith("pxt_") and AcmeToken != BetaToken
+    # A tenant token is the service's to make up, and no admin token.
+    check call(HttpPut, "/admin/v1/tenants/bad", AdminToken, $(%*{"token": "a-token-of-my-own-0123456789"}))[0] == 400
+    check app.tenants.getTenant("bad") == nil
+    check call(HttpPut, "/admin/v1/tenants/Bad Name", AdminToken)[0] in [400, 404]
+    check call(HttpPut, "/admin/v1/tenants/other", AcmeToken)[0] == 401
+    check call(HttpGet, "/admin/v1/tenants/acme", AcmeToken)[0] == 401
     for (key, value) in [("dir-config", %*{"path": "out"}),
                          ("cb-token", %"cb-secret-123"),
                          ("rotate-90", %*{"degrees": 90}),
@@ -241,19 +291,86 @@ suite "service end to end":
     check code == 200
     check body["keys"].len == 5
 
-  test "rotating a token keeps the host allowlist unless one is given":
+  test "changing a tenant keeps its token and its host allowlist unless one is given":
     const Path = "/admin/v1/tenants/rotating"
     proc hosts(): seq[string] =
       for h in call(HttpGet, Path, AdminToken)[1]["allowedHosts"]: result.add h.getStr()
-    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000001",
-                                               "allowedHosts": ["*.acme.com"]}))[0] == 201
-    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000002"}))[0] == 200
+    let (code, created) = call(HttpPut, Path, AdminToken, $(%*{"allowedHosts": ["*.acme.com"]}))
+    check code == 201
+    let token = created["token"].getStr()
+    let (again, changed) = call(HttpPut, Path, AdminToken)
+    check again == 200
+    check not changed.hasKey("token") # it is shown once
     check hosts() == @["*.acme.com"]
     check app.db.loadTenantDocument()["tenants"]["rotating"]["allowedHosts"] == %*["*.acme.com"]
-    check call(HttpPut, Path, AdminToken, $(%*{"token": "rotating-token-0000000000002",
-                                               "allowedHosts": []}))[0] == 200
+    check call(HttpPut, Path, AdminToken, $(%*{"allowedHosts": []}))[0] == 200
     check hosts().len == 0
+    check call(HttpGet, "/v1/tenant", token)[0] == 200
+
+  test "a tenant token is replaced without a gap, and only its hash is kept":
+    const Path = "/admin/v1/tenants/rotating"
+    let first = call(HttpGet, Path, AdminToken)[1]["tokens"][0].getStr()
+    let (code, issued) = call(HttpPost, Path & "/tokens", AdminToken)
+    check code == 201
+    let second = issued["token"].getStr()
+    check call(HttpPost, Path & "/tokens", AdminToken)[0] == 409 # two at most
+    # Both work until the old one is revoked.
+    check call(HttpGet, "/v1/tenant", second)[1]["tokens"].len == 2
+    check second notin $app.db.loadTenantDocument()
+    check tokenHash(second) in $app.db.loadTenantDocument()
+    check call(HttpDelete, Path & "/tokens/" & first, AdminToken)[0] == 204
+    check call(HttpDelete, Path & "/tokens/" & first, AdminToken)[0] == 404
+    check call(HttpGet, "/v1/tenant", second)[1]["tokens"] == %*[issued["tokenId"].getStr()]
+    # After a restart it is still the second one that works.
+    let reloaded = newTenantStore()
+    discard reloaded.loadTenants(app.db.loadTenantDocument())
+    check reloaded.authenticate(second).id == "rotating"
     check call(HttpDelete, Path, AdminToken)[0] == 204
+    check call(HttpGet, "/v1/tenant", second)[0] == 401
+    check not app.db.loadTenantDocument()["tenants"].hasKey("rotating")
+
+  test "a tenant configures its own secrets, limits and keys, and nobody else's":
+    let token = onboard("selfserve")
+    let (code, state) = call(HttpGet, "/v1/tenant", token)
+    check code == 200
+    check state["tenant"].getStr() == "selfserve"
+    check state["secrets"] == %*["main"]
+    check state["limits"] == %*{"maxUploadBytes": 0, "maxTokenSeconds": 3600}
+    check signing[token].secret notin $state
+
+    # A secret of its own choosing, next to the first one.
+    let own = "a-secret-of-my-own-0123456789abcdef"
+    let (putCode, put) = call(HttpPut, "/v1/secrets/2027", token, $(%*{"secret": own}))
+    check putCode == 201
+    check not put.hasKey("secret") # it knows it already
+    check call(HttpPut, "/v1/secrets/2027", token, $(%*{"secret": own}))[0] == 200
+    check call(HttpPut, "/v1/secrets/short", token, $(%*{"secret": "too short"}))[0] == 400
+    check call(HttpPut, "/v1/secrets/bad id", token)[0] in [400, 404]
+    check call(HttpGet, "/v1/tenant", token)[1]["secrets"] == %*["main", "2027"]
+    check app.db.loadTenantDocument()["tenants"]["selfserve"]["secrets"]["2027"].getStr() == own
+
+    check call(HttpPut, "/v1/limits", token, $(%*{"maxTokenSeconds": 120}))[1] ==
+      %*{"maxUploadBytes": 0, "maxTokenSeconds": 120}
+    check call(HttpPut, "/v1/limits", token, $(%*{"maxUploadBytes": 5000}))[1] ==
+      %*{"maxUploadBytes": 5000, "maxTokenSeconds": 120}
+    for bad in [%*{"maxTokenSeconds": 0}, %*{"maxTokenSeconds": 90000}, %*{"maxUploadBytes": -1},
+                %*{"maxUploads": 1}, %*{"maxTokenSeconds": "60"}, %*[]]:
+      checkpoint($bad)
+      check call(HttpPut, "/v1/limits", token, $bad)[0] == 400
+    check app.db.loadTenantDocument()["tenants"]["selfserve"]["limits"]["maxTokenSeconds"].getInt() == 120
+
+    check call(HttpPut, "/v1/keys/dir-config", token, $(%*{"value": {"path": "mine"}}))[0] == 204
+    check call(HttpGet, "/v1/keys", token)[1] == %*{"keys": ["dir-config"]}
+    check app.tenants.getTenant("acme").getKey("dir-config").get() != """{"path":"mine"}"""
+    check call(HttpDelete, "/v1/keys/dir-config", token)[0] == 204
+    check call(HttpDelete, "/v1/keys/dir-config", token)[0] == 404
+
+    # Without a secret nothing can be signed for it.
+    check call(HttpDelete, "/v1/secrets/2027", token)[0] == 204
+    check call(HttpDelete, "/v1/secrets/2027", token)[0] == 404
+    for path in ["/v1/tenant", "/v1/keys", "/v1/jobs"]:
+      check call(HttpGet, path, "")[0] == 401
+      check call(HttpGet, path, AdminToken)[0] == 401 # the admin token is no tenant token
 
   test "tenant endpoints reject missing or unknown tokens":
     check call(HttpGet, "/v1/jobs/" & newJobId(), "")[0] == 401
@@ -263,9 +380,10 @@ suite "service end to end":
     # EXIF orientation 6: the 64x48 source displays as 48x64.
     let (code, accepted) = submit(AcmeToken, gradientJpeg(64, 48, orientation = 6), baseSpec())
     check code == 202
-    let id = accepted["jobId"].getStr()
-    check isJobId(id)
-    check accepted["statusUrl"].getStr() == "/v1/jobs/" & id
+    let id = accepted["uploadId"].getStr()
+    check isJobId(accepted["jobId"].getStr())
+    check accepted["jobId"].getStr() != id
+    check accepted["statusUrl"].getStr() == "/v1/jobs/" & accepted["jobId"].getStr()
 
     let done = waitForJob(id, AcmeToken)
     checkpoint($done)
@@ -313,7 +431,7 @@ suite "service end to end":
     spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "http:down"]
     let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
     check code == 202
-    let done = waitForJob(accepted["jobId"].getStr(), AcmeToken)
+    let done = waitForJob(accepted["uploadId"].getStr(), AcmeToken)
     check done["status"].getStr() == "partial"
     check done["summary"]["failed"].getInt() == 2
     var s3Errors = 0
@@ -331,7 +449,7 @@ suite "service end to end":
     spec["transformers"]["watermark"] = %"rotate-90"
     spec["conversionJobs"][1]["transformers"] = %*["watermark"]
     let (_, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
-    let done = waitForJob(accepted["jobId"].getStr(), AcmeToken)
+    let done = waitForJob(accepted["uploadId"].getStr(), AcmeToken)
     check done["status"].getStr() == "partial"
     for o in done["outputs"]:
       if o["job"].getStr() == "png":
@@ -342,7 +460,7 @@ suite "service end to end":
     let (code, accepted) = submit(AcmeToken, "definitely not an image", baseSpec(),
                                   "x.bin", "application/octet-stream")
     check code == 202
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let done = waitForJob(id, AcmeToken)
     check done["status"].getStr() == "failed"
     check done["error"].getStr() == "unrecognized image format"
@@ -352,7 +470,7 @@ suite "service end to end":
     var spec = baseSpec()
     spec["callbackUrl"] = %(HookBase & "/fail")
     let (_, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let settled = waitForCallback(id, AcmeToken)
     check settled["status"].getStr() == "succeeded"
     check settled["callback"]["status"].getStr() == "failed"
@@ -364,7 +482,7 @@ suite "service end to end":
     spec["callbackUrl"] = %("https://localhost:" & $TlsHookPort & "/secure-hook")
     let (code, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
     check code == 202
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let settled = waitForCallback(id, AcmeToken)
     checkpoint($settled)
     check settled["callback"]["status"].getStr() == "delivered"
@@ -379,7 +497,7 @@ suite "service end to end":
     var spec = baseSpec()
     spec["callbackUrl"] = %("https://localhost:" & $UntrustedTlsPort & "/x")
     let (_, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
-    let settled = waitForCallback(accepted["jobId"].getStr(), AcmeToken)
+    let settled = waitForCallback(accepted["uploadId"].getStr(), AcmeToken)
     checkpoint($settled)
     check settled["callback"]["status"].getStr() == "failed"
     check "certificate" in settled["callback"]["error"].getStr().toLowerAscii()
@@ -408,7 +526,7 @@ suite "service end to end":
     let before = storeLog.requests.len
     let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
     check code == 202
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let done = waitForJob(id, AcmeToken)
     checkpoint($done)
     check done["status"].getStr() == "succeeded"
@@ -464,21 +582,67 @@ suite "service end to end":
     check code == 400
     check "bucket" in body["error"].getStr()
 
+  test "storage tiers use each provider's own names":
+    let azureKey = "azure-test-account-key-0123456789"
+    for (key, value) in [
+        ("cold-azure", %*{"account": "acmestore", "container": "images", "accessTier": "Archive",
+                          "endpoint": StoreBase & "/acmestore"}),
+        ("again-azure", %*{"account": "acmestore", "container": "archived", "accessTier": "Archive",
+                           "endpoint": StoreBase & "/acmestore"}),
+        ("cold-s3", %*{"bucket": "media", "endpoint": StoreBase, "storageClass": "DEEP_ARCHIVE"})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+    var spec = baseSpec()
+    spec.delete("keepOrginal")
+    spec["backends"] = %*{"azure": {"configKey": "cold-azure", "credentialsKey": "azure-secret"},
+                          "azure:again": {"configKey": "again-azure", "credentialsKey": "azure-secret"},
+                          "s3": {"configKey": "cold-s3", "credentialsKey": "s3-secret"}}
+    spec["conversionJobs"] = %*[{"type": "webp", "resolutions": ["small"],
+                                 "destinationBackends": ["azure", "azure:again", "s3"]}]
+    let before = storeLog.requests.len
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
+    check code == 202
+    let done = waitForJob(accepted["uploadId"].getStr(), AcmeToken)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded" # also where it was archived already
+    for r in storeLog.requests[before .. ^1]:
+      if r.path.startsWith("/acmestore/"):
+        check r.headers["x-ms-access-tier"] == "Archive"
+        check r.headers["authorization"] == sharedKeyAuthorization("acmestore", azureKey, "PUT",
+          r.body.len, "image/webp",
+          @[("x-ms-blob-type", "BlockBlob"), ("x-ms-date", r.headers.joined("x-ms-date", ", ")),
+            ("x-ms-version", AzureApiVersion), ("x-ms-access-tier", "Archive")], r.path)
+      else:
+        check r.headers["x-amz-storage-class"] == "DEEP_ARCHIVE"
+        check "x-amz-storage-class" in r.headers.joined("authorization", ",")
+
+    for (backend, config, answer) in [
+        ("azure", %*{"account": "acmestore", "container": "images", "accessTier": "archive"},
+         "Hot, Cool, Cold, Archive"),
+        ("gcs", %*{"bucket": "media", "storageClass": "GLACIER"}, "NEARLINE"),
+        ("s3", %*{"bucket": "media", "storageClass": "GLACIAL"}, "DEEP_ARCHIVE")]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/wrong", AdminToken,
+                 $(%*{"value": config}))[0] == 204
+      var bad = baseSpec()
+      bad["backends"][backend] = %*{"configKey": "wrong",
+        "credentialsKey": (if backend == "azure": "azure-secret" else: "s3-secret")}
+      let (badCode, body) = submit(AcmeToken, gradientJpeg(8, 8), bad)
+      checkpoint($body)
+      check badCode == 400
+      check answer in body["error"].getStr()
+
   test "a tenant host allowlist restricts callbacks and endpoints":
-    check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{
-      "token": "gamma-token-0123456789abcdefgh",
-      "allowedHosts": ["hooks.example.com", "*.blob.core.windows.net"]}))[0] == 201
+    GammaToken = onboard("gamma", %*["hooks.example.com", "*.blob.core.windows.net"])
     let (code, info) = call(HttpGet, "/admin/v1/tenants/gamma", AdminToken)
     check code == 200
     check info["allowedHosts"].len == 2
-    check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{
-      "token": "gamma-token-0123456789abcdefgh", "allowedHosts": ["bad host"]}))[0] == 400
+    check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{"allowedHosts": ["bad host"]}))[0] == 400
     for (key, value) in [("dir-config", %*{"path": "out"}), ("cb-token", %"x"),
                          ("rotate-90", %*{"degrees": 90}),
                          ("http-store", %*{"url": "https://evil.test/upload"})]:
       check call(HttpPut, "/admin/v1/tenants/gamma/keys/" & key, AdminToken,
                  $(%*{"value": value}))[0] == 204
-    let (code1, body1) = submit("gamma-token-0123456789abcdefgh", gradientJpeg(8, 8), baseSpec())
+    let (code1, body1) = submit(GammaToken, gradientJpeg(8, 8), baseSpec())
     check code1 == 400
     check "allowed hosts" in body1["error"].getStr()
 
@@ -486,7 +650,7 @@ suite "service end to end":
     spec["callbackUrl"] = %"https://hooks.example.com/done"
     spec["backends"]["http"] = %*{"configKey": "http-store"}
     spec["conversionJobs"][0]["destinationBackends"] = %*["http"]
-    let (code2, body2) = submit("gamma-token-0123456789abcdefgh", gradientJpeg(8, 8), spec)
+    let (code2, body2) = submit(GammaToken, gradientJpeg(8, 8), spec)
     check code2 == 400
     check "evil.test" in body2["error"].getStr()
 
@@ -499,7 +663,7 @@ suite "service end to end":
       spec["conversionJobs"] = %*[{"type": "png", "resolutions": ["thumbnail"],
                                    "destinationBackends": ["directory", "http"]}]
       let (_, accepted) = submit(AcmeToken, gradientJpeg(20, 20), spec)
-      let id = accepted["jobId"].getStr()
+      let id = accepted["uploadId"].getStr()
       let settled = waitForCallback(id, AcmeToken)
       checkpoint($settled)
       check settled["status"].getStr() == "partial"
@@ -531,7 +695,7 @@ suite "service end to end":
                                  "transformers": ["watermark:logo"],
                                  "destinationBackends": ["directory"]}]
     let (_, accepted) = submit(AcmeToken, gradientJpeg(40, 32), spec)
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let done = waitForJob(id, AcmeToken)
     checkpoint($done)
     check done["status"].getStr() == "succeeded"
@@ -569,7 +733,7 @@ suite "service end to end":
     spec.delete("keepOrginal")
     let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
     check code == 202
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     let done = waitForJob(id, AcmeToken)
     checkpoint($done)
     checkpoint($ftps.commands)
@@ -603,7 +767,7 @@ suite "service end to end":
     spec2.delete("keepOrginal")
     let before = plain.commands.len
     let (_, accepted2) = submit(AcmeToken, gradientJpeg(20, 20), spec2)
-    let failed = waitForJob(accepted2["jobId"].getStr(), AcmeToken)
+    let failed = waitForJob(accepted2["uploadId"].getStr(), AcmeToken)
     checkpoint($failed)
     check failed["status"].getStr() == "failed"
     for c in plain.commands[before .. ^1]:
@@ -624,7 +788,9 @@ suite "service end to end":
                $(%*{"value": "kept"}))[0] == 204
     var saved = app.db.loadTenantDocument()
     check saved["tenants"]["acme"]["keys"]["persisted-key"].getStr() == "kept"
-    check saved["tenants"]["acme"]["token"].getStr() == AcmeToken
+    check saved["tenants"]["acme"]["tokenHashes"].len == 1
+    check AcmeToken notin $saved # only its hash
+    check saved["tenants"]["acme"]["secrets"]["main"].getStr() == signing[AcmeToken].secret
     check call(HttpDelete, "/admin/v1/tenants/acme/keys/persisted-key", AdminToken)[0] == 204
     check not app.db.loadTenantDocument()["tenants"]["acme"]["keys"].hasKey("persisted-key")
     # A fresh store loaded from the database matches what the API serves.
@@ -634,11 +800,11 @@ suite "service end to end":
     # Finished jobs are written with their final view, callback included.
     var spec = baseSpec()
     let (_, accepted) = submit(AcmeToken, gradientJpeg(16, 16), spec)
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     discard waitForCallback(id, AcmeToken)
     var found = false
     for j in app.db.jobs():
-      if j.id == id:
+      if id in j.record:
         found = true
         check j.finishedAtMs > 0
         let view = parseJson(j.record)
@@ -664,13 +830,226 @@ suite "service end to end":
     dupNames["conversionJobs"].add dupNames["conversionJobs"][0]
     check submit(AcmeToken, gradientJpeg(8, 8), dupNames)[0] == 400
 
+  test "an upload token works once, and names the job and its files":
+    let id = "avatar-" & randomToken(4)
+    let token = mint(AcmeToken, baseSpec(), id = id,
+                     extra = %*{"reference": {"user": 7, "record": "r-1"}})
+    let (code, accepted) = upload("acme", token, gradientJpeg(40, 30))
+    checkpoint($accepted)
+    check code == 202
+    check accepted["uploadId"].getStr() == id
+    let jobId = accepted["jobId"].getStr()
+
+    # Not a second time, neither at once nor later, nor with another token of that name.
+    let (again, refused) = upload("acme", token, gradientJpeg(40, 30))
+    check again == 409
+    check refused["jobId"].getStr() == jobId
+    let done = waitForJob(id, AcmeToken) # the tenant asks by its own name
+    check upload("acme", token, gradientJpeg(40, 30))[0] == 409
+    check upload("acme", mint(AcmeToken, baseSpec(), id = id), gradientJpeg(40, 30))[0] == 409
+
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    check done["jobId"].getStr() == jobId
+    check done["uploadId"].getStr() == id
+    check done["reference"] == %*{"user": 7, "record": "r-1"}
+    check call(HttpGet, "/v1/jobs/" & jobId, AcmeToken)[1]["uploadId"].getStr() == id
+    # The tenant knew these names before the upload.
+    for name in ["original.jpg", "webp/small.webp", "png/thumbnail.png"]:
+      check fileExists(dataDir / "tenants" / "acme" / "out" / id / name)
+    check not dirExists(dataDir / "tenants" / "acme" / "out" / jobId)
+    discard waitForCallback(id, AcmeToken)
+    var told = 0
+    for hook in hookLog.hooks:
+      if id in hook.body:
+        inc told
+        check parseJson(hook.body)["reference"]["record"].getStr() == "r-1"
+        check parseJson(hook.body)["uploadId"].getStr() == id
+    check told == 1
+    check token notin $done and signing[AcmeToken].secret notin $done
+
+  proc ask(tenant, uploadToken, path: string): (int, JsonNode) =
+    ## What the tenant's user can do after its upload.
+    let client = newAsyncHttpClient()
+    try:
+      client.headers = newHttpHeaders({"Authorization": "Bearer " & uploadToken})
+      if tenant.len > 0: client.headers["X-Pixerver-Tenant"] = tenant
+      let resp = waitFor client.get(Base & path)
+      (resp.code.int, parseJson(waitFor resp.body))
+    finally:
+      client.close()
+
+  test "the user reads its own job with the upload token, also once that has expired":
+    let other = submit(AcmeToken, gradientJpeg(8, 8), baseSpec())[1]["jobId"].getStr()
+    let id = "doc-" & randomToken(4)
+    let token = mint(AcmeToken, baseSpec(), id = id, seconds = 2)
+    let (code, accepted) = upload("acme", token, gradientJpeg(8, 8))
+    check code == 202
+    let jobId = accepted["jobId"].getStr()
+    check ask("acme", token, "/v1/jobs/" & jobId)[1]["uploadId"].getStr() == id
+    check ask("acme", token, "/v1/jobs/" & id)[1]["jobId"].getStr() == jobId
+    # Nothing else: not another job, not the list, not the tenant's settings.
+    check ask("acme", token, "/v1/jobs/" & other)[0] == 404
+    check ask("acme", token, "/v1/jobs")[0] == 403
+    check ask("acme", token, "/v1/tenant")[0] == 401
+    check ask("acme", token, "/v1/keys")[0] == 401
+    # The signature is checked against the tenant that the request names.
+    check ask("beta", token, "/v1/jobs/" & jobId)[0] == 401
+    check ask("nobody", token, "/v1/jobs/" & jobId)[0] == 401
+    check ask("", token, "/v1/jobs/" & jobId)[0] == 401
+    discard waitForJob(id, AcmeToken)
+    waitFor sleepAsync(2100)
+    check ask("acme", token, "/v1/jobs/" & jobId)[1]["status"].getStr() == "succeeded"
+    let (late, answer) = upload("acme", mint(AcmeToken, baseSpec(), seconds = -1), gradientJpeg(8, 8))
+    check late == 401
+    check "expired" in answer["error"].getStr()
+
+  proc forge(header, claims: JsonNode; secret: string): string =
+    proc part(text: string): string = base64.encode(text, safe = true).strip(chars = {'='})
+    result = part($header) & "." & part($claims)
+    result.add "." & part(toBytesString(hmacSha256(secret, result)))
+
+  test "upload tokens that prove nothing are refused before the upload is read":
+    let secret = signing[AcmeToken].secret
+    let hs256 = %*{"alg": "HS256", "typ": "JWT"}
+    proc claims(change: proc(c: JsonNode) = nil): JsonNode =
+      result = baseSpec()
+      result["jti"] = %newJobId()
+      result["exp"] = %(getTime().toUnix() + 60)
+      if change != nil: change(result)
+    proc refusal(token: string; tenant = "acme"): (int, string) =
+      let (code, body) = upload(tenant, token, gradientJpeg(8, 8))
+      (code, body["error"].getStr())
+    let before = app.jobs.list("acme", limit = 500).len
+
+    check refusal(forge(hs256, claims(), "another-secret-0123456789abcdefgh"))[0] == 401
+    check refusal(forge(hs256, claims(), signing[BetaToken].secret))[0] == 401
+    check refusal(forge(hs256, claims(), secret), tenant = "beta")[0] == 401
+    check refusal(forge(%*{"alg": "none"}, claims(), secret)) == (401, "the token must be signed with HS256")
+    check refusal(forge(%*{"alg": "none"}, claims(), secret).rsplit('.', 1)[0] & ".")[0] == 401
+    check refusal(forge(%*{"alg": "HS512"}, claims(), secret))[0] == 401
+    check refusal(forge(%*{"alg": "HS256", "kid": "nope"}, claims(), secret))[0] == 401
+    check refusal(forge(hs256, claims(proc(c: JsonNode) = c["iss"] = %"beta"), secret))[0] == 401
+    let good = forge(hs256, claims(), secret).split('.')
+    check refusal(good[0] & "." & forge(hs256, claims(), "x").split('.')[1] & "." & good[2])[0] == 401
+    check refusal("pxt_" & randomToken(32))[0] == 401
+    check refusal(AcmeToken) == (403, "an upload needs an upload token, signed with one of the tenant's secrets")
+    check refusal("a.b.c")[0] == 401
+
+    # Signed, but not acceptable.
+    check "valid for longer" in refusal(forge(hs256, claims(proc(c: JsonNode) =
+      c["exp"] = %(getTime().toUnix() + 4000)), secret))[1]
+    check "not valid yet" in refusal(forge(hs256, claims(proc(c: JsonNode) =
+      c["nbf"] = %(getTime().toUnix() + 300)), secret))[1]
+    for (member, value) in [("jti", %"../etc"), ("jti", %".hidden"), ("jti", %""), ("jti", %7),
+                            ("exp", %"soon"), ("maxBytes", %0), ("reference", %repeat('x', 3000))]:
+      checkpoint(member & " " & ($value)[0 .. min(20, len($value) - 1)])
+      check refusal(forge(hs256, claims(proc(c: JsonNode) = c[member] = value), secret))[0] == 401
+    check refusal(forge(hs256, claims(proc(c: JsonNode) = c.delete("jti")), secret))[0] == 401
+    check refusal(forge(hs256, claims(proc(c: JsonNode) = c.delete("exp")), secret))[0] == 401
+    let (bare, why) = refusal(forge(hs256, %*{"jti": newJobId(), "exp": getTime().toUnix() + 60}, secret))
+    check bare == 400
+    check "no request" in why
+    check app.jobs.list("acme", limit = 500).len == before
+
+    # What is fine: naming the tenant and the secret, and times as other libraries write them.
+    check upload("acme", forge(%*{"alg": "HS256", "kid": "main"}, claims(proc(c: JsonNode) =
+      c["iss"] = %"acme"
+      c["exp"] = %(getTime().toUnix().float + 60.5)), secret), gradientJpeg(8, 8))[0] == 202
+
+  test "a refused upload does not use up its token":
+    let token = mint(AcmeToken, baseSpec())
+    check upload("acme", token, "")[0] == 400
+    var wrong = baseSpec()
+    wrong["backends"]["directory"]["configKey"] = %"no-such-key"
+    let unknown = mint(AcmeToken, wrong)
+    check upload("acme", unknown, gradientJpeg(8, 8))[0] == 400
+    check upload("acme", token, gradientJpeg(8, 8))[0] == 202
+    check upload("acme", token, gradientJpeg(8, 8))[0] == 409
+
+  test "the token's, the tenant's and the service's size limits all hold":
+    let image = gradientJpeg(64, 64)
+    let (code, body) = upload("acme", mint(AcmeToken, baseSpec(), extra = %*{"maxBytes": 200}), image)
+    check code == 413
+    check "200 bytes" in body["error"].getStr()
+    check call(HttpPut, "/v1/limits", AcmeToken, $(%*{"maxUploadBytes": 300, "maxTokenSeconds": 60}))[0] == 200
+    check "300 bytes" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 30), image)[1]["error"].getStr()
+    check "300 bytes" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 30,
+                                              extra = %*{"maxBytes": 1_000_000}), image)[1]["error"].getStr()
+    check "valid for longer" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 300), image)[1]["error"].getStr()
+    check call(HttpPut, "/v1/limits", AcmeToken, $(%*{"maxUploadBytes": 0, "maxTokenSeconds": 3600}))[0] == 200
+    check upload("acme", mint(AcmeToken, baseSpec(), extra = %*{"maxBytes": image.len}), image)[0] == 202
+
+  test "a long request fits into a token, up to a limit":
+    let image = gradientJpeg(8, 8)
+    proc sized(padding: int): (int, JsonNode) =
+      upload("acme", mint(AcmeToken, baseSpec(), extra = %*{"comment": repeat('x', padding)}), image)
+    check sized(9_000)[0] == 202 # about 13 KB as a token
+    let (code, body) = sized(11_000)
+    check code == 401
+    check "longer than" in body["error"].getStr()
+    check sized(20_000)[0] == 400 # not even read as a header
+
+  test "a signing secret is replaced without a gap":
+    let old = signing[AcmeToken].secret
+    let (code, added) = call(HttpPut, "/v1/secrets/next", AcmeToken)
+    check code == 201
+    let image = gradientJpeg(8, 8)
+    check upload("acme", mint(AcmeToken, baseSpec()), image)[0] == 202 # the old one still signs
+    signing[AcmeToken] = ("acme", added["secret"].getStr())
+    check upload("acme", mint(AcmeToken, baseSpec()), image)[0] == 202
+    check upload("acme", mint(AcmeToken, baseSpec(), keyId = "next"), image)[0] == 202
+    check upload("acme", mint(AcmeToken, baseSpec(), keyId = "main"), image)[0] == 401
+    check call(HttpDelete, "/v1/secrets/main", AcmeToken)[0] == 204
+    signing[AcmeToken] = ("acme", old)
+    check upload("acme", mint(AcmeToken, baseSpec()), image)[0] == 401
+    signing[AcmeToken] = ("acme", added["secret"].getStr())
+
+  test "the tenant lists its jobs, also by the start of their names":
+    let prefix = "batch" & randomToken(3) & "-"
+    for n in 1 .. 3:
+      check upload("acme", mint(AcmeToken, baseSpec(), id = prefix & $n), gradientJpeg(8, 8))[0] == 202
+    for n in 1 .. 3: discard waitForJob(prefix & $n, AcmeToken)
+    proc names(query: string): seq[string] =
+      let (code, body) = call(HttpGet, "/v1/jobs?" & query, AcmeToken)
+      doAssert code == 200, $body
+      for job in body["jobs"]: result.add job["uploadId"].getStr()
+    check names("uploadIdPrefix=" & prefix) == @[prefix & "3", prefix & "2", prefix & "1"] # newest first
+    check names("uploadIdPrefix=" & prefix & "&limit=1") == @[prefix & "3"]
+    check names("uploadIdPrefix=" & prefix & "&status=succeeded").len == 3
+    check names("uploadIdPrefix=" & prefix & "&status=failed").len == 0
+    check names("limit=500").len > 3
+    check call(HttpGet, "/v1/jobs?status=done", AcmeToken)[0] == 400
+    check call(HttpGet, "/v1/jobs?limit=0", AcmeToken)[0] == 400
+    check call(HttpGet, "/v1/jobs?uploadIdPrefix=" & prefix, BetaToken)[1]["jobs"].len == 0
+    check call(HttpGet, "/v1/jobs/" & prefix & "1", BetaToken)[0] == 404
+
+  test "browsers of other sites may upload and ask":
+    let client = newAsyncHttpClient()
+    let preflight = waitFor client.request(Base & "/v1/jobs", HttpOptions)
+    check preflight.code == Http204
+    check preflight.headers["Access-Control-Allow-Origin"] == "*"
+    check "X-Pixerver-Tenant" in $preflight.headers["Access-Control-Allow-Headers"]
+    check "Authorization" in $preflight.headers["Access-Control-Allow-Headers"]
+    let refused = waitFor client.get(Base & "/v1/jobs/" & newJobId())
+    check refused.code == Http401
+    check refused.headers["Access-Control-Allow-Origin"] == "*" # or the page cannot see why
+    let settings = waitFor client.get(Base & "/v1/tenant")
+    check not settings.headers.hasKey("Access-Control-Allow-Origin") # never from a browser
+    client.close()
+
+  test "the request as a form field no longer works":
+    let (code, body) = oldSubmit(AcmeToken, gradientJpeg(8, 8), baseSpec())
+    check code == 403
+    check "upload token" in body["error"].getStr()
+
   test "keys and jobs are isolated per tenant":
     # beta has no keys, so acme's key names do not resolve for it
     let (code, body) = submit(BetaToken, gradientJpeg(8, 8), baseSpec())
     check code == 400
     check "dir-config" in body["error"].getStr()
     let (_, accepted) = submit(AcmeToken, gradientJpeg(8, 8), baseSpec())
-    let id = accepted["jobId"].getStr()
+    let id = accepted["uploadId"].getStr()
     discard waitForJob(id, AcmeToken)
     check call(HttpGet, "/v1/jobs/" & id, BetaToken)[0] == 404
 

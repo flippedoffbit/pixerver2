@@ -1,4 +1,4 @@
-import std/[json, options, os, strutils, times]
+import std/[json, options, os, strutils, tables, times]
 import unittest
 
 import pixerver2/jobs
@@ -14,12 +14,18 @@ suite "state database":
   test "tenants and keys survive reopening":
     var db = openStateDb(path)
     db.transaction:
-      db.saveTenant("acme", "acme-token-0123456789abcdefgh", @["*.acme.com"])
+      db.saveTenant("acme", @["*.acme.com"], """{"maxTokenSeconds":600}""")
+      db.saveTenantToken("acme", "t1", tokenHash("acme-token-0123456789abcdefgh"))
+      db.saveSecret("acme", "2026", "a-signing-secret-0123456789abcdef")
+      db.saveSecret("acme", "old", "another-secret-0123456789abcdefgh")
       db.saveKey("acme", "dir", """{"path":"out"}""")
       db.saveKey("acme", "logo", "binary\0with\0nuls")
-      db.saveTenant("beta", "beta-token-0123456789abcdefgh", @[])
+      db.saveTenant("beta", @[])
+      db.saveTenantToken("beta", "t1", tokenHash("beta-token-0123456789abcdefgh"))
       db.saveKey("beta", "dir", "x")
     db.saveKey("acme", "dir", """{"path":"elsewhere"}""") # upsert
+    db.deleteSecret("acme", "old")
+    db.saveTenant("acme", @["*.acme.com"], """{"maxTokenSeconds":900}""") # keeps the rest
     db.close()
 
     db = openStateDb(path)
@@ -29,6 +35,12 @@ suite "state database":
     check acme.allowedHosts == @["*.acme.com"]
     check acme.getKey("dir") == some("""{"path":"elsewhere"}""")
     check acme.getKey("logo") == some("binary\0with\0nuls")
+    check acme.secretIds() == @["2026"]
+    check acme.limits.maxTokenSeconds == 900
+    check store.authenticate("beta-token-0123456789abcdefgh").id == "beta"
+    check "acme-token" notin readFile(path) # only the hash is on the disk
+    db.deleteTenantToken("beta", "t1")
+    check db.loadTenantDocument()["tenants"]["beta"]["tokenHashes"].len == 0
     db.close()
 
   test "deleting a tenant removes its keys":
@@ -46,8 +58,23 @@ suite "state database":
     expect StateDbError:
       db.transaction:
         db.saveKey("acme", "half", "x")
-        db.saveTenant("dupe", "acme-token-0123456789abcdefgh", @[]) # token is UNIQUE
+        db.saveTenantToken("beta", "t9", tokenHash("acme-token-0123456789abcdefgh")) # in use
     check not db.loadTenantDocument()["tenants"]["acme"]["keys"].hasKey("half")
+    db.close()
+
+  test "a used upload token stays used until it expires":
+    let db = openStateDb(path)
+    db.enqueue("01dddddddddddddddddddddddd", "acme", "{}", "{}", "", 0, "avatar-42", 2000)
+    expect StateDbError: # and leaves nothing of the second job
+      db.enqueue("01eeeeeeeeeeeeeeeeeeeeeeee", "acme", "{}", "{}", "", 0, "avatar-42", 2000)
+    check "01eeeeeeeeeeeeeeeeeeeeeeee" notin db.queuedJobs()
+    db.enqueue("01ffffffffffffffffffffffff", "beta", "{}", "{}", "", 0, "avatar-42", 2000) # another tenant's
+    check db.usedUploadTokens(1999).len == 2
+    check db.usedUploadTokens(2001).len == 0
+    for (id, tenant) in [("01dddddddddddddddddddddddd", "acme"), ("01ffffffffffffffffffffffff", "beta")]:
+      db.dequeue(id)
+      db.saveJob(id, tenant, 1, "{}")
+    db.pruneJobs(2)
     db.close()
 
   test "the database file is private":

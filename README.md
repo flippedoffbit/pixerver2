@@ -1,8 +1,8 @@
 <p align="center">
-  <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary" width="100%"></a>
+  <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: self-hosted image upload pipeline, in one small static binary" width="100%"></a>
 </p>
 
-<h1 align="center">Self-hosted image conversion to AVIF, WebP and JPEG XL</h1>
+<h1 align="center">Self-hosted image uploads: converted to AVIF, WebP and JPEG XL, delivered to your storage</h1>
 
 <p align="center">
   <a href="https://github.com/flippedoffbit/pixerver2/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/flippedoffbit/pixerver2/test.yml?branch=main&style=flat-square&label=tests" alt="Test status"></a>
@@ -20,20 +20,24 @@
   <a href="#working-with-an-ai-assistant"><b>AI assistants</b></a>
 </p>
 
-Upload one image and get it back in every format and size you need, delivered
-to your storage. pixerver2 is a multi-tenant HTTP service, a command line
-converter, and a codec platform you extend by adding a folder.
+pixerver2 is an open source upload pipeline that small developers can host
+themselves. Your users upload a picture straight to it. It makes every format
+and size you asked for, writes them to your storage and tells your backend what
+happened. One server takes several apps or clients, each as its own tenant.
+
+It is also a command line converter, and a codec platform you extend by adding
+a folder.
 
 <table>
   <tr>
     <td width="33%" valign="top"><b>One file to deploy</b><br>Codecs, TLS, SFTP and SQLite are compiled in. The container image holds no shell and no libc.</td>
     <td width="33%" valign="top"><b>Your formats too</b><br>One Nim file adds a format to the service and the command line. C and C++ libraries work as well.</td>
-    <td width="33%" valign="top"><b>Made for untrusted uploads</b><br>Tokens are checked before an upload is read. Sizes are limited, private networks refused.</td>
+    <td width="33%" valign="top"><b>Made for untrusted uploads</b><br>Every upload needs a token signed by your backend that says what to do with it. It works once and is checked before the upload is read.</td>
   </tr>
   <tr>
     <td valign="top"><b>Good output</b><br>Color profiles are kept, EXIF orientation is applied, and resizing is Lanczos with correct transparency.</td>
     <td valign="top"><b>Delivers anywhere</b><br>Local disk, HTTP, S3 and compatible stores, Google Cloud, Azure Blob, FTP(S) and SFTP.</td>
-    <td valign="top"><b>Reports everything</b><br>Poll a job or get a callback. Every single write is reported, so partial failures are visible.</td>
+    <td valign="top"><b>Reports everything</b><br>Poll by your own name for the upload or get a callback. Failed writes are retried and every single one is reported.</td>
   </tr>
 </table>
 
@@ -107,42 +111,56 @@ docker run -p 8080:8080 -e PIXERVER_ADMIN_TOKEN -v pixerver-data:/data pixerver2
 </details>
 
 <details>
-<summary><b>Send a first job: one upload, two formats, two sizes</b></summary>
+<summary><b>Send a first upload: one file, two formats, two sizes</b></summary>
 
 In a second terminal with the same `PIXERVER_ADMIN_TOKEN`:
 
 ```sh
-# A tenant, and a key that says where its files go (./data/tenants/acme/out)
-ADMIN="Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-curl -X PUT localhost:8080/admin/v1/tenants/acme -H "$ADMIN" \
-  -d '{"token": "acme-token-0123456789abcdefgh"}'
-curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/dir -H "$ADMIN" \
-  -d '{"value": {"path": "out"}}'
+API=http://localhost:8080
 
-# One upload, two formats, two sizes
-curl localhost:8080/v1/jobs -H "Authorization: Bearer acme-token-0123456789abcdefgh" \
-  -F file=@photo.jpg -F 'request={
-    "backends": {"directory": {"configKey": "dir"}},
-    "resolutions": {"thumb": {"width": 200}, "large": {"width": 1600}},
-    "conversionJobs": [
-      {"type": "avif", "resolutions": ["thumb", "large"], "destinationBackends": ["directory"]},
-      {"type": "webp", "resolutions": ["thumb", "large"], "destinationBackends": ["directory"]}]}'
+# 1. You onboard a client. The answer has its tenant token (pxt_...), shown once.
+curl -X PUT $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+TENANT="Authorization: Bearer pxt_..."
+
+# 2. The client's backend gets a signing secret (pxs_...) and says where files go.
+curl -X PUT $API/v1/secrets/main -H "$TENANT"
+curl -X PUT $API/v1/keys/dir -H "$TENANT" -d '{"value": {"path": "out"}}'
+
+# 3. For each upload, the client's backend signs what is to be done with it.
+cat > request.json <<'EOF'
+{"backends": {"directory": {"configKey": "dir"}},
+ "resolutions": {"thumb": {"width": 200}, "large": {"width": 1600}},
+ "conversionJobs": [
+   {"type": "avif", "resolutions": ["thumb", "large"], "destinationBackends": ["directory"]},
+   {"type": "webp", "resolutions": ["thumb", "large"], "destinationBackends": ["directory"]}]}
+EOF
+export PIXERVER_SIGNING_SECRET=pxs_...
+UPLOAD=$(build/pixerver2 token --id avatar-42 request.json)
+
+# 4. The client's user uploads with that token, straight to the service.
+curl $API/v1/jobs -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD" -F file=@photo.jpg
+
+# 5. The client asks by its own name for the upload. Files are in data/tenants/acme/out/avatar-42/.
+curl $API/v1/jobs/avatar-42 -H "$TENANT"
 ```
 
-The answer has a `statusUrl` to poll. The [API guide](docs/api.md) covers
-callbacks, watermarks, crops and every setting.
+An upload token is a JWT, so step 3 is [a few lines in any
+language](docs/examples.md#from-your-own-code). The [API guide](docs/api.md)
+covers callbacks, watermarks, crops and every setting.
 
 </details>
 
 ## What it is good for
 
-- **A website or app with uploads:** [AVIF and WebP in every width](docs/examples.md#responsive-images-for-a-website),
+- **Uploads straight from a browser or app:** your backend only [signs a
+  token](docs/examples.md#one-upload-many-files); the file never passes through it.
+- **A website or app with pictures:** [AVIF and WebP in every width](docs/examples.md#responsive-images-for-a-website),
   [square avatars](docs/examples.md#square-thumbnails) and [watermarks](docs/examples.md#watermarks) from one upload.
 - **Scripts and build steps:** convert [a file](docs/examples.md#convert-one-file),
   [a pipe](docs/examples.md#in-a-pipe) or [a whole folder](docs/examples.md#a-whole-folder).
 - **Your own storage:** deliver to [S3, R2 or MinIO](docs/examples.md#deliver-to-s3-r2-or-minio),
   Google Cloud, Azure, FTP or SFTP, and get [a callback](docs/examples.md#get-a-callback).
-- **Several customers on one server,** [kept apart](docs/examples.md#several-customers).
+- **Several apps or clients on one server,** [kept apart](docs/examples.md#several-clients).
 - **Unusual file types:** [add yours](docs/adding-a-format.md) and it works everywhere.
 
 Not for resizing while a visitor waits, video, or Windows.
@@ -190,7 +208,7 @@ destination never affects the others.
 
 ```mermaid
 flowchart LR
-  U[Upload] --> A[Check token<br>and request] --> D[Decode<br>once]
+  U[Upload] --> A[Check the signed<br>upload token] --> D[Decode<br>once]
   C[convert command] --> D
   D --> G[Orient, crop,<br>rotate] --> R[Resize,<br>watermark] --> E[Encode]
   E --> S[(Disk, S3, GCS,<br>Azure, HTTP,<br>FTP, SFTP)]
@@ -203,14 +221,14 @@ flowchart LR
 
 | Guide | What it covers |
 |---|---|
-| [Examples and use cases](docs/examples.md) | websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript, callbacks |
+| [Examples and use cases](docs/examples.md) | direct uploads, websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript, callbacks |
 | [Adding a format](docs/adding-a-format.md) | write a codec or file type, link a C library, test it |
 | [Command generator](https://flippedoffbit.github.io/pixerver2/) | pick options, copy the download, build and run commands |
 | [Building](docs/building.md) | `build.sh`, container image, HEIC, releases, updating libraries, troubleshooting |
-| [Jobs API](docs/api.md) | requests, output settings, watermarks, callbacks |
-| [Configuration](docs/configuration.md) | environment variables, tenants and keys, [hardware encoding](docs/configuration.md#hardware-encoding-experimental) (untested) |
+| [Jobs API](docs/api.md) | upload tokens, requests, output settings, watermarks, callbacks |
+| [Configuration](docs/configuration.md) | environment variables, tenants, tokens, secrets and keys, [hardware encoding](docs/configuration.md#hardware-encoding-experimental) (untested) |
 | [Storage](docs/storage.md) | every backend and its settings |
-| [Architecture](docs/architecture.md) | life of a request, source layout, tests, [examples](docs/architecture.md#examples) such as a CSV checker and a token server |
+| [Architecture](docs/architecture.md) | life of a request, source layout, tests, [examples](docs/architecture.md#examples) such as a CSV checker and a server that issues upload tokens |
 
 ## Working with an AI assistant
 

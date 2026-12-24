@@ -20,7 +20,8 @@ start from [one setup](#set-up-the-service) and build on each other.
 | convert a folder once | [a shell loop](#a-whole-folder) |
 | add uploads to an app | [the jobs API](#one-upload-many-files), with [polling](#wait-for-the-result) or [callbacks](#get-a-callback) |
 | store files in S3, R2, MinIO, Google Cloud or Azure | [a storage key](#deliver-to-s3-r2-or-minio) |
-| serve several customers from one server | [one tenant for each](#several-customers) |
+| let users upload straight from a browser or app | [signed upload tokens](#one-upload-many-files), made in [Python](#python-sign-a-token-on-your-backend) or [JavaScript](#javascript-sign-a-token-on-your-backend) |
+| serve several clients from one server | [one tenant for each](#several-clients) |
 | accept iPhone photos | a [build with HEIC](building.md#heic) |
 | support a file type nobody else does | [your own format](adding-a-format.md) |
 
@@ -111,6 +112,16 @@ The exit code is 0 when every output was written, 1 when a conversion failed and
 
 ## As a service
 
+Three kinds of people talk to the service, each with its own credential:
+
+| Who | Credential | What for |
+|---|---|---|
+| You, who run it | the admin token | onboard clients (tenants) |
+| A client's backend | its tenant token | set its signing secret and storage, see its jobs |
+| A client's user | an upload token, signed by that backend | upload one file |
+
+If the only client is your own app, you are the first two.
+
 ### Set up the service
 
 Start it in one terminal:
@@ -120,19 +131,37 @@ export PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24)
 pixerver2
 ```
 
-In another one with the same `PIXERVER_ADMIN_TOKEN`, create a tenant and a key
-that says where its files go, here `./data/tenants/acme/images`:
+### Onboard a client
+
+In another terminal with the same `PIXERVER_ADMIN_TOKEN`. The answer has the
+client's tenant token, which is shown this once:
 
 ```sh
 API=http://localhost:8080
-ADMIN="Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-TOKEN=$(openssl rand -hex 24)
+curl -sf -X PUT $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+# {"tenant":"acme","created":true,"allowedHosts":[],"token":"pxt_...","tokenId":"..."}
+```
 
-curl -f -X PUT $API/admin/v1/tenants/acme -H "$ADMIN" -d "{\"token\": \"$TOKEN\"}"
-curl -f -X PUT $API/admin/v1/tenants/acme/keys/files -H "$ADMIN" -d '{"value": {"path": "images"}}'
+Give that token to the client. Everything below is the client's own doing.
+
+### The client sets itself up
+
+A signing secret, which the service makes up and shows once, and a key that says
+where files go, here `./data/tenants/acme/images`:
+
+```sh
+TENANT="Authorization: Bearer pxt_..."     # the tenant token from above
+
+curl -sf -X PUT $API/v1/secrets/main -H "$TENANT"
+# {"id":"main","created":true,"secret":"pxs_..."}
+curl -sf -X PUT $API/v1/keys/files -H "$TENANT" -d '{"value": {"path": "images"}}'
+curl -sf $API/v1/tenant -H "$TENANT"
+# {"tenant":"acme",...,"secrets":["main"],"keys":1,"keyNames":["files"]}
 ```
 
 ### One upload, many files
+
+The request says what to make of an upload and where to store it:
 
 ```sh
 cat > request.json <<'EOF'
@@ -150,18 +179,34 @@ cat > request.json <<'EOF'
   ]
 }
 EOF
-JOB=$(curl -sf $API/v1/jobs -H "Authorization: Bearer $TOKEN" \
-  -F file=@photo.jpg -F "request=<request.json" | sed 's/.*"jobId": *"\([^"]*\)".*/\1/')
-echo "$JOB"
 ```
 
-This writes `$JOB/avif/thumb.avif`, `$JOB/avif/large.avif` and the same for WebP.
+The client's backend signs it into an upload token for one file. `--id` is the
+client's own name for the upload, such as the id of the record it belongs to:
+
+```sh
+export PIXERVER_SIGNING_SECRET=pxs_...     # the signing secret from above
+UPLOAD=$(pixerver2 token --id avatar-42 --minutes 10 request.json)
+```
+
+The client's user uploads with it, straight to the service:
+
+```sh
+curl -sf $API/v1/jobs -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD" -F file=@photo.jpg
+# {"jobId":"01...","uploadId":"avatar-42","status":"queued","statusUrl":"/v1/jobs/01..."}
+```
+
+This writes `avatar-42/avif/thumb.avif`, `avatar-42/avif/large.avif` and the same for
+WebP, so the client knows the names before the upload. The token works once: a
+second upload with it gets 409.
 
 ### Wait for the result
 
+The client's backend asks by its own name for the upload:
+
 ```sh
 while :; do
-  STATUS=$(curl -sf $API/v1/jobs/$JOB -H "Authorization: Bearer $TOKEN")
+  STATUS=$(curl -sf $API/v1/jobs/avatar-42 -H "$TENANT")
   case $STATUS in
     *'"status":"queued"'*|*'"status":"running"'*) sleep 1 ;;
     *) break ;;
@@ -171,35 +216,54 @@ echo "$STATUS"
 ```
 
 `succeeded` means that every file reached every destination. With `partial` some
-did; `outputs` says which, and why the others failed.
+did; `passed` and `failed` say which, and why the others failed.
+
+The user can ask too, with the upload token it has, about its own upload only:
+
+```sh
+curl -sf $API/v1/jobs/avatar-42 -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
+```
+
+### See all jobs
+
+```sh
+curl -sf "$API/v1/jobs?limit=20" -H "$TENANT"
+curl -sf "$API/v1/jobs?status=failed" -H "$TENANT"
+curl -sf "$API/v1/jobs?uploadIdPrefix=avatar-" -H "$TENANT"
+```
 
 ### Watermark, crop and keep the original
 
-Settings that you reuse live in keys, so a request only names them:
+Settings that are reused live in keys, so a request only names them:
 
 ```sh
 { printf '{"value": {"position": "bottom-right", "opacity": 0.6, "image": "'
   base64 < logo.png | tr -d '\n'
-  printf '"}}'; } | curl -f -X PUT $API/admin/v1/tenants/acme/keys/logo -H "$ADMIN" -d @-
-curl -f -X PUT $API/admin/v1/tenants/acme/keys/square -H "$ADMIN" -d '{"value": {"aspectRatio": "1:1"}}'
+  printf '"}}'; } | curl -sf -X PUT $API/v1/keys/logo -H "$TENANT" -d @-
+curl -sf -X PUT $API/v1/keys/square -H "$TENANT" -d '{"value": {"aspectRatio": "1:1"}}'
 
-curl -f $API/v1/jobs -H "Authorization: Bearer $TOKEN" -F file=@photo.jpg -F 'request={
+cat > product.json <<'EOF'
+{
   "backends": {"directory": {"configKey": "files"}},
   "transformers": {"watermark": "logo", "crop": "square"},
   "resolutions": {"shop": {"width": 800}},
   "keepOriginal": {"keep": true, "destinationBackend": "directory"},
   "conversionJobs": [{"type": "jpeg", "name": "product", "resolutions": ["shop"],
                       "transformers": ["crop", "watermark"],
-                      "destinationBackends": ["directory"]}]}'
+                      "destinationBackends": ["directory"]}]
+}
+EOF
+curl -sf $API/v1/jobs -H "X-Pixerver-Tenant: acme" -F file=@photo.jpg \
+  -H "Authorization: Bearer $(pixerver2 token --id product-7 product.json)"
 ```
 
 ### Deliver to S3, R2 or MinIO
 
 ```sh
-curl -f -X PUT $API/admin/v1/tenants/acme/keys/bucket -H "$ADMIN" -d '{"value": {
+curl -sf -X PUT $API/v1/keys/bucket -H "$TENANT" -d '{"value": {
   "bucket": "acme-media", "region": "auto", "prefix": "img",
   "endpoint": "https://ACCOUNT.r2.cloudflarestorage.com"}}'
-curl -f -X PUT $API/admin/v1/tenants/acme/keys/bucket-login -H "$ADMIN" -d '{"value": {
+curl -sf -X PUT $API/v1/keys/bucket-login -H "$TENANT" -d '{"value": {
   "accessKeyId": "...", "secretAccessKey": "..."}}'
 ```
 
@@ -208,29 +272,53 @@ Then name the backend in requests:
 Leave `endpoint` out for Amazon S3. One request can use several backends at once.
 The [storage guide](storage.md) has Google Cloud, Azure, HTTP, FTP and SFTP.
 
-### Several customers
+### Several clients
 
-Each tenant has its own token, keys, jobs and folder, and cannot see another
-one's. `allowedHosts` limits where its files and callbacks may go:
+Each tenant has its own tokens, secrets, keys, jobs and folder, and cannot see
+another one's. `allowedHosts` limits where its files and callbacks may go:
 
 ```sh
-curl -f -X PUT $API/admin/v1/tenants/globex -H "$ADMIN" \
-  -d "{\"token\": \"$(openssl rand -hex 24)\", \"allowedHosts\": [\"*.globex.com\"]}"
+curl -sf -X PUT $API/admin/v1/tenants/globex -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" \
+  -d '{"allowedHosts": ["*.globex.com"]}'
+```
+
+### Replace a token or a secret without a gap
+
+Two tenant tokens can be valid at once, and several signing secrets:
+
+```sh
+# You: issue a second tenant token, and revoke the first one when the client has switched
+curl -sf -X POST $API/admin/v1/tenants/acme/tokens -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+curl -sf $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"   # "tokens": the ids
+curl -sf -X DELETE $API/admin/v1/tenants/acme/tokens/TOKEN_ID -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+
+# The client: add a secret, sign with it, then delete the old one
+curl -sf -X PUT $API/v1/secrets/2027 -H "$TENANT"
+curl -sf -X DELETE $API/v1/secrets/main -H "$TENANT"
 ```
 
 ## From your own code
 
-### Python: upload and wait
+An upload token is a JWT signed with HS256, so every JWT library can make one.
+Its claims are the request plus `jti`, your name for the upload, and `exp`.
 
-With `pip install requests`:
+### Python: sign a token on your backend
+
+With the standard library only; `jwt.encode(claims, secret, "HS256")` of PyJWT
+gives the same:
 
 ```python
-import json, os, time
-import requests
+import base64, hashlib, hmac, json, os, time
 
-API = "http://localhost:8080"
-session = requests.Session()
-session.headers["Authorization"] = "Bearer " + os.environ["TOKEN"]
+def part(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+def upload_token(secret: str, upload_id: str, request: dict, minutes: int = 10, reference=None) -> str:
+    claims = dict(request, jti=upload_id, exp=int(time.time()) + minutes * 60)
+    if reference is not None:
+        claims["reference"] = reference          # comes back in the report and the callback
+    signed = part(b'{"alg":"HS256","typ":"JWT"}') + "." + part(json.dumps(claims).encode())
+    return signed + "." + part(hmac.new(secret.encode(), signed.encode(), hashlib.sha256).digest())
 
 request = {
     "backends": {"directory": {"configKey": "files"}},
@@ -238,42 +326,50 @@ request = {
     "conversionJobs": [{"type": "avif", "resolutions": ["web"],
                         "destinationBackends": ["directory"]}],
 }
-with open("photo.jpg", "rb") as photo:
-    answer = session.post(API + "/v1/jobs", files={"file": photo},
-                          data={"request": json.dumps(request)})
-answer.raise_for_status()  # 400 names the mistake in the request
-job = answer.json()
-
-while job["status"] in ("queued", "running"):
-    time.sleep(0.5)
-    job = session.get(API + "/v1/jobs/" + job["jobId"]).json()
-
-for output in job.get("outputs", []):
-    for target in output["destinations"]:
-        print(target["status"], target.get("key"), target.get("error", ""))
+print(upload_token(os.environ["PIXERVER_SIGNING_SECRET"], "post-1001", request,
+                   reference={"user": 7}))
 ```
 
-### JavaScript
+Give the token to the user's browser or app, together with your tenant's name.
 
-In Node 20 or newer, or on any server with `fetch`:
+### JavaScript: sign a token on your backend
+
+In Node 20 or newer:
 
 ```js
-import { readFile } from "node:fs/promises";
+import { createHmac } from "node:crypto";
 
-const form = new FormData();
-form.append("file", new Blob([await readFile("photo.jpg")]), "photo.jpg");
-form.append("request", JSON.stringify({
-  backends: { directory: { configKey: "files" } },
-  resolutions: { web: { width: 1200 } },
-  conversionJobs: [{ type: "webp", resolutions: ["web"], destinationBackends: ["directory"] }],
-}));
-const answer = await fetch("http://localhost:8080/v1/jobs", {
-  method: "POST", body: form, headers: { Authorization: "Bearer " + process.env.TOKEN },
-});
-console.log(answer.status, await answer.json());
+const part = (data) => Buffer.from(data).toString("base64url");
+
+export function uploadToken(secret, uploadId, request, minutes = 10) {
+  const claims = { ...request, jti: uploadId, exp: Math.floor(Date.now() / 1000) + minutes * 60 };
+  const signed = part('{"alg":"HS256","typ":"JWT"}') + "." + part(JSON.stringify(claims));
+  return signed + "." + createHmac("sha256", secret).update(signed).digest("base64url");
+}
 ```
 
-Keep the token on your server; do not send it to browsers.
+### JavaScript: upload and wait, in a browser or in Node
+
+This is what runs on the user's side. It only ever sees the upload token:
+
+```js
+export async function upload(api, tenant, token, file) {
+  const headers = { "X-Pixerver-Tenant": tenant, Authorization: "Bearer " + token };
+  const form = new FormData();
+  form.append("file", file);
+  const answer = await fetch(api + "/v1/jobs", { method: "POST", body: form, headers });
+  let job = await answer.json();
+  if (!answer.ok) throw new Error(job.error);   // 400 names the mistake, 409: used before
+  while (job.status === "queued" || job.status === "running") {
+    await new Promise((done) => setTimeout(done, 500));
+    job = await (await fetch(api + "/v1/jobs/" + job.jobId, { headers })).json();
+  }
+  return job;
+}
+```
+
+Keep the tenant token and the signing secret on your server; a browser gets
+upload tokens only.
 
 ### Get a callback
 
@@ -295,14 +391,14 @@ class Receiver(BaseHTTPRequestHandler):
             self.end_headers()
             return
         job = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        print(job["jobId"], job["status"], flush=True)
+        print(job["uploadId"], job["status"], job.get("reference"), flush=True)
         self.send_response(204)
         self.end_headers()
 
 HTTPServer(("127.0.0.1", 9000), Receiver).serve_forever()
 ```
 
-A callback can arrive twice, so use `jobId` to recognize it. Callbacks to your
+A callback can arrive twice, so use `uploadId` to recognize it. Callbacks to your
 own computer or a private network need `PIXERVER_ALLOW_PRIVATE_NETWORKS=true`
 on the service.
 
@@ -315,6 +411,6 @@ on the service.
   you previews in every size and format, with storage and callbacks.
 - **The web toolkit alone** has nothing to do with images. The
   [example programs](architecture.md#examples) check CSV uploads and issue
-  tokens over a Unix socket.
+  upload tokens over a Unix socket.
 - **A graphics card** can encode AVIF: [experimental and
   untested](configuration.md#hardware-encoding-experimental).

@@ -59,12 +59,13 @@ type
 
   JobPlan* = object
     jobId*: string
+    keyPrefix*: string ## first part of every stored file's name: the upload id, or the job id
     tenantId*: string
     dataDir*: string
     sourceHint*: string ## upload content type or file extension
     backends*: seq[BackendTarget]
     keepOriginal*: bool
-    originalBackends*: seq[string]
+    originalBackends*: seq[string] ## empty: the service's private folder
     outputs*: seq[OutputPlan]
     allowPrivateNetworks*: bool ## outbound policy for network backends
     allowedHosts*: seq[string]  ## tenant host allowlist (empty: any)
@@ -225,12 +226,14 @@ proc parseCallback(tenant: Tenant; spec: JsonNode; allowHttps: bool;
 
 proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: string;
                 allowHttpsCallbacks = false;
-                allowPrivateNetworks = false): tuple[plan: JobPlan, callback: CallbackPlan] =
+                allowPrivateNetworks = false;
+                keepOriginals = true; keyPrefix = ""): tuple[plan: JobPlan, callback: CallbackPlan] =
   ## Validates `spec` and resolves every key reference for `tenant`.
   ## Raises `SpecError` with a message safe to return to the client.
   if spec == nil or spec.kind != JObject:
     fail("request must be a JSON object")
-  var plan = JobPlan(jobId: jobId, tenantId: tenant.id, dataDir: dataDir,
+  var plan = JobPlan(jobId: jobId, keyPrefix: (if keyPrefix.len > 0: keyPrefix else: jobId),
+                     tenantId: tenant.id, dataDir: dataDir,
                      sourceHint: sourceHint, allowPrivateNetworks: allowPrivateNetworks,
                      allowedHosts: tenant.allowedHosts)
   let policy = NetPolicy(allowPrivate: allowPrivateNetworks, allowedHosts: tenant.allowedHosts)
@@ -245,17 +248,18 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
   var keep = spec.field("keepOriginal")
   if keep == nil:
     keep = spec.field("keepOrginal") # accepted spelling from early configs
-  if keep != nil and keep.kind != JNull:
+  plan.keepOriginal = keepOriginals
+  if keep != nil and keep.kind == JBool:
+    plan.keepOriginal = keep.getBool()
+  elif keep != nil and keep.kind != JNull:
     if keep.kind != JObject:
-      fail("keepOriginal must be an object")
-    plan.keepOriginal = boolValue(keep.field("keep"), "keepOriginal.keep", false)
+      fail("keepOriginal must be true, false or an object")
+    plan.keepOriginal = boolValue(keep.field("keep"), "keepOriginal.keep", true)
     if plan.keepOriginal:
       var dest = keep.field("destinationBackends")
       if dest == nil:
         dest = keep.field("destinationBackend")
       plan.originalBackends = stringList(dest, "keepOriginal.destinationBackend")
-      if plan.originalBackends.len == 0:
-        fail("keepOriginal.destinationBackend is required when keep is true")
       for name in plan.originalBackends:
         if name notin backendNames:
           fail("keepOriginal.destinationBackend: '" & name & "' is not in backends")

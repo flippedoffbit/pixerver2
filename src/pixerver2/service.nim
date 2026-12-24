@@ -3,11 +3,17 @@
 ##   PIXERVER_HOST                 listen address (default 0.0.0.0)
 ##   PIXERVER_PORT                 listen port (default 8080)
 ##   PIXERVER_DATA_DIR             root for the directory backend (default ./data)
-##   PIXERVER_ADMIN_TOKEN          enables the admin API when set
+##   PIXERVER_ADMIN_TOKEN          the operator's token; enables the admin API,
+##                                 which onboards tenants
 ##   PIXERVER_WORKERS              processing threads (default: CPU count)
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
-##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##   PIXERVER_MAX_PENDING_PER_TENANT  the same for one tenant (default: half of it)
+##   PIXERVER_MAX_IMAGE_MEGAPIXELS    largest image that is decoded (default 128)
+##   PIXERVER_JOB_RETENTION_DAYS   days finished jobs stay pollable (default 1)
+##   PIXERVER_KEEP_ORIGINALS       "false": keep uploads only when a request asks
+##   PIXERVER_JOB_RETRY_MIN        minutes before each retry of failed writes
+##                                 (default "1,5,30"; "off" for none)
 ##   PIXERVER_TENANTS_FILE         JSON file seeding tenants and keys at startup
 ##                                 (see tenants.loadTenants)
 ##   PIXERVER_STATE_DB             SQLite file holding tenants, keys and job
@@ -21,6 +27,7 @@
 ##
 ##   pixerver2 [serve]       run the service
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
+##   pixerver2 token ...     sign an upload token, as a tenant's backend does
 ##   pixerver2 formats       list the image formats of this build
 ##   pixerver2 hardware      try the experimental hardware encoders
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
@@ -28,7 +35,7 @@
 ##   pixerver2 version       print the version
 ##   pixerver2 help          list the subcommands
 
-import std/[asyncdispatch, cpuinfo, httpclient, json, options, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, httpclient, json, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -38,16 +45,19 @@ const Version* = NimblePkgVersion
 import pixerver2/api
 import pixerver2/cli
 from pixerver2/imagecodecs/avif import tryHardware
+from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit
 import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
 import pixerver2/server
 import pixerver2/statedb
 import pixerver2/tenants
+import pixerver2/tokencli
 
 const Usage = """
 usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
        pixerver2 convert IN OUT...    convert image files (--help lists the options)
+       pixerver2 token REQUEST.json   sign an upload token (--help lists the options)
        pixerver2 formats              list the image formats this build reads and writes
        pixerver2 hardware             try the experimental hardware encoders
        pixerver2 healthcheck          exit 0 when the local service is healthy
@@ -74,10 +84,21 @@ proc healthcheck(): int =
     client.close()
 
 when defined(posix):
+  var stopRequested {.volatile.}: bool
+
   proc onTerminate(sig: cint) {.noconv.} =
     # As PID 1 in a container, signals without a handler are ignored, so
     # `docker stop` would wait for its timeout and then SIGKILL. Every
-    # database change is its own transaction, so there is nothing to flush.
+    # database change is its own transaction, so ending here loses nothing.
+    if stopRequested or sig == SIGALRM:
+      exitnow(0)
+    stopRequested = true
+    discard alarm(3) # in case the event loop does not get to it
+
+  proc stopOnRequest(manager: JobManager) {.async.} =
+    while not stopRequested:
+      await sleepAsync(50)
+    manager.noteCleanStop()
     exitnow(0)
 
 proc runService*() =
@@ -87,6 +108,8 @@ proc runService*() =
       quit(healthcheck())
     of "convert":
       quit(runConvert(commandLineParams()[1 .. ^1]))
+    of "token":
+      quit(runToken(commandLineParams()[1 .. ^1]))
     of "formats":
       printFormats()
       quit(0)
@@ -106,6 +129,7 @@ proc runService*() =
   when defined(posix):
     discard signal(SIGTERM, onTerminate)
     discard signal(SIGINT, onTerminate)
+    discard signal(SIGALRM, onTerminate)
 
   let host = getEnv("PIXERVER_HOST", "0.0.0.0")
   let port = envInt("PIXERVER_PORT", 8080)
@@ -114,7 +138,19 @@ proc runService*() =
   let workers = envInt("PIXERVER_WORKERS", max(1, countProcessors()))
   let maxUpload = envInt("PIXERVER_MAX_UPLOAD_MB", 100) * 1024 * 1024
   let maxPending = envInt("PIXERVER_MAX_PENDING_JOBS", 1000)
-  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN", 1440))
+  # The setting in minutes is older and still works.
+  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN",
+    envInt("PIXERVER_JOB_RETENTION_DAYS", 1) * 1440))
+  let retries = getEnv("PIXERVER_JOB_RETRY_MIN", "1,5,30").strip()
+  var retryDelays: seq[Duration]
+  if retries.toLowerAscii() notin ["", "off", "none", "0"]:
+    for part in retries.split(','):
+      try:
+        let minutes = parseInt(part.strip())
+        if minutes notin 0 .. 10_080: raise newException(ValueError, "")
+        retryDelays.add initDuration(minutes = minutes)
+      except ValueError:
+        quit("PIXERVER_JOB_RETRY_MIN must be minutes separated by commas, such as 1,5,30, or off", 2)
   let allowPrivate = getEnv("PIXERVER_ALLOW_PRIVATE_NETWORKS").strip().toLowerAscii() in
     ["1", "true", "yes"]
 
@@ -130,8 +166,17 @@ proc runService*() =
     quit(e.msg, 2)
 
   createDir(dataDir)
+  let megapixels = envInt("PIXERVER_MAX_IMAGE_MEGAPIXELS", 128)
+  if megapixels notin 1 .. MaxDecodePixels div 1_000_000:
+    quit("PIXERVER_MAX_IMAGE_MEGAPIXELS must be between 1 and " & $(MaxDecodePixels div 1_000_000), 2)
+  decodePixelLimit = megapixels * 1_000_000
   let manager = newJobManager(workers, retention, maxPending)
+  manager.maxPendingPerTenant = max(1, envInt("PIXERVER_MAX_PENDING_PER_TENANT",
+                                              manager.maxPendingPerTenant))
+  manager.retryDelays = retryDelays
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
+  app.keepOriginals = getEnv("PIXERVER_KEEP_ORIGINALS").strip().toLowerAscii() notin
+    ["0", "false", "no", "off"]
   if allowPrivate:
     echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
   let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
@@ -149,15 +194,12 @@ proc runService*() =
       elif tenantsFile.len > 0:
         let doc = parseFile(tenantsFile)
         let count = app.tenants.loadTenants(doc)
-        app.db.transaction:
-          for id, entry in doc["tenants"].pairs:
-            app.db.saveTenant(id, entry["token"].getStr(), app.tenants.getTenant(id).allowedHosts)
-            for name in app.tenants.getTenant(id).keyNames():
-              app.db.saveKey(id, name, app.tenants.getTenant(id).getKey(name).get())
+        for id in app.tenants.tenantIds():
+          app.persistTenant(app.tenants.getTenant(id))
         echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
       let jobs = app.restoreJobs()
       if jobs > 0:
-        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " still to do"
+        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " to run now, ", manager.waitingJobs, " waiting for a retry"
     except CatchableError as e:
       quit("could not use the state database " & path & ": " & e.msg, 2)
   elif tenantsFile.len > 0:
@@ -171,4 +213,6 @@ proc runService*() =
   mountApi(s, app)
   echo "pixerver2: ", workers, " workers, data in ", dataDir,
     (if HeicSupported: "" else: ", built without HEIC input")
+  when defined(posix):
+    asyncCheck stopOnRequest(manager)
   waitFor s.start()
