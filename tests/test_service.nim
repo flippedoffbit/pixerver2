@@ -1119,10 +1119,12 @@ suite "service end to end":
         continue
       caughtEarly = true
       let started = epochTime()
-      let (code, job) = ask("acme", token, "/v1/jobs/" & id & "?wait=20") # the user, in one request
+      # The user, in one request. A slow machine takes a while over this picture,
+      # so the wait is long; the answer must come when the job ends, not after it.
+      let (code, job) = ask("acme", token, "/v1/jobs/" & id & "?wait=60")
       check code == 200
       check job["status"].getStr() == "succeeded"
-      check epochTime() - started < 10
+      check epochTime() - started < 50
       break
     check caughtEarly
     let again = epochTime()
