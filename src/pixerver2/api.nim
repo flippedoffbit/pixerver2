@@ -48,6 +48,17 @@ proc newApp*(jobs: JobManager; dataDir, adminToken: string;
       dataDir: dataDir, maxUploadBytes: maxUploadBytes,
       allowPrivateNetworks: allowPrivateNetworks)
 
+proc restoreJobs*(app: App): int =
+  ## Continues after a restart. The tenants have to be loaded.
+  app.jobs.restoreJobs(proc(tenantId, jobId, request, hint: string):
+      tuple[plan: JobPlan, callback: CallbackPlan] =
+    let tenant = app.tenants.getTenant(tenantId)
+    if tenant == nil:
+      raise newException(SpecError, "the tenant was removed")
+    buildPlan(tenant, parseJson(request), jobId, app.dataDir, hint,
+              allowHttpsCallbacks = defined(ssl),
+              allowPrivateNetworks = app.allowPrivateNetworks))
+
 proc bearerToken(ctx: Context): string =
   let value = ctx.header("authorization").strip()
   if value.len > 7 and value[0 .. 6].toLowerAscii() == "bearer ":
@@ -140,9 +151,13 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http400, getCurrentExceptionMsg())
       return
     try:
-      discard app.jobs.submit(plan, callback, upload.data)
+      discard app.jobs.submit(plan, callback, upload.data, specText)
     except QueueFullError as e:
       await ctx.fail(Http503, e.msg)
+      return
+    except StateDbError as e:
+      echo "pixerver2: could not queue a job: ", e.msg
+      await ctx.fail(Http503, "the job could not be saved; retry later")
       return
     await ctx.json(%*{"jobId": jobId, "status": "queued",
                       "statusUrl": "/v1/jobs/" & jobId}, Http202)

@@ -5,6 +5,11 @@
 ## over a channel and send progress events back, which the server thread
 ## drains in a polling loop. Nothing shared is mutated across threads.
 ##
+## With a state database, a job is saved before it is accepted: its request in
+## the database and its upload in a file beside it, which is also where the
+## worker reads it from. After a restart, `restoreJobs` queues unfinished jobs
+## and undelivered callbacks again.
+##
 ## Results are kept in memory for `retention` after they finish, for polling.
 ## When the request named a callback URL, the final result is POSTed there
 ## (with the tenant's callback bearer token) by a small pool of callback
@@ -14,6 +19,7 @@ import std/[asyncdispatch, atomics, json, os, strutils, tables, times]
 
 import pixerver2/curl
 import pixerver2/httpout
+import pixerver2/ids
 import pixerver2/netpolicy
 import pixerver2/pipeline
 import pixerver2/spec
@@ -46,9 +52,11 @@ type
     callbackAttempts*: int
     callbackError*: string
     stored: JsonNode ## restored from the state database after a restart
+    queued: bool     ## has a row in the database's queue
 
   WorkItem = object
     plan: JobPlan
+    path: string  ## file holding the upload; empty when it is in `data`
     data: pointer ## allocShared buffer owned by the worker once sent
     len: int
 
@@ -103,7 +111,10 @@ proc workerLoop() {.thread.} =
     workEvents.send(WorkEvent(kind: eventStarted, jobId: item.plan.jobId))
     var report: JobReport
     try:
-      if item.len > 0:
+      if item.path.len > 0:
+        let upload = readFile(item.path)
+        report = processJob(item.plan, upload.toOpenArrayByte(0, upload.high))
+      elif item.len > 0:
         report = processJob(item.plan,
           toOpenArray(cast[ptr UncheckedArray[uint8]](item.data), 0, item.len - 1))
       else:
@@ -141,6 +152,11 @@ proc toJson(o: OutputReport): JsonNode =
   for d in o.destinations: dests.add toJson(d)
   result["destinations"] = dests
 
+proc callbackJson(rec: JobRecord): JsonNode =
+  result = %*{"status": $rec.callbackStatus, "attempts": rec.callbackAttempts}
+  if rec.callbackError.len > 0:
+    result["error"] = %rec.callbackError
+
 proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
   ## Public view of a job. Never includes resolved keys or credentials.
   if rec.stored != nil:
@@ -172,10 +188,7 @@ proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
     result["summary"] = %*{"succeeded": r.succeeded, "failed": r.failed,
                            "processingMs": r.processingMs}
   if includeCallback and rec.callback.url.len > 0:
-    result["callback"] = %*{"status": $rec.callbackStatus,
-                            "attempts": rec.callbackAttempts}
-    if rec.callbackError.len > 0:
-      result["callback"]["error"] = %rec.callbackError
+    result["callback"] = rec.callbackJson()
 
 # ---------------------------------------------------------------------------
 # Callbacks
@@ -255,19 +268,94 @@ proc persist(m: JobManager; rec: JobRecord) =
   except StateDbError as e:
     echo "pixerver2: could not save job ", rec.id, ": ", e.msg
 
-proc restoreJobs*(m: JobManager): int =
-  ## Loads saved job records so they can still be polled. Jobs that were
-  ## queued or running when the service stopped are marked failed, and
-  ## callbacks still pending are marked failed too (they are not resent).
+proc dequeue(m: JobManager; rec: JobRecord) =
+  if rec.queued:
+    try:
+      m.db.dequeue(rec.id)
+      rec.queued = false
+    except StateDbError as e:
+      echo "pixerver2: could not remove job ", rec.id, " from the queue: ", e.msg
+
+proc settle(m: JobManager; rec: JobRecord; report: JobReport) =
+  ## Records the result, then drops what was kept to run the job again. The
+  ## queue entry stays until the callback is delivered, for sending it again.
+  rec.report = report
+  rec.finishedAt = getTime()
+  rec.status =
+    case report.outcome
+    of outcomeSucceeded: statusSucceeded
+    of outcomePartial: statusPartial
+    of outcomeFailed: statusFailed
+  if rec.callback.url.len > 0:
+    m.queueCallback(rec)
+  m.persist(rec)
+  if rec.callback.url.len == 0:
+    m.dequeue(rec)
+  if m.db != nil:
+    m.db.deleteUpload(rec.id)
+
+type RebuildProc* = proc(tenantId, jobId, request, hint: string):
+  tuple[plan: JobPlan, callback: CallbackPlan] {.closure.}
+  ## Turns a saved request into a plan again, with the tenant's current keys.
+  ## Raises when that is no longer possible.
+
+const
+  MaxStarts = 3
+    ## An image that brings the whole process down must not do so forever.
+  MaxRestarts = 10
+    ## The same for a crash so early that the start was not recorded.
+
+proc resume(m: JobManager; rec: JobRecord; saved: QueuedJob; rebuild: RebuildProc) =
+  ## Queues an unfinished job again, or fails it with a reason.
+  var plan: JobPlan
+  var problem = ""
+  try:
+    (plan, rec.callback) = rebuild(rec.tenantId, rec.id, saved.request, saved.hint)
+  except CatchableError as e:
+    problem = "the job could not be resumed after a restart: " & e.msg
+  if problem.len == 0:
+    if saved.starts >= MaxStarts:
+      problem = "the service stopped " & $saved.starts & " times while this job was running"
+    elif saved.restarts >= MaxRestarts:
+      problem = "the service restarted " & $saved.restarts & " times before this job finished"
+    else:
+      let path = m.db.uploadPath(rec.id)
+      var size = -1'i64
+      try: size = getFileSize(path)
+      except OSError: discard
+      if size == saved.bytes:
+        inc m.pending
+        workQueue.send(WorkItem(plan: plan, path: path))
+        return
+      problem = "the upload was lost in a restart; submit it again"
+  m.settle(rec, JobReport(outcome: outcomeFailed, error: problem))
+
+proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
+  ## Loads saved job records so they can still be polled, and continues where
+  ## the service stopped: unfinished jobs run again from the start under the
+  ## same id, and pending callbacks are sent again.
   if m.db == nil:
     return
   let cutoff = (getTime() - m.retention).toUnixMs()
   m.db.pruneJobs(cutoff)
+  let queue = if rebuild == nil: initTable[string, QueuedJob]() else: m.db.queuedJobs()
+  if queue.len > 0:
+    m.db.countRestart()
+  var known: seq[string]
   for (id, tenantId, finishedAtMs, record) in m.db.jobs():
     var view: JsonNode
     try:
       view = parseJson(record)
     except JsonParsingError:
+      continue
+    known.add id
+    if finishedAtMs == 0 and id in queue:
+      let rec = JobRecord(id: id, tenantId: tenantId, status: statusQueued, queued: true)
+      try: rec.createdAt = parse(view{"createdAt"}.getStr(), "yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", utc()).toTime()
+      except TimeParseError: rec.createdAt = getTime()
+      m.jobs[id] = rec
+      m.resume(rec, queue[id], rebuild)
+      inc result
       continue
     var finished = finishedAtMs
     var changed = false
@@ -277,7 +365,12 @@ proc restoreJobs*(m: JobManager): int =
       view["error"] = %"the service restarted before this job finished; submit it again"
       view["finishedAt"] = %getTime().utc.format("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'")
       changed = true
-    if view.hasKey("callback") and view["callback"]{"status"}.getStr() == "pending":
+    var callback: CallbackPlan
+    if view.hasKey("callback") and view["callback"]{"status"}.getStr() == "pending" and id in queue:
+      try: callback = rebuild(tenantId, id, queue[id].request, queue[id].hint).callback
+      except CatchableError: discard # reported below
+    if view.hasKey("callback") and view["callback"]{"status"}.getStr() == "pending" and
+        callback.url.len == 0:
       view["callback"]["status"] = %"failed"
       view["callback"]["error"] = %"the service restarted before the callback was delivered"
       changed = true
@@ -287,12 +380,25 @@ proc restoreJobs*(m: JobManager): int =
     let rec = JobRecord(id: id, tenantId: tenantId, stored: view, status: status,
                         finishedAt: fromUnix(finished div 1000) +
                                     initDuration(milliseconds = finished mod 1000),
-                        callbackStatus: callbackNone)
+                        callback: callback, callbackStatus: callbackNone, queued: id in queue)
     m.jobs[id] = rec
+    if callback.url.len > 0:
+      m.queueCallback(rec)
+    else:
+      m.dequeue(rec)
     if changed:
       try: m.db.saveJob(id, tenantId, finished, $view)
       except StateDbError: discard
     inc result
+  if rebuild != nil:
+    # Left by a crash between saving an upload and its job, or the reverse.
+    for id in queue.keys:
+      if id notin known: m.db.dequeue(id)
+    for kind, path in walkDir(m.db.uploadDir):
+      let id = extractFilename(path)
+      if kind == pcFile and isJobId(id) and
+          m.jobs.getOrDefault(id, JobRecord(status: statusFailed)).status != statusQueued:
+        discard tryRemoveFile(path)
 
 # ---------------------------------------------------------------------------
 # Manager
@@ -305,25 +411,22 @@ proc handle(m: JobManager; event: WorkEvent) =
   of eventStarted:
     rec.status = statusRunning
     rec.startedAt = getTime()
+    if rec.queued:
+      try: m.db.countStart(rec.id)
+      except StateDbError as e: echo "pixerver2: could not save job ", rec.id, ": ", e.msg
   of eventFinished:
     dec m.pending
-    rec.report = event.report
-    rec.finishedAt = getTime()
-    rec.status =
-      case event.report.outcome
-      of outcomeSucceeded: statusSucceeded
-      of outcomePartial: statusPartial
-      of outcomeFailed: statusFailed
-    if rec.callback.url.len > 0:
-      m.queueCallback(rec)
-    m.persist(rec)
+    m.settle(rec, event.report)
   of eventCallbackAttempt:
     rec.callbackAttempts = event.attempts
   of eventCallbackDone:
     rec.callbackAttempts = event.attempts
     rec.callbackError = event.error
     rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
+    if rec.stored != nil: # finished before a restart
+      rec.stored["callback"] = rec.callbackJson()
     m.persist(rec)
+    m.dequeue(rec)
 
 proc pump(m: JobManager) {.async.} =
   while m.running:
@@ -371,13 +474,22 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   asyncCheck result.pump()
 
 proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
-             data: string): JobRecord =
+             data: string; request = ""): JobRecord =
   ## Queues a job. Raises `QueueFullError` when too many jobs are waiting.
+  ## With a state database and the client's `request`, the job is saved first
+  ## and survives a restart; raises `StateDbError` when that fails.
   m.prune()
   if m.pending >= m.maxPending:
     raise newException(QueueFullError, "too many jobs are queued; retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      createdAt: getTime(), callback: callback)
+  if m.db != nil and request.len > 0:
+    m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, data)
+    result.queued = true
+    m.jobs[result.id] = result
+    inc m.pending
+    workQueue.send(WorkItem(plan: plan, path: m.db.uploadPath(result.id)))
+    return
   # One copy into shared memory; the channel then only carries the pointer
   # (sending the string itself would copy it twice more).
   var buffer: pointer = nil
@@ -388,6 +500,8 @@ proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
   m.persist(result)
   inc m.pending
   workQueue.send(WorkItem(plan: plan, data: buffer, len: data.len))
+
+proc pendingJobs*(m: JobManager): int = m.pending
 
 proc find*(m: JobManager; tenantId, jobId: string): JobRecord =
   ## Returns the job only when it belongs to `tenantId`.

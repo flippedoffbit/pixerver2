@@ -11,7 +11,7 @@ and their storage settings are managed through the admin API.
 | `PIXERVER_PORT` | `8080` | listen port |
 | `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
 | `PIXERVER_ADMIN_TOKEN` | unset | enables `/admin/v1` (at least 24 characters) |
-| `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys and job records; `off` keeps everything in memory |
+| `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys, jobs and the queue; `off` keeps everything in memory, and a restart loses it |
 | `PIXERVER_TENANTS_FILE` | unset | JSON file that seeds an empty state database (or the in-memory store) |
 | `PIXERVER_WORKERS` | CPU count | processing threads |
 | `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests |
@@ -33,11 +33,19 @@ vendored SQLite, compiled into the binary; the file is created with mode
 - Admin changes are written as they happen, one small WAL transaction each.
 - After a restart, finished jobs can still be polled until retention
   expires.
-- Jobs that were queued or running, and callbacks not yet delivered, are
-  reported as failed with an explanation. Uploads are never stored.
+- Jobs that were queued or running when the service stopped, even by a crash,
+  run again from the start under the same id. Callbacks that were not
+  delivered are sent again.
+- A job is accepted (202) only after it is saved. Its upload waits in
+  `pixerver.db.uploads/`, readable only by the service, and is deleted when the
+  job is done. Leave room for `PIXERVER_MAX_PENDING_JOBS` uploads.
+- A resumed job uses the tenant's current keys. If the service stops three times
+  while a job is running, the job is reported as failed instead of tried again.
+- A sudden power loss can still lose the last moments of work.
 
-The in-memory copy serves requests, so run a single replica per database,
-or route each tenant to a fixed replica.
+The in-memory copy serves requests, so run a single replica per database; a
+second service on the same database refuses to start. To use several, give each
+its own database and route each tenant to a fixed one.
 
 ## Hardware encoding (experimental)
 
