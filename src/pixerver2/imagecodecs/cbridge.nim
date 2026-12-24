@@ -43,6 +43,9 @@ proc pixerver2AvifIcc(image: ptr avifImage; outData: ptr ptr uint8): csize_t {.
 proc pixerver2JxlIcc(decoder: ptr JxlDecoder; outData: ptr ptr uint8): csize_t {.
   importc: "pixerver2_jxl_icc", cdecl.}
 
+proc pixerver2AvifParsedSize*(decoder: ptr avifDecoder; width, height: ptr uint32) {.
+  importc: "pixerver2_avif_parsed_size", cdecl.}
+
 proc pixerver2AvifOrientation*(image: ptr avifImage): cint {.
   importc: "pixerver2_avif_orientation", cdecl.}
 

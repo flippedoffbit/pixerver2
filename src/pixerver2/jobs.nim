@@ -824,19 +824,21 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
   if m.db != nil and request.len > 0:
     let bytes = upload[].len
     m.countPending(plan.tenantId, 1) # also while it is being saved
-    try:
-      let saved = newFuture[string]("saveUpload")
-      m.saving[result.id] = saved
-      uploadQueue.send(UploadItem(id: result.id, path: m.db.uploadPath(result.id),
-                                  data: move upload[]))
-      let problem = await saved
-      if problem.len > 0:
-        raise newException(StateDbError, problem)
-      m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, bytes,
-                   uploadId, tokenExpiresAt)
-    except StateDbError:
+    let saved = newFuture[string]("saveUpload")
+    m.saving[result.id] = saved
+    uploadQueue.send(UploadItem(id: result.id, path: m.db.uploadPath(result.id),
+                                data: move upload[]))
+    var problem = await saved # completed with the error, never failed
+    if problem.len == 0:
+      # No await in here: a try/except around one never frees what it catches.
+      try:
+        m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint,
+                     bytes, uploadId, tokenExpiresAt)
+      except StateDbError as e:
+        problem = if e.msg.len > 0: e.msg else: "the job could not be saved"
+    if problem.len > 0:
       m.countPending(plan.tenantId, -1)
-      raise
+      raise newException(StateDbError, problem)
     result.queued = true
     result.maxRetries = m.retryDelays.len
     m.jobs[result.id] = result

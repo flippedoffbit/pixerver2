@@ -99,6 +99,12 @@ the tenant's backend.
 
 - Nim 2.2.10 or newer. Handlers and middleware are
   `proc ... {.async, gcsafe.}`.
+- No `await` inside a try/except, neither in its body nor in a handler: Nim 2.2
+  never frees what such a statement catches, and the server loses memory with
+  every failed request. Catch in code that does not wait and answer after the
+  try statement, or wait with `yield` and look at the future, as `server.nim`
+  does. try/finally is fine. `tests/test_asyncleak.nim` checks `src/` and
+  `examples/`.
 - Use the `Context` helpers for requests and responses (`json`, `text`,
   `badRequest`, `tooLarge`, `header`, `query`, `field`, `file`). Values stored
   in a context are `ref object of RootObj`.
