@@ -6,6 +6,9 @@
 ## one parses the headers, lets the middlewares (authentication) run, and
 ## only reads the body right before the route handler, never past
 ## `maxBodySize`. It reuses the standard `Request` type and its responders.
+##
+## With `fastcgi` set it speaks FastCGI instead of HTTP on the same listener,
+## for a web server in front. Requests end up in the same router either way.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, monotimes, nativesockets,
             parseutils, strutils, times, uri]
@@ -17,6 +20,7 @@ when defined(posix):
 import router
 import types
 import context
+import fastcgi
 
 export router, types, context
 
@@ -25,6 +29,7 @@ const
   MaxHeaders = 100
   SliceBytes = 64 * 1024
   LingerMs = 2_000
+  MaxParamBytes = 128 * 1024 ## the FastCGI form of a request head
 
 type
   Connection = ref object
@@ -38,6 +43,11 @@ type
     port*:        Port
     host*:        string
     unixPath*:    string ## listen on this Unix socket instead of host and port
+    unixMode*:    int    ## its permissions; 0o600 lets only this user connect
+    inheritedFd*: int    ## a listening socket the starting program opened, or -1
+    fastcgi*:     bool   ## speak FastCGI instead of HTTP
+    allowedPeers*: seq[string] ## addresses that may connect over TCP; empty: all
+    localSocket:  bool
     ## Largest request body, declared or chunked (0 = unlimited). Larger
     ## ones get 413. Use parseMultipartForm(maxMemory) for per-route limits.
     maxBodySize*: int
@@ -55,6 +65,7 @@ type
 proc newServer*(port: int = 8080, host: string = "0.0.0.0",
                maxBodySize: int = 0; unixPath = ""): Server =
   Server(router: newRouter(), port: Port(port), host: host, unixPath: unixPath,
+         unixMode: 0o600, inheritedFd: -1,
          maxBodySize: maxBodySize, maxConnections: 1000,
          headerTimeoutMs: 15_000, bodyTimeoutMs: 30_000)
 
@@ -292,10 +303,183 @@ proc serveOne(s: Server; c: Connection): Future[bool] {.async.} =
     return false
   return req.wantsKeepAlive()
 
+# ---------------------------------------------------------------------------
+# FastCGI
+
+type FcgiRecord = tuple[kind, id: int; content: string]
+
+proc readExact(c: Connection; count: int): Future[string] {.async.} =
+  let data = new(string)
+  data[] = newString(count)
+  var at = 0
+  while at < count:
+    let got = await c.sock.recvInto(addr data[][at], count - at)
+    if got <= 0:
+      raise newException(DisconnectedError, "disconnected")
+    at += got
+  return move data[]
+
+proc readRecord(c: Connection): Future[FcgiRecord] {.async.} =
+  let raw = await c.readExact(HeaderLen)
+  var head: RecordHead
+  try:
+    head = parseHead(raw)
+  except FastcgiError as e:
+    bad(e.msg)
+  let content = await c.readExact(head.length)
+  if head.padding > 0:
+    discard await c.readExact(head.padding)
+  return (head.kind, head.id, content)
+
+proc endRequest(c: Connection; id, protocolStatus: int) {.async.} =
+  await c.sock.send(record(fcgiEndRequest, id, endBody(0, protocolStatus)))
+
+proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
+  ## Handles one FastCGI request; true when the web server keeps the connection.
+  ## A peer that does not speak FastCGI is disconnected: there is no way to tell
+  ## it why.
+  c.expect(s.headerTimeoutMs)
+  var id = 0
+  var keep = false
+  while true:
+    let rec = await c.readRecord()
+    if rec.id == 0: # about the program, not a request
+      if rec.kind == fcgiGetValues:
+        await c.sock.send(record(fcgiGetValuesResult, 0, encodePairs({
+          "FCGI_MAX_CONNS": $s.maxConnections, "FCGI_MAX_REQS": $s.maxConnections,
+          "FCGI_MPXS_CONNS": "0"})))
+      else:
+        await c.sock.send(record(fcgiUnknownType, 0, chr(rec.kind) & repeat('\0', 7)))
+    elif rec.kind == fcgiBeginRequest:
+      if rec.content.len < 8:
+        bad("malformed FastCGI request")
+      if ((ord(rec.content[0]) shl 8) or ord(rec.content[1])) != roleResponder:
+        await c.endRequest(rec.id, statusUnknownRole)
+      else:
+        id = rec.id
+        keep = (ord(rec.content[2]) and flagKeepConnection) != 0
+        break
+    # else: the rest of a request that was answered early
+
+  var raw = ""
+  var problem = ""
+  while true:
+    let rec = await c.readRecord()
+    if rec.id != id:
+      if rec.kind == fcgiBeginRequest: # one request at a time
+        await c.endRequest(rec.id, statusCannotMultiplex)
+      continue
+    if rec.kind == fcgiAbortRequest:
+      await c.endRequest(id, statusComplete)
+      return keep
+    if rec.kind != fcgiParams:
+      bad("unexpected FastCGI record")
+    if rec.content.len == 0:
+      break
+    if raw.len + rec.content.len > MaxParamBytes:
+      problem = "the request head is too large"
+    else:
+      raw.add rec.content
+
+  var req = Request(client: c.sock, headers: newHttpHeaders(), protocol: ("HTTP/1.1", 1, 1))
+  var framing: BodyFraming
+  if problem.len == 0:
+    try:
+      let head = requestHead(decodePairs(raw))
+      if head.headers.len > MaxHeaders:
+        bad("too many headers")
+      for (name, value) in head.headers:
+        if value.len > MaxLine:
+          bad("header line is too long")
+        req.headers[name] = value
+      req.reqMethod = parseMethod(head.meth)
+      parseUri(head.target, req.url)
+      framing = bodyFraming(req)
+    except BadRequestError, FastcgiError, ValueError:
+      problem = getCurrentExceptionMsg()
+
+  var answered = false
+  let respond: Responder = proc(status: HttpCode; body: string;
+                                headers: HttpHeaders) {.async, gcsafe.} =
+    if answered:
+      return
+    answered = true
+    var text = "Status: " & $status & "\r\n"
+    if headers != nil:
+      for name, value in headers.pairs:
+        # These are between the web server and its client.
+        if name.toLowerAscii() notin ["connection", "keep-alive", "transfer-encoding",
+                                      "content-length"]:
+          text.add name & ": " & value & "\r\n"
+    text.add "Content-Length: " & $body.len & "\r\n\r\n" & body
+    await c.sock.send(stream(fcgiStdout, id, text) & record(fcgiStdout, id, "") &
+                      record(fcgiEndRequest, id, endBody(0, statusComplete)))
+  let jsonHeader = newHttpHeaders({"Content-Type": "application/json"})
+
+  var bodyEnded = false
+  var broken = false
+  # The web server always ends the body, also an empty one, so there is always
+  # something left to read here.
+  let reader: BodyReader = proc(ctx: Context): Future[bool] {.async, gcsafe.} =
+    let limit = if s.maxBodySize > 0: s.maxBodySize else: high(int)
+    var tooLarge = framing.length > limit
+    if not tooLarge:
+      try:
+        let body = new(string)
+        body[] = newStringOfCap(framing.length)
+        while true:
+          c.expect(s.bodyTimeoutMs)
+          let rec = await c.readRecord()
+          if rec.id != id:
+            continue
+          if rec.kind == fcgiAbortRequest:
+            raise newException(DisconnectedError, "aborted")
+          if rec.kind != fcgiStdin:
+            continue
+          if rec.content.len == 0:
+            bodyEnded = true
+            break
+          if rec.content.len > limit - body[].len:
+            tooLarge = true
+            break
+          body[].add rec.content
+        if not tooLarge:
+          ctx.req.body = move body[]
+      except CatchableError: # gone, aborted, timed out or not FastCGI any more
+        broken = true
+        ctx.responded = true
+        return false
+    c.limited = false
+    if tooLarge:
+      ctx.responded = true
+      await respond(Http413, $(%*{"error": "request body exceeds " & $limit & " bytes"}),
+                    jsonHeader)
+      return false
+    return true
+
+  c.limited = false
+  if problem.len > 0:
+    await respond(Http400, $(%*{"error": problem}), jsonHeader)
+  else:
+    await s.router.dispatch(req, reader, respond)
+  if broken:
+    return false
+  if not answered:
+    await c.endRequest(id, statusComplete)
+  if not bodyEnded:
+    # Answered without reading the upload: take what is already on its way.
+    c.expect(LingerMs)
+    while true:
+      let rec = await c.readRecord()
+      if rec.id == id and rec.kind == fcgiStdin and rec.content.len == 0:
+        break
+  return keep
+
 proc serveConnection(s: Server; c: Connection) {.async.} =
   try:
     while not c.closed and not s.closed:
-      if not await s.serveOne(c):
+      let again = if s.fastcgi: await s.serveFastcgiOne(c) else: await s.serveOne(c)
+      if not again:
         break
   except CatchableError:
     discard # disconnected, timed out or reset
@@ -303,7 +487,8 @@ proc serveConnection(s: Server; c: Connection) {.async.} =
 
 when defined(posix):
   proc listenUnix(s: Server) =
-    ## Only the user running the server can connect: the file has mode 0600.
+    ## With mode 0600 only the user running the server can connect; a web
+    ## server of another user needs 0660 and a shared group.
     var info: posix.Stat
     if posix.lstat(s.unixPath.cstring, info) == 0:
       # Left behind by a server that was killed, unless something answers.
@@ -321,25 +506,65 @@ when defined(posix):
         raise newException(OSError, "another server is listening on " & s.unixPath)
       discard posix.unlink(s.unixPath.cstring)
     s.listener = newAsyncSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
-    let previous = posix.umask(0o177)
+    let previous = posix.umask(posix.Mode(0o777 and not s.unixMode))
     try:
       s.listener.bindUnix(s.unixPath)
     finally:
       discard posix.umask(previous)
 
+when defined(posix):
+  proc listeningSocket*(fd: int): bool =
+    ## Whether this descriptor is a socket that waits for connections, as a
+    ## FastCGI process manager passes one on descriptor 0.
+    var info: posix.Stat
+    if posix.fstat(fd.cint, info) != 0 or not posix.S_ISSOCK(info.st_mode):
+      return false
+    var address: posix.Sockaddr_storage
+    var size = posix.SockLen(sizeof(address))
+    posix.getpeername(posix.SocketHandle(fd), cast[ptr posix.SockAddr](addr address), addr size) != 0 and
+      posix.errno == posix.ENOTCONN
+
+  proc adopt(s: Server) =
+    var address: posix.Sockaddr_storage
+    var size = posix.SockLen(sizeof(address))
+    if posix.getsockname(posix.SocketHandle(s.inheritedFd), cast[ptr posix.SockAddr](addr address),
+                         addr size) != 0:
+      raise newException(OSError, "descriptor " & $s.inheritedFd & " is not a socket")
+    let family = address.ss_family.cint
+    s.localSocket = family == posix.AF_UNIX
+    let fd = AsyncFD(s.inheritedFd)
+    register(fd)
+    s.listener = newAsyncSocket(fd,
+      (if s.localSocket: Domain.AF_UNIX elif family == posix.AF_INET6: Domain.AF_INET6
+       else: Domain.AF_INET),
+      SOCK_STREAM, (if s.localSocket: IPPROTO_NONE else: IPPROTO_TCP))
+else:
+  proc listeningSocket*(fd: int): bool = false
+
 proc start*(s: Server) {.async.} =
-  if s.unixPath.len > 0:
+  if s.inheritedFd >= 0:
+    when defined(posix):
+      s.adopt()
+    else:
+      raise newException(OSError, "inherited sockets are not available here")
+  elif s.unixPath.len > 0:
     when defined(posix):
       s.listenUnix()
+      s.localSocket = true
+      s.listener.listen()
     else:
       raise newException(OSError, "Unix sockets are not available here")
   else:
     s.listener = newAsyncSocket()
     s.listener.setSockOpt(OptReuseAddr, true)
     s.listener.bindAddr(s.port, s.host)
-  s.listener.listen()
-  echo "pixerver2 listening on ",
-    (if s.unixPath.len > 0: "unix:" & s.unixPath else: "http://" & s.host & ":" & $s.port.int)
+    s.listener.listen()
+  let where =
+    if s.inheritedFd >= 0: "the socket on descriptor " & $s.inheritedFd
+    elif s.unixPath.len > 0: "unix:" & s.unixPath
+    else: (if s.fastcgi: "fastcgi://" else: "http://") & s.host & ":" & $s.port.int
+  echo "pixerver2 listening on ", where,
+    (if s.fastcgi and not where.startsWith("fastcgi"): " (FastCGI)" else: "")
   asyncCheck s.enforceDeadlines()
   while not s.closed:
     if s.connections.len >= s.maxConnections:
@@ -355,6 +580,13 @@ proc start*(s: Server) {.async.} =
       echo "pixerver2: accept failed: ", e.msg
       await sleepAsync(100)
       continue
+    if s.allowedPeers.len > 0 and not s.localSocket:
+      var peer = ""
+      try: peer = sock.getPeerAddr()[0]
+      except CatchableError: discard
+      if peer notin s.allowedPeers:
+        sock.close()
+        continue
     let c = Connection(sock: sock)
     s.connections.add c
     asyncCheck s.serveConnection(c)
@@ -367,5 +599,5 @@ proc close*(s: Server) =
   if s.listener != nil:
     s.listener.close()
     when defined(posix):
-      if s.unixPath.len > 0:
+      if s.unixPath.len > 0 and s.inheritedFd < 0:
         discard posix.unlink(s.unixPath.cstring)

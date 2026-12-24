@@ -26,6 +26,8 @@
 |---|---|
 | `src/pixerver2/server`, `router`, `context`, `multipart` | HTTP layer |
 | `src/pixerver2/service`, `api`, `tenants`, `uploadtoken`, `spec`, `jobs`, `statedb` | the service |
+| `src/pixerver2/fastcgi` | the FastCGI records that `server` speaks instead of HTTP when asked to |
+| `deploy/` | files for nginx, Caddy, Docker Compose and systemd, run by `scripts/deploy-test.sh` |
 | `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |
 | `src/pixerver2/imagecodecs` | the format registry |
 | `src/pixerver2/imagecodecs/` | built-in formats, one file each, ending in a `CodecDef` |
@@ -94,6 +96,8 @@ placeholders.
   database.
 - `test_hardware`: hardware encoding with a stand-in for ffmpeg that fails, hangs
   and sends nonsense, and with a real one when installed.
+- `test_fastcgi`: FastCGI over raw records: bodies in pieces, refusal before the
+  body, kept connections, other roles, and peers that send nonsense.
 - `test_examples`: the token server and the CSV checker.
 - `test_queue`: what happens to jobs, uploads and callbacks after a restart.
 - `test_sftp`: the SFTP backend against a throwaway OpenSSH server on
@@ -106,10 +110,16 @@ placeholders.
   - SIGTERM, then a restart on the same database;
   - SIGKILL with eight unfinished jobs, which all finish after a restart;
   - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
-  - `pixerver2 convert`.
+  - `pixerver2 convert`;
+  - FastCGI on a Unix socket from onboarding to the stored file, a listening
+    socket handed over as standard input, and HTTP on a Unix socket.
 
 `scripts/dev.sh test` runs the suites on a Linux machine over SSH, from your own
 working tree. `scripts/dev.sh help` explains the setup.
+
+`scripts/deploy-test.sh IMAGE` runs the files in `deploy/` on such a host: the
+service behind real nginx and Caddy, over HTTP and over FastCGI, with uploads
+through each. [Deploying](deploying.md#what-was-tested) lists what it checks.
 
 `scripts/image-test.sh IMAGE` tests a built container image on any Linux host
 with Docker: a locked-down run, conversions, outbound HTTPS, the

@@ -34,6 +34,10 @@ defaults:
     values:
       title: "Configuration: environment variables, tenants and tokens"
       description: "Environment variables, tenants, tenant tokens, signing secrets and keys of the self-hosted image upload pipeline."
+  - scope: { path: "deploying.md" }
+    values:
+      title: "Deploy behind nginx or Caddy: HTTPS, FastCGI and serving images"
+      description: "Run pixerver2 behind nginx or Caddy with HTTPS, over HTTP or FastCGI, with Docker Compose or systemd, and serve the stored AVIF, WebP and JPEG files."
   - scope: { path: "storage.md" }
     values:
       title: "Storage: S3, Google Cloud, Azure, FTP and SFTP"

@@ -6,13 +6,17 @@ Guidance for coding agents and people working in this repository.
 
 `pixerver2` is an open source image upload pipeline that small developers host
 themselves, and a command line converter, in Nim, shipped as one static binary.
-Its main promise is that anyone can add a codec or file type as a folder in
-`extensions/`.
+A tenant's users upload straight to it with a token that the tenant's backend
+signed; it converts, writes to the tenant's storage and reports. It runs behind
+a web server with HTTPS, speaking HTTP or FastCGI to it, and never serves files
+itself. Its main promise is that anyone can add a codec or file type as a folder
+in `extensions/`.
 
 Read next, depending on the task:
 
 - a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
 - how the parts fit together: `docs/architecture.md`
+- running it behind a web server: `docs/deploying.md` and `deploy/`
 - the build: `docs/building.md`
 - what a job request is meant to be: `basetoken.json`, the owner's own example of
   a base token. The request is a signed contract: a tenant's backend adds the
@@ -23,7 +27,8 @@ Read next, depending on the task:
   the storage that suits it, such as the original to cold archive storage and
   thumbnails straight to the CDN's bucket. Don't merge them into one shared list.
   The service only writes: it never serves or reads back stored files, so don't
-  add downloads, resizing by URL or reprocessing of stored originals. New request
+  add downloads, resizing by URL or reprocessing of stored originals. Serving is
+  the storage's, a CDN's or the web server's job; `deploy/` shows the last one. New request
   features should fit it. Its key names are placeholders. Don't delete or
   "clean up" this file.
 
@@ -38,6 +43,7 @@ Read next, depending on the task:
 ./build.sh test            # everything; needed before finishing a change
 ./build.sh new NAME        # start a format
 ./build.sh notices         # after changing vendor/ or a library in extensions/
+scripts/deploy-test.sh IMAGE   # after changing deploy/: real nginx and Caddy, needs Docker
 ```
 
 The first library build takes minutes; let it finish. Use `./build.sh test`
@@ -108,12 +114,18 @@ the tenant's backend.
 - Outbound connections go through `httpout` or `curl`, which enforce the
   network policy.
 - Keep the programs in `examples/` working; they document the web toolkit.
+- The files in `deploy/` are what people copy. After changing one, or how the
+  service listens, run `scripts/deploy-test.sh IMAGE` on a Linux machine with Docker.
+  Don't describe a web server setup in the docs that was not run.
+- HTTP and FastCGI end in the same router (`server.nim`). A route or check must
+  not depend on which one a request came by.
 - Hardware encoding (`imagecodecs/hardware.nim`) is experimental. Do not describe
   an encoder as working unless it was run on that hardware.
 
 ## Tests
 
-- HTTP parsing: `tests/test1.nim` and `tests/test_server.nim`.
+- HTTP parsing: `tests/test1.nim` and `tests/test_server.nim`; FastCGI:
+  `tests/test_fastcgi.nim`. A check on how requests are read belongs in both.
 - Service behavior: `tests/test_service.nim` (in-process) and
   `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.
@@ -132,5 +144,8 @@ the tenant's backend.
 - `docs/` is also the website, built by Jekyll. A new guide needs a title and a
   description in `docs/_config.yml` and a link in `docs/_layouts/default.html`.
   Link to files outside `docs/` with their full GitHub address.
-- `docs/index.html` generates download and build commands. Update it when an option of
-  `build.sh` changes; it must stay one file without dependencies.
+- `docs/index.html` is the landing page and generates download and build commands.
+  Update it when an option of `build.sh` changes; it must stay one file without
+  dependencies. Its code samples are copies from `docs/examples.md` and `docs/api.md`:
+  change them together. The look of the guides is `docs/_layouts/default.html`; both
+  files carry the same colors and header, so change those in both.

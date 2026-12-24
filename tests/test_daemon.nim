@@ -8,7 +8,7 @@
 
 import std/[asyncdispatch, asynchttpserver, base64, httpclient, json, os, osproc,
             streams, strtabs, strutils, tables, times]
-import std/[exitprocs, net]
+import std/[exitprocs, nativesockets, net]
 import unittest
 
 import pixerver2/imagecodecs
@@ -17,6 +17,7 @@ import pixerver2/rawimage
 import pixerver2/statedb
 import pixerver2/ids
 import pixerver2/uploadtoken
+import pixerver2/fastcgi
 import ./fakes
 import ./ftpfake
 
@@ -513,6 +514,140 @@ suite "command line conversion":
     check convert("in.jpg", "nodir/x.png", "ok.png").code == 1
     check fileExists(work / "cli" / "ok.png") # other outputs are still written
     check not fileExists(work / "cli" / "x.png")
+
+suite "behind a web server":
+  # What nginx does with fastcgi_pass, without nginx.
+  let socketPath = work / "web.sock"
+  const InheritedPort = 18766
+
+  proc webEnv(): StringTableRef =
+    result = daemonEnv(false)
+    result["PIXERVER_DATA_DIR"] = work / "web-data"
+    result.del("PIXERVER_PORT")
+
+  proc viaSocket(): Socket =
+    result = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, nativesockets.IPPROTO_NONE)
+    result.connectUnix(socketPath)
+
+  proc viaPort(): Socket =
+    result = newSocket()
+    result.connect("127.0.0.1", Port(InheritedPort))
+
+  proc ask(dial: proc(): Socket; meth, path: string; headers: openArray[(string, string)] = [];
+           body = ""): (int, JsonNode) =
+    let sock = dial()
+    try:
+      let r = sock.fastcgiCall(meth, path, headers, body)
+      (r.code, if r.body.len > 0: parseJson(r.body) else: newJNull())
+    finally:
+      sock.close()
+
+  proc waitHealthy(p: Process; env: StringTableRef) =
+    for _ in 0 ..< 200:
+      let hc = startProcess(binary, args = ["healthcheck"], env = env)
+      let code = hc.waitForExit(3000)
+      hc.close()
+      if code == 0: return
+      sleep(25)
+    echo p.outputStream.readAll()
+    quit("the service did not become healthy", 1)
+
+  test "FastCGI on a Unix socket: onboard, upload, poll, public addresses":
+    var env = webEnv()
+    env["PIXERVER_PROTOCOL"] = "fastcgi"
+    env["PIXERVER_SOCKET"] = socketPath
+    env["PIXERVER_SOCKET_MODE"] = "660"
+    let p = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+    p.waitHealthy(env)
+    check fpGroupWrite in getFilePermissions(socketPath)
+
+    let admin = {"Authorization": "Bearer " & AdminToken}
+    let (created, tenant) = viaSocket.ask("PUT", "/admin/v1/tenants/web", admin)
+    check created == 201
+    let own = {"Authorization": "Bearer " & tenant["token"].getStr()}
+    let (_, secret) = viaSocket.ask("PUT", "/v1/secrets/main", own)
+    check viaSocket.ask("PUT", "/v1/keys/dir", own, $(%*{"value": {
+      "path": "out", "publicBaseUrl": "https://img.example.test/files/"}}))[0] == 204
+    check viaSocket.ask("PUT", "/v1/keys/bad", own, $(%*{"value": {
+      "path": "out", "publicBaseUrl": "ftp://nowhere"}}))[0] == 204
+
+    proc token(id, key: string): string =
+      signUploadToken(secret["secret"].getStr(), %*{
+        "jti": id, "exp": getTime().toUnix() + 300,
+        "backends": {"directory": {"configKey": key}},
+        "resolutions": {"small": {"width": 16}},
+        "conversionJobs": [{"type": "png", "resolutions": ["small"],
+                            "destinationBackends": ["directory"]}]})
+    const Boundary = "xYzBoundary"
+    let form = "--" & Boundary & "\r\nContent-Disposition: form-data; name=\"file\"; " &
+      "filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n" & gradientJpeg(40, 30) &
+      "\r\n--" & Boundary & "--\r\n"
+    proc send(id, key: string): (int, JsonNode) =
+      viaSocket.ask("POST", "/v1/jobs", {"Authorization": "Bearer " & token(id, key),
+        "X-Pixerver-Tenant": "web",
+        "Content-Type": "multipart/form-data; boundary=" & Boundary}, form)
+
+    check viaSocket.ask("POST", "/v1/jobs", {"X-Pixerver-Tenant": "web"}, form)[0] == 401
+    let (refused, why) = send("bad-1", "bad")
+    check refused == 400
+    check "publicBaseUrl" in why["error"].getStr()
+    let (accepted, job) = send("photo-1", "dir")
+    checkpoint($job)
+    check accepted == 202
+    check send("photo-1", "dir")[0] == 409
+    var done: JsonNode
+    for _ in 0 ..< 200:
+      done = viaSocket.ask("GET", "/v1/jobs/photo-1", own)[1]
+      if done["status"].getStr() notin ["queued", "running"]: break
+      sleep(50)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    check done["outputs"][0]["destinations"][0]["location"].getStr() ==
+      "https://img.example.test/files/out/photo-1/png/small.png"
+    check fileExists(work / "web-data" / "tenants" / "web" / "out" / "photo-1" / "png" / "small.png")
+
+    let (code, output) = stopDaemon(p)
+    check code == 0
+    check "unix:" & socketPath & " (FastCGI)" in output
+    check not fileExists(socketPath)
+
+  test "started with a listening socket as standard input, it serves FastCGI on it":
+    # As spawn-fcgi and other process managers start a FastCGI program.
+    let listener = newSocket(inheritable = true)
+    listener.setSockOpt(OptReuseAddr, true)
+    listener.bindAddr(Port(InheritedPort), "127.0.0.1")
+    listener.listen()
+    let p = startProcess("/bin/sh", workingDir = work, env = webEnv(), options = {poStdErrToStdOut},
+                         args = ["-c", "exec \"$0\" 0<&" & $listener.getFd().int, binary])
+    listener.close() # the service has its own copy
+    var answer = (0, newJNull())
+    for _ in 0 ..< 200:
+      try:
+        answer = viaPort.ask("GET", "/health")
+        break
+      except CatchableError:
+        sleep(25)
+    check answer[0] == 200
+    check viaPort.ask("GET", "/v1/tenant")[0] == 401
+    let (code, output) = stopDaemon(p)
+    check code == 0
+    check "descriptor 0 (FastCGI)" in output
+
+  test "HTTP on a Unix socket, for proxy_pass":
+    var env = webEnv()
+    env["PIXERVER_SOCKET"] = socketPath
+    let p = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+    p.waitHealthy(env)
+    let sock = viaSocket()
+    sock.send("GET /health HTTP/1.0\r\n\r\n")
+    check sock.recv(15, timeout = 3000) == "HTTP/1.1 200 OK"
+    sock.close()
+    check getFilePermissions(socketPath) == {fpUserRead, fpUserWrite}
+    check stopDaemon(p)[0] == 0
+    env["PIXERVER_PROTOCOL"] = "gopher"
+    let wrong = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+    check wrong.waitForExit(5000) == 2
+    wrong.close()
 
 hookServer.close()
 storeServer.close()

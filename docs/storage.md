@@ -7,7 +7,7 @@ file's name starts with the upload's id, which the tenant chose.
 
 | Kind | Config | Credentials |
 |---|---|---|
-| `directory` | `{"path": "sub/dir"}` under `$PIXERVER_DATA_DIR/tenants/<tenant>/` | none |
+| `directory` | `{"path": "sub/dir", "publicBaseUrl"?}` under `$PIXERVER_DATA_DIR/tenants/<tenant>/`; `publicBaseUrl` is the address at which a web server [serves that tenant folder](deploying.md#serving-the-images) | none |
 | `http` | `{"url": "https://host/base/" or ".../{key}", "method": "PUT"/"POST", "headers": {}}` | bearer token string, `{"bearer"}`, `{"basic": {"username", "password"}}` or `{"header", "value"}` |
 | `s3` | `{"bucket", "region", "endpoint"?, "pathStyle"?, "prefix"?, "acl"?, "cacheControl"?, "storageClass"?, "publicBaseUrl"?}` | `{"accessKeyId", "secretAccessKey", "sessionToken"?}` |
 | `gcs` | same as s3; the endpoint defaults to `storage.googleapis.com` | GCS HMAC key, same shape |

@@ -19,6 +19,8 @@ start from [one setup](#set-up-the-service) and build on each other.
 | protect or brand photos | [watermarks](#watermarks) |
 | convert a folder once | [a shell loop](#a-whole-folder) |
 | add uploads to an app | [the jobs API](#one-upload-many-files), with [polling](#wait-for-the-result) or [callbacks](#get-a-callback) |
+| put it on the internet, behind nginx or Caddy | [the deploying guide](deploying.md), with files to copy |
+| serve the stored images, one address for AVIF, WebP and JPEG | [nginx or Caddy](deploying.md#serving-the-images) |
 | store files in S3, R2, MinIO, Google Cloud or Azure | [a storage key](#deliver-to-s3-r2-or-minio) |
 | let users upload straight from a browser or app | [signed upload tokens](#one-upload-many-files), made in [Python](#python-sign-a-token-on-your-backend) or [JavaScript](#javascript-sign-a-token-on-your-backend) |
 | serve several clients from one server | [one tenant for each](#several-clients) |

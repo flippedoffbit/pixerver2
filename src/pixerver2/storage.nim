@@ -1,7 +1,9 @@
 ## Storage dispatch.
 ##
 ## Backends:
-##   directory  local disk under <dataDir>/tenants/<tenant>/<config.path>
+##   directory  local disk under <dataDir>/tenants/<tenant>/<config.path>;
+##              config.publicBaseUrl is the address a web server gives that
+##              tenant folder, so that reports name each file's URL
 ##   http       PUT/POST to a tenant endpoint        (backends/http.nim)
 ##   s3, gcs    S3 API with SigV4                    (backends/s3.nim)
 ##   azure      Azure Blob Put Blob                  (backends/azure.nim)
@@ -27,6 +29,13 @@ proc directorySubPath(target: BackendTarget): seq[string] =
       raise newException(StorageError, "directory backend config.path must be a string")
     return safeSegments(cfg["path"].getStr(), "directory backend path")
 
+proc directoryPublicBase(target: BackendTarget): string =
+  let cfg = parseObject(target.config, "directory backend config", required = false)
+  if cfg.hasKey("publicBaseUrl"):
+    if cfg["publicBaseUrl"].kind != JString:
+      raise newException(StorageError, "directory backend config.publicBaseUrl must be a string")
+    return baseUrl(cfg["publicBaseUrl"].getStr(), "directory backend config.publicBaseUrl")
+
 proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
                     data: openArray[uint8]): StoredObject =
   let sub = directorySubPath(target)
@@ -49,7 +58,10 @@ proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
     try: removeFile(tmp)
     except OSError: discard
     raise newException(StorageError, "directory write failed: " & msg)
-  StoredObject(location: (sub & keyParts).join("/"))
+  let relative = (sub & keyParts).join("/")
+  let base = directoryPublicBase(target)
+  StoredObject(location: if base.len > 0: base & "/" & uriEncode(relative, keepSlash = true)
+                         else: relative)
 
 const PrivateFolder* = "private"
   ## Reported as the backend of originals the service keeps itself. They are
@@ -105,6 +117,7 @@ proc validateBackends*(plan: JobPlan) =
     case target.kind
     of backendDirectory:
       discard directorySubPath(target)
+      discard directoryPublicBase(target)
     of backendHttp:
       let cfg = parseHttpBackend(target)
       checkUrlShape(policy, objectUrl(cfg, "x"), what & " url")

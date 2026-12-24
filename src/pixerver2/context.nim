@@ -197,7 +197,10 @@ proc send*(
     # Answering without reading the body: the connection cannot be reused.
     if sent == nil: sent = newHttpHeaders()
     sent["Connection"] = "close"
-  await ctx.req.respond(status, body, sent)
+  if ctx.responder != nil:
+    await ctx.responder(status, body, sent)
+  else:
+    await ctx.req.respond(status, body, sent)
 
 template makeResponder(name, mime: untyped) =
   proc name*(ctx: Context; body: string; status: HttpCode = Http200) {.async.} =

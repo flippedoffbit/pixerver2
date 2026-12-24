@@ -1,0 +1,59 @@
+# pixerver2 behind Caddy, which gets and renews the certificates by itself.
+# Used by compose.yaml; on its own, set the names and paths here.
+# scripts/deploy-test.sh runs this file.
+
+# The upload API.
+{$UPLOADS_HOST:uploads.example.com} {
+	request_body {
+		max_size 102MB
+	}
+	# Only you need the admin API. Use it on the server itself.
+	@admin path /admin/*
+	respond @admin 404
+
+	reverse_proxy {$PIXERVER_UPSTREAM:127.0.0.1:8080}
+	# Over FastCGI instead (PIXERVER_PROTOCOL=fastcgi):
+	# reverse_proxy {$PIXERVER_UPSTREAM:127.0.0.1:8080} {
+	# 	transport fastcgi
+	# }
+}
+
+# The images of one tenant that stores them with the "directory" backend.
+{$IMAGES_HOST:img.example.com} {
+	root * {$IMAGES_ROOT:/var/lib/pixerver2/tenants/acme}
+
+	# Files that are still being written start with a dot.
+	@hidden path */.*
+	respond @hidden 404
+
+	# A stored file never changes.
+	header Cache-Control "public, max-age=31536000, immutable"
+	header X-Content-Type-Options nosniff
+
+	# One address for every browser: /images/avatar-42/thumb is AVIF, WebP or JPEG.
+	@avif {
+		header Accept *image/avif*
+		path_regexp avif ^((/[A-Za-z0-9][A-Za-z0-9_.-]*)+)/([A-Za-z0-9_-]+)$
+	}
+	@webp {
+		header Accept *image/webp*
+		path_regexp webp ^((/[A-Za-z0-9][A-Za-z0-9_.-]*)+)/([A-Za-z0-9_-]+)$
+	}
+	@plain path_regexp plain ^((/[A-Za-z0-9][A-Za-z0-9_.-]*)+)/([A-Za-z0-9_-]+)$
+	handle @avif {
+		try_files {re.avif.1}/avif/{re.avif.3}.avif {re.avif.1}/webp/{re.avif.3}.webp {re.avif.1}/jpeg/{re.avif.3}.jpg
+	}
+	handle @webp {
+		try_files {re.webp.1}/webp/{re.webp.3}.webp {re.webp.1}/jpeg/{re.webp.3}.jpg
+	}
+	handle @plain {
+		try_files {re.plain.1}/jpeg/{re.plain.3}.jpg
+	}
+
+	@avifFile path *.avif
+	header @avifFile Content-Type image/avif
+	@jxlFile path *.jxl
+	header @jxlFile Content-Type image/jxl
+
+	file_server
+}
