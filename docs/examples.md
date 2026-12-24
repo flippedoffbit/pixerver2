@@ -319,6 +319,11 @@ curl -sf $API/v1/jobs -H "X-Pixerver-Tenant: acme" -F file=@photo.jpg \
 
 ### Deliver to S3, R2 or MinIO
 
+This is setup, done once by the client's backend with its tenant token. It has
+nothing to do with an upload token: it saves two **keys** on the service, one with
+where the bucket is and one with the login for it. Upload tokens then only name
+those keys, so the login never travels with an upload and a user never sees it.
+
 ```sh
 curl -sf -X PUT $API/v1/keys/bucket -H "$TENANT" -d '{"value": {
   "bucket": "acme-media", "region": "auto", "prefix": "img",
@@ -327,7 +332,8 @@ curl -sf -X PUT $API/v1/keys/bucket-login -H "$TENANT" -d '{"value": {
   "accessKeyId": "...", "secretAccessKey": "..."}}'
 ```
 
-Then name the backend in requests:
+The JSON after `"value"` is what is saved under that name. Then requests name the
+backend and the two keys:
 `"backends": {"s3": {"configKey": "bucket", "credentialsKey": "bucket-login"}}`.
 Leave `endpoint` out for Amazon S3. One request can use several backends at once.
 The [storage guide](storage.md) has Google Cloud, Azure, HTTP, FTP and SFTP.
