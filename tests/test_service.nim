@@ -868,14 +868,15 @@ suite "service end to end":
     check told == 1
     check token notin $done and signing[AcmeToken].secret notin $done
 
-  proc ask(tenant, uploadToken, path: string): (int, JsonNode) =
+  proc ask(tenant, uploadToken, path: string; meth = HttpGet): (int, JsonNode) =
     ## What the tenant's user can do after its upload.
     let client = newAsyncHttpClient()
     try:
       client.headers = newHttpHeaders({"Authorization": "Bearer " & uploadToken})
       if tenant.len > 0: client.headers["X-Pixerver-Tenant"] = tenant
-      let resp = waitFor client.get(Base & path)
-      (resp.code.int, parseJson(waitFor resp.body))
+      let resp = waitFor client.request(Base & path, meth)
+      let text = waitFor resp.body
+      (resp.code.int, (if text.len > 0: parseJson(text) else: newJNull()))
     finally:
       client.close()
 
@@ -1042,6 +1043,213 @@ suite "service end to end":
     let (code, body) = oldSubmit(AcmeToken, gradientJpeg(8, 8), baseSpec())
     check code == 403
     check "upload token" in body["error"].getStr()
+
+  test "a request is checked without an upload":
+    let (code, answer) = call(HttpPost, "/v1/requests/check?uploadId=shoe-1", AcmeToken, $baseSpec())
+    checkpoint($answer)
+    check code == 200
+    check answer["ok"].getBool()
+    check answer["writes"].len == 3
+    check answer["writes"][0] == %*{"output": "webp", "resolution": "small", "backend": "directory",
+                                    "key": "shoe-1/webp/small.webp"}
+    check answer["original"] == %*{"kept": true, "backends": ["directory"], "key": "shoe-1/original.{ext}"}
+    check answer["callback"].getBool()
+    check call(HttpGet, "/v1/jobs/shoe-1", AcmeToken)[0] == 404 # it made no job
+    # Without a name, the place of the name is shown.
+    var plain = baseSpec()
+    plain.delete("keepOrginal")
+    plain.delete("callbackUrl")
+    plain.delete("callbackCredentialsKey")
+    let (_, unnamed) = call(HttpPost, "/v1/requests/check", AcmeToken, $plain)
+    check unnamed["writes"][2]["key"].getStr() == "{uploadId}/png/thumbnail.png"
+    check unnamed["original"]["backends"] == %["private"]
+    check not unnamed["callback"].getBool()
+    # The same answers as an upload would get.
+    var wrong = baseSpec()
+    wrong["backends"]["directory"]["configKey"] = %"no-such-key"
+    let (bad, why) = call(HttpPost, "/v1/requests/check", AcmeToken, $wrong)
+    check bad == 400
+    check not why["ok"].getBool()
+    check "no-such-key" in why["error"].getStr()
+    check call(HttpPost, "/v1/requests/check", BetaToken, $baseSpec())[0] == 400 # its own keys
+    check call(HttpPost, "/v1/requests/check", AcmeToken, "[]")[0] == 400
+    check call(HttpPost, "/v1/requests/check?uploadId=..%2Fx", AcmeToken, $baseSpec())[0] == 400
+    check call(HttpPost, "/v1/requests/check", "", $baseSpec())[0] == 401
+    check ask("acme", mint(AcmeToken, baseSpec()), "/v1/requests/check", HttpPost)[0] == 401 # not a user's
+
+  test "an upload token says what it allows, without being used up":
+    let id = "ask-" & randomToken(4)
+    let token = mint(AcmeToken, baseSpec(), id = id, extra = %*{"maxBytes": 5000})
+    for _ in 1 .. 2:
+      let (code, info) = ask("acme", token, "/v1/upload-token")
+      checkpoint($info)
+      check code == 200
+      check info["uploadId"].getStr() == id
+      check info["tenant"].getStr() == "acme"
+      check info["maxBytes"].getInt() == 5000
+      check not info["used"].getBool()
+      check info["expiresAt"].getStr().endsWith("Z")
+    let (code, accepted) = upload("acme", token, gradientJpeg(8, 8))
+    check code == 202
+    let (_, after) = ask("acme", token, "/v1/upload-token")
+    check after["used"].getBool()
+    check after["jobId"] == accepted["jobId"]
+    check after["statusUrl"].getStr() == "/v1/jobs/" & accepted["jobId"].getStr()
+    # Refused as an upload with it would be.
+    check ask("beta", token, "/v1/upload-token")[0] == 401
+    check ask("acme", mint(AcmeToken, baseSpec(), seconds = -1), "/v1/upload-token")[0] == 401
+    var wrong = baseSpec()
+    wrong["conversionJobs"][0]["type"] = %"tga"
+    let (bad, why) = ask("acme", mint(AcmeToken, wrong), "/v1/upload-token")
+    check bad == 400
+    check "tga" in why["error"].getStr()
+    check call(HttpGet, "/v1/upload-token", AcmeToken)[0] == 403
+    check call(HttpGet, "/v1/upload-token", "")[0] == 401
+    discard waitForJob(id, AcmeToken)
+
+  test "a poll can wait for the result":
+    var id, token: string
+    var caughtEarly = false
+    let big = gradientJpeg(2400, 1800)
+    for _ in 1 .. 5: # until a poll is quicker than the job
+      id = "wait-" & randomToken(4)
+      token = mint(AcmeToken, baseSpec(), id = id)
+      check upload("acme", token, big)[0] == 202
+      if ask("acme", token, "/v1/jobs/" & id)[1]["status"].getStr() notin ["queued", "running"]:
+        continue
+      caughtEarly = true
+      let started = epochTime()
+      let (code, job) = ask("acme", token, "/v1/jobs/" & id & "?wait=20") # the user, in one request
+      check code == 200
+      check job["status"].getStr() == "succeeded"
+      check epochTime() - started < 10
+      break
+    check caughtEarly
+    let again = epochTime()
+    check call(HttpGet, "/v1/jobs/" & id & "?wait=20", AcmeToken)[1]["status"].getStr() == "succeeded"
+    check epochTime() - again < 2 # nothing to wait for
+    check call(HttpGet, "/v1/jobs/" & id & "?wait=61", AcmeToken)[0] == 400
+    check call(HttpGet, "/v1/jobs/" & id & "?wait=soon", AcmeToken)[0] == 400
+    check call(HttpGet, "/v1/jobs/" & id & "?wait=0", AcmeToken)[0] == 200
+
+  test "the tenant pages through its jobs":
+    let prefix = "page" & randomToken(3) & "-"
+    for n in 1 .. 3:
+      check upload("acme", mint(AcmeToken, baseSpec(), id = prefix & $n), gradientJpeg(8, 8))[0] == 202
+      waitFor sleepAsync(3) # ids sort by the millisecond
+    for n in 1 .. 3: discard waitForJob(prefix & $n, AcmeToken)
+    let (_, first) = call(HttpGet, "/v1/jobs?uploadIdPrefix=" & prefix & "&limit=2", AcmeToken)
+    check first["jobs"].len == 2
+    check first["jobs"][0]["uploadId"].getStr() == prefix & "3"
+    check first["next"] == first["jobs"][1]["jobId"]
+    let (_, second) = call(HttpGet, "/v1/jobs?uploadIdPrefix=" & prefix & "&limit=2&before=" &
+                           first["next"].getStr(), AcmeToken)
+    check second["jobs"].len == 1
+    check second["jobs"][0]["uploadId"].getStr() == prefix & "1"
+    check not second.hasKey("next")
+    check not call(HttpGet, "/v1/jobs?uploadIdPrefix=" & prefix & "&limit=3", AcmeToken)[1].hasKey("next")
+    check call(HttpGet, "/v1/jobs?before=nonsense", AcmeToken)[0] == 400
+
+  test "a callback is sent again, and a finished job is forgotten when asked":
+    let id = "redo-" & randomToken(4)
+    let token = mint(AcmeToken, baseSpec(), id = id)
+    check upload("acme", token, gradientJpeg(8, 8))[0] == 202
+    discard waitForCallback(id, AcmeToken)
+    proc deliveries(): int =
+      for hook in hookLog.hooks:
+        if id in hook.body: inc result
+    check deliveries() == 1
+    # Only the tenant, and only its own job.
+    for (meth, path) in [(HttpPost, "/callback"), (HttpPost, "/cancel"), (HttpPost, "/retry"), (HttpDelete, "")]:
+      check ask("acme", token, "/v1/jobs/" & id & path, meth)[0] == 403 # the user may only read
+    check call(HttpPost, "/v1/jobs/" & id & "/callback", BetaToken)[0] == 404
+    check call(HttpDelete, "/v1/jobs/" & id, BetaToken)[0] == 404
+    let (code, answer) = call(HttpPost, "/v1/jobs/" & id & "/callback", AcmeToken)
+    checkpoint($answer)
+    check code == 202
+    let settled = waitForCallback(id, AcmeToken)
+    check settled["callback"]["status"].getStr() == "delivered"
+    check settled["callback"]["attempts"].getInt() == 2
+    check deliveries() == 2
+    # It is finished: nothing to cancel or to try again.
+    let (cancelled, why) = call(HttpPost, "/v1/jobs/" & id & "/cancel", AcmeToken)
+    check cancelled == 409
+    check "finished" in why["error"].getStr()
+    check call(HttpPost, "/v1/jobs/" & id & "/retry", AcmeToken)[0] == 409
+    check call(HttpPost, "/v1/jobs/no-such-upload/retry", AcmeToken)[0] == 404
+    # A job without a callback has none to send.
+    var quiet = baseSpec()
+    quiet.delete("callbackUrl")
+    quiet.delete("callbackCredentialsKey")
+    let silent = submit(AcmeToken, gradientJpeg(8, 8), quiet)[1]["uploadId"].getStr()
+    discard waitForJob(silent, AcmeToken)
+    check call(HttpPost, "/v1/jobs/" & silent & "/callback", AcmeToken)[0] == 409
+    # Forgotten: the report is gone, here and in the database; the files stay.
+    let jobId = settled["jobId"].getStr()
+    let stored = dataDir / "tenants" / "acme" / "out" / id / "webp" / "small.webp"
+    check fileExists(stored)
+    check call(HttpDelete, "/v1/jobs/" & id, AcmeToken)[0] == 204
+    check call(HttpGet, "/v1/jobs/" & id, AcmeToken)[0] == 404
+    check call(HttpGet, "/v1/jobs/" & jobId, AcmeToken)[0] == 404
+    check call(HttpDelete, "/v1/jobs/" & id, AcmeToken)[0] == 404
+    for j in app.db.jobs(): check j.id != jobId
+    check fileExists(stored)
+    check upload("acme", token, gradientJpeg(8, 8))[0] == 409 # the name stays taken while the token lives
+
+  test "the operator lists and suspends tenants, and sees the state of the service":
+    let token = onboard("paused")
+    check call(HttpPut, "/v1/keys/dir-config", token, $(%*{"value": {"path": "p"}}))[0] == 204
+    check call(HttpPut, "/v1/keys/cb-token", token, $(%*{"value": "s"}))[0] == 204
+    check call(HttpPut, "/v1/keys/rotate-90", token, $(%*{"value": {"degrees": 90}}))[0] == 204
+    let (code, all) = call(HttpGet, "/admin/v1/tenants", AdminToken)
+    check code == 200
+    var mine: JsonNode
+    for t in all["tenants"]:
+      if t["tenant"].getStr() == "paused": mine = t
+    check mine == %*{"tenant": "paused", "suspended": false, "tokens": 1, "secrets": 1, "keys": 3,
+                     "pendingJobs": 0}
+    check all["tenants"].len >= 3
+    check AcmeToken notin $all
+    check call(HttpGet, "/admin/v1/tenants", token)[0] == 401
+    check call(HttpGet, "/admin/v1/tenants", "")[0] == 401
+
+    check call(HttpPut, "/admin/v1/tenants/paused", AdminToken, """{"suspended": "yes"}""")[0] == 400
+    let (changed, now) = call(HttpPut, "/admin/v1/tenants/paused", AdminToken, """{"suspended": true}""")
+    check changed == 200
+    check now["suspended"].getBool()
+    check not now.hasKey("token")
+    let userToken = mint(token, baseSpec())
+    let (refused, why) = upload("paused", userToken, gradientJpeg(8, 8))
+    check refused == 403
+    check "suspended" in why["error"].getStr()
+    check ask("paused", userToken, "/v1/upload-token")[0] == 403
+    # Everything else goes on: its settings, its jobs.
+    check call(HttpGet, "/v1/tenant", token)[1]["suspended"].getBool()
+    check call(HttpGet, "/v1/jobs", token)[0] == 200
+    check call(HttpPut, "/v1/keys/more", token, $(%*{"value": "x"}))[0] == 204
+    check app.db.loadTenantDocument()["tenants"]["paused"]["suspended"].getBool()
+    let reloaded = newTenantStore()
+    discard reloaded.loadTenants(app.db.loadTenantDocument())
+    check reloaded.getTenant("paused").suspended
+    check not reloaded.getTenant("acme").suspended
+    # Other changes leave it as it is; its own limits too.
+    check call(HttpPut, "/admin/v1/tenants/paused", AdminToken, """{"allowedHosts": []}""")[1]["suspended"].getBool()
+    check call(HttpPut, "/v1/limits", token, """{"maxTokenSeconds": 900}""")[0] == 200
+    check app.db.loadTenantDocument()["tenants"]["paused"]["suspended"].getBool()
+    check call(HttpPut, "/admin/v1/tenants/paused", AdminToken, """{"suspended": false}""")[0] == 200
+    check upload("paused", userToken, gradientJpeg(8, 8))[0] == 202 # the refusal did not use it up
+
+    let (ok, status) = call(HttpGet, "/admin/v1/status", AdminToken)
+    checkpoint($status)
+    check ok == 200
+    check status["version"].getStr() == "dev"
+    check %"png" in status["outputTypes"].elems
+    check status["workers"].getInt() == 2
+    check status["tenants"].getInt() == all["tenants"].len
+    check status["jobs"]["known"].getInt() > 0
+    check status["limits"]["maxUploadBytes"].getInt() == 100 * 1024 * 1024
+    check status["stateDatabase"].getBool()
+    check call(HttpGet, "/admin/v1/status", token)[0] == 401
 
   test "keys and jobs are isolated per tenant":
     # beta has no keys, so acme's key names do not resolve for it

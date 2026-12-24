@@ -2,7 +2,9 @@
 ##
 ## The operator's admin token (`PIXERVER_ADMIN_TOKEN`) onboards tenants:
 ##
-##   PUT    /admin/v1/tenants/:tenant              {"allowedHosts"?} -> its first tenant token
+##   GET    /admin/v1/status                       version, output types, queue, limits
+##   GET    /admin/v1/tenants                      every tenant, with its numbers
+##   PUT    /admin/v1/tenants/:tenant              {"allowedHosts"?, "suspended"?} -> its first tenant token
 ##   GET    /admin/v1/tenants/:tenant
 ##   DELETE /admin/v1/tenants/:tenant
 ##   POST   /admin/v1/tenants/:tenant/tokens       another tenant token, shown once
@@ -19,19 +21,26 @@
 ##   GET    /v1/keys                   names
 ##   PUT    /v1/keys/:key              {"value": string | JSON}
 ##   DELETE /v1/keys/:key
-##   GET    /v1/jobs                   ?status=&uploadIdPrefix=&limit=
-##   GET    /v1/jobs/:id               by job id or by the tenant's upload id
+##   POST   /v1/requests/check         a request -> what it would write, or what is wrong with it
+##   GET    /v1/jobs                   ?status=&uploadIdPrefix=&limit=&before=
+##   GET    /v1/jobs/:id               by job id or by the tenant's upload id; ?wait=seconds
+##   POST   /v1/jobs/:id/cancel        a job that waits for a worker or for its next attempt
+##   POST   /v1/jobs/:id/retry         the next attempt now
+##   POST   /v1/jobs/:id/callback      the callback once more
+##   DELETE /v1/jobs/:id               forget a finished job
 ##
 ## An upload token, signed by the tenant's backend with one of those secrets
 ## (see uploadtoken.nim), is what the tenant's user uploads one file with. The
 ## request names the tenant in `X-Pixerver-Tenant`:
 ##
-##   POST /v1/jobs        multipart: `file` -> 202 {"jobId", "uploadId", "status", "statusUrl"}
-##   GET  /v1/jobs/:id    the job of this token only, also after it expired
+##   GET  /v1/upload-token   what this token allows, without using it
+##   POST /v1/jobs           multipart: `file` -> 202 {"jobId", "uploadId", "status", "statusUrl"}
+##   GET  /v1/jobs/:id       the job of this token only, also after it expired; ?wait=seconds
 
-import std/[asyncdispatch, asynchttpserver, json, os, strutils, tables, times, options]
+import std/[asyncdispatch, asynchttpserver, json, monotimes, os, strutils, tables, times, options]
 
 import pixerver2/context
+import pixerver2/imagecodecs
 import pixerver2/ids
 import pixerver2/jobs
 import pixerver2/router
@@ -54,6 +63,12 @@ type
     allowPrivateNetworks*: bool
     keepOriginals*: bool ## unless a request says otherwise
     db*: StateDb ## durable copy of tenants and keys; nil keeps them in memory only
+    version*: string
+    waiters: int ## requests that wait for a job to finish
+
+const
+  MaxWaitSeconds* = 60
+  MaxWaiters = 512 ## beyond that, a request that asks to wait is answered at once
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
              maxUploadBytes = 100 * 1024 * 1024; allowPrivateNetworks = false): App =
@@ -62,7 +77,7 @@ proc newApp*(jobs: JobManager; dataDir, adminToken: string;
   jobs.allowPrivateNetworks = allowPrivateNetworks
   App(tenants: newTenantStore(), jobs: jobs, adminToken: adminToken,
       dataDir: dataDir, maxUploadBytes: maxUploadBytes,
-      allowPrivateNetworks: allowPrivateNetworks, keepOriginals: true)
+      allowPrivateNetworks: allowPrivateNetworks, keepOriginals: true, version: "dev")
 
 proc restoreJobs*(app: App): int =
   ## Continues after a restart. The tenants have to be loaded.
@@ -84,7 +99,7 @@ proc persistTenant*(app: App; tenant: Tenant) =
     return
   let db = app.db
   db.transaction:
-    db.saveTenant(tenant.id, tenant.allowedHosts, $tenant.limits.toJson())
+    db.saveTenant(tenant.id, tenant.allowedHosts, $tenant.limits.toJson(), tenant.suspended)
     for id in tenant.tokenIds(): db.saveTenantToken(tenant.id, id, tenant.tokenHashOf(id))
     for id in tenant.secretIds(): db.saveSecret(tenant.id, id, tenant.secretOf(id))
     for name in tenant.keyNames(): db.saveKey(tenant.id, name, tenant.getKey(name).get())
@@ -93,7 +108,8 @@ const TenantHeader* = "X-Pixerver-Tenant"
 
 proc view(tenant: Tenant): JsonNode =
   ## Names and numbers only: never a token, a secret or a key's value.
-  %*{"tenant": tenant.id, "allowedHosts": tenant.allowedHosts, "limits": tenant.limits.toJson(),
+  %*{"tenant": tenant.id, "suspended": tenant.suspended,
+     "allowedHosts": tenant.allowedHosts, "limits": tenant.limits.toJson(),
      "tokens": tenant.tokenIds(), "secrets": tenant.secretIds(), "keys": tenant.keyCount(),
      "keyNames": tenant.keyNames()}
 
@@ -192,7 +208,7 @@ proc mountApi*(s: Server; app: App) =
 
   let jobs = s.router.group("/v1/jobs", mws(cors, jobAuth))
 
-  for path in ["/v1/jobs", "/v1/jobs/:id"]:
+  for path in ["/v1/jobs", "/v1/jobs/:id", "/v1/upload-token"]:
     s.router.options(path) do (ctx: Context) {.async.}:
       await ctx.send(Http204, "", newHttpHeaders({
         "Access-Control-Allow-Origin": "*",
@@ -211,6 +227,9 @@ proc mountApi*(s: Server; app: App) =
       token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
     except TokenError as e:
       await ctx.fail(Http401, e.msg)
+      return
+    if tenant.suspended:
+      await ctx.fail(Http403, "uploads of this tenant are suspended")
       return
     if token.contract == nil:
       await ctx.fail(Http400, "the upload token has no request: add conversionJobs and the rest to its claims")
@@ -305,10 +324,20 @@ proc mountApi*(s: Server; app: App) =
       if limit notin 1 .. 500:
         await ctx.fail(Http400, "limit must be between 1 and 500")
         return
+    let before = ctx.query.getOrDefault("before")
+    if before.len > 0 and not isJobId(before):
+      await ctx.fail(Http400, "before must be the \"next\" of an earlier answer")
+      return
+    # One more than asked for, to know whether there are more.
+    let found = app.jobs.list(tenant.id, status, ctx.query.getOrDefault("uploadIdPrefix"),
+                              limit + 1, before)
     var list = newJArray()
-    for rec in app.jobs.list(tenant.id, status, ctx.query.getOrDefault("uploadIdPrefix"), limit):
+    for rec in found[0 ..< min(found.len, limit)]:
       list.add rec.toJson()
-    await ctx.json(%*{"jobs": list})
+    var answer = %*{"jobs": list}
+    if found.len > limit:
+      answer["next"] = %found[limit - 1].id
+    await ctx.json(answer)
 
   jobs.get("/:id") do (ctx: Context) {.async.}:
     let tenant = ctx.get("tenant", Tenant)
@@ -326,7 +355,120 @@ proc mountApi*(s: Server; app: App) =
     if rec == nil:
       await ctx.fail(Http404, "job not found")
       return
+    ctx.parseQuery()
+    if ctx.query.getOrDefault("wait").len > 0:
+      var seconds = -1
+      try: seconds = parseInt(ctx.query["wait"])
+      except ValueError: discard
+      if seconds notin 0 .. MaxWaitSeconds:
+        await ctx.fail(Http400, "wait must be between 0 and " & $MaxWaitSeconds & " seconds")
+        return
+      if app.waiters < MaxWaiters:
+        # Answers as soon as the result is final, else with what there is.
+        let until = getMonoTime() + initDuration(seconds = seconds)
+        inc app.waiters
+        try:
+          while not rec.finished and getMonoTime() < until:
+            await sleepAsync(50)
+        finally:
+          dec app.waiters
     await ctx.json(rec.toJson())
+
+  proc ownJob(ctx: Context): Future[JobRecord] {.async.} =
+    ## The job that a tenant token names, by job id or upload id. Answers
+    ## itself and returns nil when there is none or the token is a user's.
+    if ctx.has("uploadToken"):
+      await ctx.fail(Http403, "changing a job needs the tenant token")
+      return nil
+    let tenant = ctx.get("tenant", Tenant)
+    let id = ctx.params.getOrDefault("id")
+    result = if isJobId(id): app.jobs.find(tenant.id, id) else: nil
+    if result == nil:
+      result = app.jobs.findUpload(tenant.id, id)
+    if result == nil:
+      await ctx.fail(Http404, "job not found")
+
+  jobs.post("/:id/cancel") do (ctx: Context) {.async.}:
+    let rec = await ctx.ownJob()
+    if rec == nil: return
+    if not app.jobs.cancel(rec):
+      await ctx.fail(Http409, if rec.finished: "the job is finished"
+                              else: "a worker has the job; only one that waits can be cancelled")
+      return
+    await ctx.json(rec.toJson())
+
+  jobs.post("/:id/retry") do (ctx: Context) {.async.}:
+    let rec = await ctx.ownJob()
+    if rec == nil: return
+    if not app.jobs.retryNow(rec):
+      await ctx.fail(Http409, "the job is not waiting for another attempt")
+      return
+    await ctx.json(rec.toJson(), Http202)
+
+  jobs.post("/:id/callback") do (ctx: Context) {.async.}:
+    let rec = await ctx.ownJob()
+    if rec == nil: return
+    if not app.jobs.resendCallback(rec):
+      await ctx.fail(Http409,
+        if not rec.finished: "the job is not finished; its callback follows by itself"
+        elif rec.toJson(){"callback", "status"}.getStr() == "pending": "the callback is being sent"
+        else: "the service no longer knows where to send it: the request had no callbackUrl, " &
+              "or the service was restarted since the callback was settled")
+      return
+    await ctx.json(rec.toJson(), Http202)
+
+  jobs.delete("/:id") do (ctx: Context) {.async.}:
+    let rec = await ctx.ownJob()
+    if rec == nil: return
+    try:
+      if not app.jobs.remove(rec):
+        await ctx.fail(Http409, if rec.finished: "the callback is still being sent"
+                                else: "the job is not finished; cancel it first")
+        return
+    except StateDbError as e:
+      echo "pixerver2: could not delete job ", rec.id, ": ", e.msg
+      await ctx.fail(Http500, "the change could not be saved; retry it")
+      return
+    await ctx.send(Http204, "")
+
+  # What an upload token allows, for an app that wants to know before it sends
+  # a large file. Uses nothing up.
+  let tokenInfo = s.router.group("/v1/upload-token", mws(cors, jobAuth))
+
+  tokenInfo.get("") do (ctx: Context) {.async.}:
+    let tenant = ctx.get("tenant", Tenant)
+    if not ctx.has("uploadToken"):
+      await ctx.fail(Http403, "this describes an upload token; send one, with " & TenantHeader)
+      return
+    let token = ctx.get("uploadToken", UploadToken)
+    try:
+      token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
+    except TokenError as e:
+      await ctx.fail(Http401, e.msg)
+      return
+    if tenant.suspended:
+      await ctx.fail(Http403, "uploads of this tenant are suspended")
+      return
+    if token.contract == nil:
+      await ctx.fail(Http400, "the upload token has no request: add conversionJobs and the rest to its claims")
+      return
+    let (used, jobId) = app.jobs.uploadInUse(tenant.id, token.id)
+    if not used:
+      try:
+        validateBackends(buildPlan(tenant, token.contract, newJobId(), app.dataDir, "",
+                                   allowHttpsCallbacks = defined(ssl),
+                                   allowPrivateNetworks = app.allowPrivateNetworks,
+                                   keepOriginals = app.keepOriginals, keyPrefix = token.id).plan)
+      except SpecError, StorageError, NetPolicyError:
+        await ctx.fail(Http400, getCurrentExceptionMsg())
+        return
+    var answer = %*{"tenant": tenant.id, "uploadId": token.id, "used": used,
+                    "expiresAt": fromUnix(token.expiresAt).utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    "maxBytes": app.uploadLimit(tenant, token)}
+    if jobId.len > 0:
+      answer["jobId"] = %jobId
+      answer["statusUrl"] = %("/v1/jobs/" & jobId)
+    await ctx.json(answer)
 
   # ---- admin API ------------------------------------------------------------
 
@@ -348,16 +490,42 @@ proc mountApi*(s: Server; app: App) =
 
   let admin = s.router.group("/admin/v1", mws(adminAuth))
 
+  admin.get("/status") do (ctx: Context) {.async.}:
+    await ctx.json(%*{
+      "version": app.version,
+      "outputTypes": outputNames().split(", "),
+      "workers": app.jobs.workerCount,
+      "tenants": app.tenants.tenantIds().len,
+      "jobs": {"pending": app.jobs.pendingJobs, "waitingForRetry": app.jobs.waitingJobs,
+               "known": app.jobs.knownJobs},
+      "limits": {"maxUploadBytes": app.maxUploadBytes, "maxPendingJobs": app.jobs.maxPending,
+                 "maxPendingPerTenant": app.jobs.maxPendingPerTenant,
+                 "jobRetentionSeconds": app.jobs.retention.inSeconds},
+      "stateDatabase": app.db != nil})
+
+  admin.get("/tenants") do (ctx: Context) {.async.}:
+    var list = newJArray()
+    for id in app.tenants.tenantIds():
+      let tenant = app.tenants.getTenant(id)
+      list.add %*{"tenant": id, "suspended": tenant.suspended, "tokens": tenant.tokenIds().len,
+                  "secrets": tenant.secretIds().len, "keys": tenant.keyCount(),
+                  "pendingJobs": app.jobs.pendingJobs(id)}
+    await ctx.json(%*{"tenants": list})
+
   admin.put("/tenants/:tenant") do (ctx: Context) {.async.}:
-    ## Creates the tenant and issues its first token, or changes its hosts.
+    ## Creates the tenant and issues its first token, or changes its hosts or
+    ## whether its users may upload.
     var body = ctx.bodyObject()
     if body == nil:
       if ctx.req.body.strip().len > 0:
-        await ctx.fail(Http400, "body must be {\"allowedHosts\": [...]} or empty")
+        await ctx.fail(Http400, "body must be {\"allowedHosts\": [...], \"suspended\": true|false} or empty")
         return
       body = newJObject()
     if body.hasKey("token"):
       await ctx.fail(Http400, "tenant tokens are issued by the service; leave out \"token\"")
+      return
+    if body.hasKey("suspended") and body["suspended"].kind != JBool:
+      await ctx.fail(Http400, "suspended must be true or false")
       return
     let id = ctx.params.getOrDefault("tenant")
     let existing = app.tenants.getTenant(id)
@@ -378,12 +546,17 @@ proc mountApi*(s: Server; app: App) =
       let created = app.tenants.addTenant(id)
       let tenant = app.tenants.getTenant(id)
       tenant.setAllowedHosts(hosts)
-      var answer = %*{"tenant": id, "created": created, "allowedHosts": hosts}
+      let wasSuspended = tenant.suspended
+      if body.hasKey("suspended"):
+        tenant.suspended = body["suspended"].getBool()
+      var answer = %*{"tenant": id, "created": created, "allowedHosts": hosts,
+                      "suspended": tenant.suspended}
       if created:
         let issued = app.tenants.issueToken(tenant)
         answer["token"] = %issued.token
         answer["tokenId"] = %issued.id
       if not persisted(ctx, app.persistTenant(tenant)):
+        tenant.suspended = wasSuspended
         if created: discard app.tenants.removeTenant(id)
         return
       await ctx.json(answer, if created: Http201 else: Http200)
@@ -489,6 +662,47 @@ proc mountApi*(s: Server; app: App) =
   own.get("/tenant") do (ctx: Context) {.async.}:
     await ctx.json(ctx.get("tenant", Tenant).view())
 
+  own.post("/requests/check") do (ctx: Context) {.async.}:
+    ## What a request would write, with the tenant's current keys. Nothing is
+    ## read, written or connected to.
+    let tenant = ctx.get("tenant", Tenant)
+    let spec = ctx.bodyObject()
+    if spec == nil:
+      await ctx.fail(Http400, "the body must be the request, a JSON object")
+      return
+    ctx.parseQuery()
+    var uploadId = ctx.query.getOrDefault("uploadId")
+    if uploadId.len == 0:
+      uploadId = "{uploadId}"
+    elif not isUploadId(uploadId):
+      await ctx.fail(Http400, "uploadId is not a name that an upload token can have")
+      return
+    var plan: JobPlan
+    var callback: CallbackPlan
+    try:
+      (plan, callback) = buildPlan(tenant, spec, newJobId(), app.dataDir, "",
+                                   allowHttpsCallbacks = defined(ssl),
+                                   allowPrivateNetworks = app.allowPrivateNetworks,
+                                   keepOriginals = app.keepOriginals, keyPrefix = uploadId)
+      validateBackends(plan)
+    except SpecError, StorageError, NetPolicyError:
+      await ctx.json(%*{"ok": false, "error": getCurrentExceptionMsg()}, Http400)
+      return
+    var writes = newJArray()
+    for output in plan.outputs:
+      for res in output.resolutions:
+        for backend in output.destinations:
+          writes.add %*{"output": output.name, "resolution": res.name, "backend": backend,
+                        "key": uploadId & "/" & output.name & "/" & res.name & "." &
+                               extensionFor(output.codec)}
+    var original = %*{"kept": plan.keepOriginal}
+    if plan.keepOriginal:
+      original["backends"] = if plan.originalBackends.len > 0: %plan.originalBackends
+                             else: %[PrivateFolder]
+      original["key"] = %(uploadId & "/original.{ext}")
+    await ctx.json(%*{"ok": true, "writes": writes, "original": original,
+                      "callback": callback.url.len > 0})
+
   own.get("/keys", mine(listKeys))
   own.put("/keys/:key", mine(putKey))
   own.delete("/keys/:key", mine(deleteKey))
@@ -542,7 +756,8 @@ proc mountApi*(s: Server; app: App) =
     except TenantError as e:
       await ctx.fail(Http400, e.msg)
       return
-    if not persisted(ctx, db.saveTenant(tenant.id, tenant.allowedHosts, $limits.toJson())):
+    if not persisted(ctx, db.saveTenant(tenant.id, tenant.allowedHosts, $limits.toJson(),
+                                        tenant.suspended)):
       return
     tenant.limits = limits
     await ctx.json(limits.toJson())

@@ -58,7 +58,15 @@ Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on por
 
    `pixerver2 token --id avatar-42 request.json` does that with `PIXERVER_SIGNING_SECRET` set.
 4. User: `POST /v1/jobs` with `X-Pixerver-Tenant: acme`, `Authorization: Bearer <upload token>` and a multipart form with `file`. The answer is 202 with `jobId` and `uploadId`; 409 when the token was used before.
-5. `GET /v1/jobs/{uploadId}` with the tenant token, or `GET /v1/jobs/{jobId}` with the upload token, until `status` is `succeeded`, `partial` or `failed`; or set `callbackUrl` in the request. `GET /v1/jobs?status=failed` lists a tenant's jobs.
+5. `GET /v1/jobs/{uploadId}` with the tenant token, or `GET /v1/jobs/{jobId}` with the upload token, until `status` is `succeeded`, `partial` or `failed`; `?wait=30` (at most 60) answers when it is finished, so one request is usually enough. Or set `callbackUrl` in the request. `GET /v1/jobs?status=failed` lists a tenant's jobs.
+
+All routes, by credential:
+
+- Upload token (with `X-Pixerver-Tenant`; callable from browsers): `GET /v1/upload-token` (what it allows: `maxBytes`, `expiresAt`, `used`; uses nothing up), `POST /v1/jobs`, `GET /v1/jobs/{id}` for its own job. It cannot change anything.
+- Tenant token: `POST /v1/requests/check[?uploadId=]` (body: a request; answers every file it would write, or 400 with what is wrong; nothing is uploaded), `GET /v1/jobs` (`?status=&uploadIdPrefix=&limit=&before=`; `next` in the answer is the `before` of the next page), `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` (only a job that waits for a worker or for a retry), `POST /v1/jobs/{id}/retry` (only a job that waits for a retry), `POST /v1/jobs/{id}/callback` (send it again), `DELETE /v1/jobs/{id}` (forget a finished job's report; stored files stay), and its settings: `GET /v1/tenant`, `PUT`/`DELETE /v1/secrets/{id}`, `PUT /v1/limits`, `GET /v1/keys`, `PUT`/`DELETE /v1/keys/{name}`.
+- Admin token: `GET /admin/v1/status`, `GET /admin/v1/tenants`, `PUT`/`GET`/`DELETE /admin/v1/tenants/{name}` (`{"allowedHosts", "suspended"}`; suspended means uploads get 403 and all else goes on), `POST /admin/v1/tenants/{name}/tokens`, `DELETE /admin/v1/tenants/{name}/tokens/{id}`, and the tenant's keys under `/admin/v1/tenants/{name}/keys`.
+
+A 409 on cancel, retry, callback or delete says in `error` why it does not apply. A finished job cannot be run again: its upload is deleted when it ends.
 
 Files are stored as `{uploadId}/{output}/{resolution}.{ext}`.
 

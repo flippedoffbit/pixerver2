@@ -155,25 +155,46 @@ curl -X PUT localhost:8080/v1/keys/s3-creds -H "$TENANT" \
 
 | Route | |
 |---|---|
-| `PUT /admin/v1/tenants/:tenant` | create the tenant and get its first tenant token, or change `{"allowedHosts"}`; leaving that out keeps the current list, `[]` clears it |
-| `GET /admin/v1/tenants/:tenant` | allowed hosts, limits, and the names of its tokens, secrets and keys |
+| `GET /admin/v1/status` | the version, the output types of this build, worker threads, jobs pending and waiting for a retry, and the limits in force |
+| `GET /admin/v1/tenants` | every tenant: whether it is suspended, how many tokens, secrets and keys it has, and its pending jobs |
+| `PUT /admin/v1/tenants/:tenant` | create the tenant and get its first tenant token, or change `{"allowedHosts", "suspended"}`. What is left out stays as it is; `"allowedHosts": []` clears the list |
+| `GET /admin/v1/tenants/:tenant` | suspended or not, allowed hosts, limits, and the names of its tokens, secrets and keys |
 | `DELETE /admin/v1/tenants/:tenant` | remove the tenant |
 | `POST /admin/v1/tenants/:tenant/tokens` | another tenant token, shown once. A tenant has at most two, so that the old one keeps working while the tenant switches |
 | `DELETE /admin/v1/tenants/:tenant/tokens/:id` | revoke one |
 | `GET`, `PUT`, `DELETE /admin/v1/tenants/:tenant/keys[/:key]` | the tenant's keys, as below |
 
+**Suspending** a tenant, with `{"suspended": true}`, stops its users' uploads: they get
+403, and their tokens are not used up. Everything else goes on. Jobs that are queued
+still run, the tenant can read its jobs and change its settings, and users can poll.
+`{"suspended": false}` lifts it. Deleting the tenant is the other choice, and takes its
+keys and secrets with it.
+
+```sh
+curl localhost:8080/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+# {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
+curl localhost:8080/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+# {"version":"0.1.2","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,
+#  "jobs":{"pending":0,"waitingForRetry":0,"known":3},
+#  "limits":{"maxUploadBytes":104857600,"maxPendingJobs":1000,"maxPendingPerTenant":500,"jobRetentionSeconds":86400},
+#  "stateDatabase":true}
+curl -X PUT localhost:8080/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" -d '{"suspended": true}'
+```
+
 ### What a tenant does, with its tenant token
 
 | Route | |
 |---|---|
-| `GET /v1/tenant` | its limits and the names of its tokens, secrets and keys (never a value) |
+| `GET /v1/tenant` | whether it is suspended, its limits and the names of its tokens, secrets and keys (never a value) |
 | `PUT /v1/secrets/:id` | a signing secret. Without a body the service makes one up and shows it once; `{"secret": "..."}` sets your own, of 32 characters or more. At most four, all valid, so a new one can be rolled out before the old one is deleted. `:id` is the `kid` of upload tokens |
 | `DELETE /v1/secrets/:id` | upload tokens signed with it stop working |
 | `PUT /v1/limits` | `{"maxUploadBytes"?, "maxTokenSeconds"?}`: the largest upload (0: the service's limit) and how far ahead an upload token may expire (3600 unless changed, at most 86400) |
 | `GET /v1/keys` | key names (never values) |
 | `PUT /v1/keys/:key` | `{"value": ...}`, up to 1 MiB |
 | `DELETE /v1/keys/:key` | |
-| `GET /v1/jobs`, `GET /v1/jobs/:id` | its [jobs](api.md#upload-and-poll) |
+| `POST /v1/requests/check` | [what a request would write](api.md#check-a-request), or what is wrong with it |
+| `GET /v1/jobs`, `GET /v1/jobs/:id` | its [jobs](api.md#every-route-by-who-calls-it) |
+| `POST /v1/jobs/:id/cancel`, `/retry`, `/callback`, `DELETE /v1/jobs/:id` | [cancel, try again, forget](api.md#cancel-try-again-forget) |
 
 ### Keys
 
@@ -193,7 +214,7 @@ characters or more:
 
 ```json
 {"tenants": {"acme": {"token": "acme-token-0123456789abcdefgh",
-                      "allowedHosts": ["*.acme.com"],
+                      "allowedHosts": ["*.acme.com"], "suspended": false,
                       "secrets": {"main": "a-signing-secret-0123456789abcdef"},
                       "limits": {"maxTokenSeconds": 600},
                       "keys": {"dir": {"path": "out"}, "cb-token": "secret"}}}}

@@ -205,6 +205,7 @@ proc runService*() =
                                               manager.maxPendingPerTenant))
   manager.retryDelays = retryDelays
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
+  app.version = Version
   app.keepOriginals = getEnv("PIXERVER_KEEP_ORIGINALS").strip().toLowerAscii() notin
     ["0", "false", "no", "off"]
   if allowPrivate:

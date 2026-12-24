@@ -47,6 +47,7 @@ type
     secrets: OrderedTable[string, string] ## id (`kid`) -> signing secret
     limits*: TenantLimits
     allowedHosts*: seq[string] ## outbound host allowlist; empty allows any public host
+    suspended*: bool ## set by the operator: no uploads, everything else as before
     keys: Table[string, string]
 
   TenantStore* = ref object
@@ -304,6 +305,10 @@ proc loadTenants*(store: TenantStore; doc: JsonNode): int =
           else: staged.addTokenHash(tenant, name, value.getStr())
     if entry.hasKey("limits"):
       tenant.limits = parseLimits(entry["limits"], tenant.limits)
+    if entry.hasKey("suspended"):
+      if entry["suspended"].kind != JBool:
+        raise newException(TenantError, "tenant '" & id & "' suspended must be true or false")
+      tenant.suspended = entry["suspended"].getBool()
     if entry.hasKey("allowedHosts"):
       if entry["allowedHosts"].kind != JArray:
         raise newException(TenantError, "tenant '" & id & "' allowedHosts must be an array")
