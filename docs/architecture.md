@@ -7,7 +7,8 @@
    takes the upload and the JSON request.
 3. **`spec`** turns the request into a plan and rejects mistakes with 400:
    unknown formats, backends, resolutions and keys.
-4. **`jobs`** queues the plan for a worker thread and answers 202.
+4. **`jobs`** saves the request in the database and the upload beside it, queues
+   the plan for a worker thread and answers 202.
 5. **`pipeline`** decodes once, turns the image upright, and for every output
    crops and rotates, resizes, draws watermarks and encodes.
 6. **`storage`** hands each file to its backends. A failed write affects only
@@ -86,6 +87,7 @@ through the [admin API](configuration.md#tenants-and-keys).
 - `test_hardware`: hardware encoding with a stand-in for ffmpeg that fails, hangs
   and sends nonsense, and with a real one when installed.
 - `test_examples`: the token server and the CSV checker.
+- `test_queue`: what happens to jobs, uploads and callbacks after a restart.
 - `test_sftp`: the SFTP backend against a throwaway OpenSSH server on
   127.0.0.1 with key-only login. Skipped when `sshd` isn't installed.
 - `test_daemon`: a black-box test of the real binary. It builds
@@ -94,6 +96,7 @@ through the [admin API](configuration.md#tenants-and-keys).
   - one job reaching every backend, and the callback;
   - EXIF orientation;
   - SIGTERM, then a restart on the same database;
+  - SIGKILL with eight unfinished jobs, which all finish after a restart;
   - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
   - `pixerver2 convert`.
 

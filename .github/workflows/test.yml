@@ -73,7 +73,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Build
-        run: ./build.sh release
+        run: ./build.sh # everything, as the README says
 
       - name: Test
         run: ./build.sh test

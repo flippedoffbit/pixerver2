@@ -191,8 +191,12 @@ fingerprint() { # changes when a library has to be rebuilt
   )
 }
 
-ORDER=" "
-ACTIVE=" "
+put_in_order() { # sets ORDER to the given recipes and all they need
+  ORDER=" "
+  ACTIVE=" "
+  for name in "$@"; do add_in_order "$name"; done
+}
+
 add_in_order() { # appends a recipe to ORDER, after everything it needs
   case $ORDER in *" $1 "*) return 0 ;; esac
   case $ACTIVE in *" $1 "*) die "these libraries need each other:$ACTIVE$1" ;; esac
@@ -354,7 +358,7 @@ cmd_doctor() {
 
 cmd_setup() {
   [ $# -gt 0 ] || set -- $(all_recipes)
-  for name in "$@"; do add_in_order "$name"; done
+  put_in_order "$@"
   set -- $ORDER
   missing=$(missing_sources "$@") || exit 1
   if [ -z "$missing" ]; then
@@ -392,9 +396,8 @@ cmd_deps() {
   check_tools
   [ "$PROBLEMS" -eq 0 ] || die "install the missing tools first"
   [ $# -gt 0 ] || set -- $(all_recipes)
-  ORDER=" "
   say "Libraries:"
-  for name in "$@"; do add_in_order "$name"; done
+  put_in_order "$@"
   for name in $ORDER; do build_dep "$name"; done
 }
 

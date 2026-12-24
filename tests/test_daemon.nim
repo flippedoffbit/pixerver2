@@ -326,6 +326,52 @@ suite "daemon end to end":
     check store.requests.len == before
     check hooks.hooks.len == hooksBefore
 
+  test "a second service on the same database is refused":
+    let env = daemonEnv(false)
+    env["PIXERVER_PORT"] = $(StorePort + 50)
+    let second = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+    let code = second.waitForExit(20_000)
+    check code == 2
+    check "another pixerver2" in second.outputStream.readAll()
+    second.close()
+
+  test "killed with work in the queue, it finishes everything after a restart":
+    discard stopDaemon(daemon)
+    daemon = startDaemon(allowPrivate = true)
+    var spec = fullSpec()
+    spec.delete("keepOriginal")
+    spec["resolutions"] = %*{"big": {"width": 900}}
+    spec["conversionJobs"] = %*[{"type": "avif", "resolutions": ["big"], "settings": {"speed": 2},
+                                 "destinationBackends": ["directory"]}]
+    let photo = gradientJpeg(900, 700)
+    var ids: seq[string]
+    for _ in 1 .. 8:
+      let (code, accepted) = submit(photo, spec)
+      check code == 202
+      ids.add accepted["jobId"].getStr()
+    daemon.kill() # SIGKILL
+    discard daemon.waitForExit(5000)
+    daemon.close()
+    var waiting = 0
+    for _ in walkDir(dataDir / "pixerver.db.uploads"): inc waiting
+    echo "  killed with ", waiting, " of 8 jobs unfinished"
+    check waiting >= 4
+
+    daemon = startDaemon(allowPrivate = true)
+    for id in ids:
+      let done = settle(id)
+      checkpoint($done)
+      check done["status"].getStr() == "succeeded"
+      check done["callback"]["status"].getStr() == "delivered"
+      check fileExists(dataDir / "tenants" / "acme" / "out" / id / "avif" / "big.avif")
+      var delivered = 0
+      for h in hooks.hooks:
+        if id in h.body: inc delivered
+      check delivered >= 1
+    for _, path in walkDir(dataDir / "pixerver.db.uploads"):
+      checkpoint(path)
+      fail()
+
 suite "command line conversion":
 
   test "formats lists built-in formats and extensions":

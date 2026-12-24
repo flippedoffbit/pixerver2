@@ -140,6 +140,8 @@ proc runService*() =
     let path = if dbSetting.len > 0: dbSetting else: dataDir / "pixerver.db"
     try:
       app.db = openStateDb(path)
+      if not app.db.lockQueue():
+        quit("another pixerver2 is using " & path & "; run one service per state database", 2)
       manager.db = app.db
       if app.db.tenantCount() > 0:
         let count = app.tenants.loadTenants(app.db.loadTenantDocument())
@@ -153,9 +155,9 @@ proc runService*() =
             for name in app.tenants.getTenant(id).keyNames():
               app.db.saveKey(id, name, app.tenants.getTenant(id).getKey(name).get())
         echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
-      let jobs = manager.restoreJobs()
+      let jobs = app.restoreJobs()
       if jobs > 0:
-        echo "pixerver2: restored ", jobs, " job records"
+        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " still to do"
     except CatchableError as e:
       quit("could not use the state database " & path & ": " & e.msg, 2)
   elif tenantsFile.len > 0:

@@ -82,3 +82,7 @@ separately:
 A callback is a POST with the tenant's `callbackCredentialsKey` value as a
 bearer token and an `X-Pixerver-Job` header. It is retried after 1 s, 5 s
 and 30 s, and its delivery state appears under `callback` when polling.
+
+Queued and running jobs [survive a restart](configuration.md#environment-variables).
+An interrupted job runs again and writes the same object keys; a callback can
+arrive more than once, so recognize it by `jobId`.

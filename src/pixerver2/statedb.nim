@@ -1,12 +1,14 @@
-## Durable state in the vendored SQLite: tenants, their keys, and job
-## records (so polling survives a restart).
+## Durable state in the vendored SQLite: tenants, their keys, job records (so
+## polling survives a restart) and the job queue (so the work does too).
 ##
 ## The in-memory `TenantStore` and job table stay the fast path; this is
 ## the copy they are restored from. Only the server thread uses the
 ## connection. WAL mode with synchronous=NORMAL: each change is one small
 ## transaction that writes only the rows it touches.
 
-import std/[json, os]
+import std/[json, os, tables]
+when defined(posix):
+  import std/posix
 
 const sqlitePrefix {.strdefine: "pixerverSqlitePrefix".} =
   currentSourcePath().parentDir().parentDir().parentDir() / "build" / "vendor" / "sqlite-prefix"
@@ -124,7 +126,7 @@ template transaction*(d: StateDb; body: untyped) =
     discard sqlite3_exec(d.db, "ROLLBACK", nil, nil, nil)
     raise e
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 proc openStateDb*(path: string): StateDb =
   ## Opens (creating if needed) the state database at `path`.
@@ -175,6 +177,21 @@ proc openStateDb*(path: string): StateDb =
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at);
         PRAGMA user_version = 1;
+      """)
+  if version < 2:
+    result.transaction:
+      # What is needed to run a job again or to send its callback. The upload
+      # is a file, see `uploadPath`.
+      result.exec("""
+        CREATE TABLE IF NOT EXISTS queue (
+          job_id TEXT PRIMARY KEY,
+          request TEXT NOT NULL,        -- the client's JSON; names keys, holds no secrets
+          hint TEXT NOT NULL,           -- type of the upload
+          bytes INTEGER NOT NULL,       -- size of the upload
+          starts INTEGER NOT NULL DEFAULT 0,
+          restarts INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+        PRAGMA user_version = 2;
       """)
 
 proc close*(d: StateDb) =
@@ -238,7 +255,80 @@ proc pruneJobs*(d: StateDb; finishedBeforeMs: int64) =
 
 iterator jobs*(d: StateDb): tuple[id, tenantId: string; finishedAtMs: int64; record: string] =
   var found: seq[tuple[id, tenantId: string; finishedAtMs: int64; record: string]]
-  for row in d.rows("SELECT id, tenant_id, coalesce(finished_at, 0), record FROM jobs"):
+  for row in d.rows("SELECT id, tenant_id, coalesce(finished_at, 0), record FROM jobs ORDER BY id"):
     found.add (row.text(0), row.text(1), sqlite3_column_int64(row, 2), row.text(3))
   for j in found:
     yield j
+
+# ---------------------------------------------------------------------------
+# Queue
+
+type QueuedJob* = object
+  request*, hint*: string
+  bytes*: int
+  starts*: int   ## how often a worker began
+  restarts*: int ## how often it was found again after a restart
+
+proc uploadDir*(d: StateDb): string = d.path & ".uploads"
+proc uploadPath*(d: StateDb; jobId: string): string = d.uploadDir / jobId
+
+proc saveUpload(d: StateDb; jobId, data: string) =
+  try:
+    if not dirExists(d.uploadDir):
+      createDir(d.uploadDir)
+      setFilePermissions(d.uploadDir, {fpUserRead, fpUserWrite, fpUserExec})
+    writeFile(d.uploadPath(jobId), data)
+  except OSError, IOError:
+    raise newException(StateDbError, "could not save the upload: " & getCurrentExceptionMsg())
+
+proc deleteUpload*(d: StateDb; jobId: string) =
+  discard tryRemoveFile(d.uploadPath(jobId))
+
+proc enqueue*(d: StateDb; id, tenantId, record, request, hint, data: string) =
+  ## Saves everything a job needs. Raises `StateDbError`, leaving nothing.
+  try:
+    d.saveUpload(id, data)
+    d.transaction:
+      d.saveJob(id, tenantId, 0, record)
+      d.run("INSERT INTO queue(job_id, request, hint, bytes) VALUES (?1, ?2, ?3, ?4)",
+            v(id), v(request), v(hint), v(data.len.int64))
+  except StateDbError:
+    d.deleteUpload(id)
+    raise
+
+proc countStart*(d: StateDb; id: string) =
+  d.run("UPDATE queue SET starts = starts + 1 WHERE job_id = ?1", v(id))
+
+proc countRestart*(d: StateDb) =
+  d.run("UPDATE queue SET restarts = restarts + 1")
+
+proc dequeue*(d: StateDb; id: string) =
+  d.run("DELETE FROM queue WHERE job_id = ?1", v(id))
+
+proc queuedJobs*(d: StateDb): Table[string, QueuedJob] =
+  for row in d.rows("SELECT job_id, request, hint, bytes, starts, restarts FROM queue"):
+    result[row.text(0)] = QueuedJob(request: row.text(1), hint: row.text(2),
+      bytes: sqlite3_column_int64(row, 3).int, starts: sqlite3_column_int64(row, 4).int,
+      restarts: sqlite3_column_int64(row, 5).int)
+
+proc lockQueue*(d: StateDb; waitMs = 5_000): bool =
+  ## False when another process still works on this queue after `waitMs`; both
+  ## would run the same jobs. Held until the process ends.
+  when defined(posix):
+    let fd = posix.open(cstring(d.path & ".lock"), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
+    if fd < 0:
+      raise newException(StateDbError, "could not open " & d.path & ".lock: " & $strerror(errno))
+    var waited = 0
+    while true:
+      var lock = Tflock(l_type: F_WRLCK.cshort, l_whence: SEEK_SET.cshort)
+      if fcntl(fd, F_SETLK, addr lock) == 0:
+        return true
+      if errno notin [EACCES, EAGAIN, EINTR]:
+        return true # a file system without locks
+      if waited >= waitMs:
+        discard posix.close(fd)
+        return false
+      sleep(100)
+      waited += 100
+  else:
+    true

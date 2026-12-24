@@ -8,7 +8,8 @@
 - Reads: JPEG, PNG, WebP, AVIF, JPEG XL, QOI; HEIC only in builds that include it. Release downloads and the default container image do not.
 - Writes: JPEG, PNG, WebP, AVIF, JPEG XL, QOI. Not HEIC.
 - Changes images by: resize (inside, cover, fill), crop, rotate, flip, watermark. EXIF orientation is applied and ICC color profiles are kept (except in QOI).
-- Needs nothing else at run time: no database server, queue, ImageMagick or system libraries. State is one SQLite file.
+- Needs nothing else at run time: no database server, queue, ImageMagick or system libraries. State is one SQLite file, plus waiting uploads beside it.
+- Survives restarts: a job is saved before it is accepted. After a crash, queued and running jobs run again under the same id and undelivered callbacks are sent again, so callbacks can arrive twice.
 - Security: uploads need a tenant token, credentials are never part of a request, and outbound requests to private networks are refused by default.
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 
