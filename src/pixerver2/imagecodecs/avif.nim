@@ -125,8 +125,9 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
       )
 
       var output: avifRWData
-      avifEncoderWrite(encoder, imagePtr, addr output).raiseAvif("AVIF encode")
       try:
+        # libavif can fail after it started to fill the output.
+        avifEncoderWrite(encoder, imagePtr, addr output).raiseAvif("AVIF encode")
         result = copyCBuffer(output.data, output.size)
       finally:
         avifRWDataFree(addr output)
@@ -147,8 +148,13 @@ proc decodeAvif*(data: openArray[uint8]): RawImage =
     if imagePtr == nil:
       raise newException(CodecError, "could not allocate AVIF image")
     try:
-      avifDecoderReadMemory(decoder, imagePtr, dataPtr(data), data.len.csize_t)
-        .raiseAvif("AVIF decode")
+      # Reads the head only, so that the size is known before anything is decoded.
+      avifDecoderSetIOMemory(decoder, dataPtr(data), data.len.csize_t).raiseAvif("AVIF decode")
+      avifDecoderParse(decoder).raiseAvif("AVIF decode")
+      var width, height: uint32
+      pixerver2AvifParsedSize(decoder, addr width, addr height)
+      checkDecodeDimensions(width.int, height.int, "AVIF")
+      avifDecoderRead(decoder, imagePtr).raiseAvif("AVIF decode")
 
       var rgb: avifRGBImage
       avifRGBImageSetDefaults(addr rgb, imagePtr)

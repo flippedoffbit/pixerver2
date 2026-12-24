@@ -176,11 +176,12 @@ proc encodeJpeg*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
 
     var outData: ptr uint8
     var outSize: csize_t
-    handle.tjCheck(tj3Compress8(handle, dataPtr(input.data), input.width.cint,
-                                input.stride.cint, input.height.cint, TJPF_RGBA,
-                                addr outData, addr outSize),
-                   "JPEG encode")
     try:
+      # TurboJPEG leaves its buffer in outData also when it fails.
+      handle.tjCheck(tj3Compress8(handle, dataPtr(input.data), input.width.cint,
+                                  input.stride.cint, input.height.cint, TJPF_RGBA,
+                                  addr outData, addr outSize),
+                     "JPEG encode")
       result = copyCBuffer(outData, outSize)
     finally:
       tj3Free(outData)

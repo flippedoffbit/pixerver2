@@ -192,6 +192,17 @@ proc bodyFraming(req: Request): BodyFraming =
       bad("invalid Content-Length")
     result.length = parseInt(text)
 
+proc framingOf(req: Request; framing: var BodyFraming): string =
+  ## What is wrong with how the body is announced, or "".
+  try: framing = bodyFraming(req)
+  except BadRequestError as e: result = e.msg
+
+# Nim 2.2 never frees an exception that a try/except catches when that
+# statement contains an `await`, in the body or in a handler. So the async
+# procs here wait with `yield` and look at the future where a failure is
+# expected, and catch only in code that does not wait.
+# tests/test_asyncleak.nim checks both.
+
 proc fill(s: Server; c: Connection; body: ref string; count: int) {.async.} =
   ## Appends exactly `count` bytes, growing only as data arrives.
   var left = count
@@ -254,11 +265,15 @@ proc serveOne(s: Server; c: Connection): Future[bool] {.async.} =
   var problem = ""
   var framing: BodyFraming
   c.expect(s.headerTimeoutMs)
-  try:
-    req = await c.readHead()
-    framing = bodyFraming(req)
-  except BadRequestError as e:
-    problem = e.msg
+  let head = c.readHead()
+  yield head
+  if head.failed:
+    if not (head.error of BadRequestError):
+      raise head.error # disconnected, reset or timed out
+    problem = head.error.msg
+  else:
+    req = head.read()
+    problem = framingOf(req, framing)
   if problem.len > 0:
     await req.refuse(Http400, problem)
     await c.linger()
@@ -271,22 +286,33 @@ proc serveOne(s: Server; c: Connection): Future[bool] {.async.} =
     reader = proc(ctx: Context): Future[bool] {.async, gcsafe.} =
       var code = Http400
       var msg = ""
-      try:
-        if framing.length <= s.maxBodySize or s.maxBodySize <= 0:
-          if "100-continue" in ctx.header("expect").toLowerAscii():
-            await c.sock.send("HTTP/1.1 100 Continue\r\n\r\n")
-        let body = await s.readBody(c, framing)
-        ctx.req.body = move body[]
-        unread = false
-      except BadRequestError as e:
-        msg = e.msg
-      except BodyTooLargeError as e:
-        code = Http413
-        msg = e.msg
-      except DisconnectedError, OSError: # gone, reset or timed out
-        broken = true
-        ctx.responded = true
-        return false
+      var failure: ref Exception = nil
+      if framing.length <= s.maxBodySize or s.maxBodySize <= 0:
+        if "100-continue" in ctx.header("expect").toLowerAscii():
+          let sent = c.sock.send("HTTP/1.1 100 Continue\r\n\r\n")
+          yield sent
+          failure = sent.error
+      if failure == nil:
+        let got = s.readBody(c, framing)
+        yield got
+        if got.failed:
+          failure = got.error
+        else:
+          let body = got.read()
+          ctx.req.body = move body[]
+          unread = false
+      if failure != nil:
+        if failure of BadRequestError:
+          msg = failure.msg
+        elif failure of BodyTooLargeError:
+          code = Http413
+          msg = failure.msg
+        elif failure of DisconnectedError or failure of OSError: # gone, reset or timed out
+          broken = true
+          ctx.responded = true
+          return false
+        else:
+          raise failure
       c.limited = false
       if msg.len > 0:
         ctx.responded = true
@@ -424,31 +450,35 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
     let limit = if s.maxBodySize > 0: s.maxBodySize else: high(int)
     var tooLarge = framing.length > limit
     if not tooLarge:
-      try:
-        let body = new(string)
-        body[] = newStringOfCap(framing.length)
-        while true:
-          c.expect(s.bodyTimeoutMs)
-          let rec = await c.readRecord()
-          if rec.id != id:
-            continue
-          if rec.kind == fcgiAbortRequest:
-            raise newException(DisconnectedError, "aborted")
-          if rec.kind != fcgiStdin:
-            continue
-          if rec.content.len == 0:
-            bodyEnded = true
-            break
-          if rec.content.len > limit - body[].len:
-            tooLarge = true
-            break
-          body[].add rec.content
-        if not tooLarge:
-          ctx.req.body = move body[]
-      except CatchableError: # gone, aborted, timed out or not FastCGI any more
-        broken = true
+      let body = new(string)
+      body[] = newStringOfCap(framing.length)
+      while true:
+        c.expect(s.bodyTimeoutMs)
+        let next = c.readRecord()
+        yield next
+        if next.failed: # gone, timed out or not FastCGI any more
+          broken = true
+          break
+        let rec = next.read()
+        if rec.id != id:
+          continue
+        if rec.kind == fcgiAbortRequest:
+          broken = true
+          break
+        if rec.kind != fcgiStdin:
+          continue
+        if rec.content.len == 0:
+          bodyEnded = true
+          break
+        if rec.content.len > limit - body[].len:
+          tooLarge = true
+          break
+        body[].add rec.content
+      if broken:
         ctx.responded = true
         return false
+      if not tooLarge:
+        ctx.req.body = move body[]
     c.limited = false
     if tooLarge:
       ctx.responded = true
@@ -476,13 +506,11 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
   return keep
 
 proc serveConnection(s: Server; c: Connection) {.async.} =
-  try:
-    while not c.closed and not s.closed:
-      let again = if s.fastcgi: await s.serveFastcgiOne(c) else: await s.serveOne(c)
-      if not again:
-        break
-  except CatchableError:
-    discard # disconnected, timed out or reset
+  while not c.closed and not s.closed:
+    let one = if s.fastcgi: s.serveFastcgiOne(c) else: s.serveOne(c)
+    yield one
+    if one.failed or not one.read(): # failed: disconnected, timed out or reset
+      break
   s.drop(c)
 
 when defined(posix):
@@ -570,16 +598,18 @@ proc start*(s: Server) {.async.} =
     if s.connections.len >= s.maxConnections:
       await sleepAsync(10)
       continue
-    var sock: AsyncSocket
-    try:
-      sock = await s.listener.accept()
-    except OSError as e:
+    let accepted = s.listener.accept()
+    yield accepted
+    if accepted.failed:
+      if not (accepted.error of OSError):
+        raise accepted.error
       if s.closed:
         break
       # Out of file descriptors, or the client left already: keep serving.
-      echo "pixerver2: accept failed: ", e.msg
+      echo "pixerver2: accept failed: ", accepted.error.msg
       await sleepAsync(100)
       continue
+    let sock = accepted.read()
     if s.allowedPeers.len > 0 and not s.localSocket:
       var peer = ""
       try: peer = sock.getPeerAddr()[0]

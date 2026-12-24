@@ -124,7 +124,9 @@ proc decode*(codec: ImageCodec; data: openArray[uint8]): RawImage =
   let decoder = Registry[int(codec)].decode
   if decoder == nil:
     raise newException(UnsupportedCodecError, codecName(codec) & " input is not supported")
-  decoder(data)
+  result = decoder(data)
+  # A decoder checks this itself, before it allocates. This is for one that forgot.
+  checkDecodeDimensions(result.width, result.height, codecName(codec))
 
 proc toRgba8*(image: RawImage): RawImage =
   ## Narrows rgba16 to rgba8 for encoders that only take 8-bit input.

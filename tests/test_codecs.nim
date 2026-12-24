@@ -6,6 +6,7 @@ import std/[options, os, strutils, unittest]
 
 import pixerver2/rawimage
 import pixerver2/imagecodecs
+import pixerver2/imagecodecs/common
 import pixerver2/imagecodecs/extensions
 import pixerver2/pipeline
 import pixerver2/spec
@@ -59,6 +60,18 @@ iterator damaged(data: seq[uint8]): seq[uint8] =
 suite "every format":
   for codec in allCodecs():
     let name = codecName(codec)
+
+    if canEncode(codec) and canDecode(codec):
+      test name & ": a picture over the pixel limit is refused":
+        let data = encode(codec, testImage(64, 48), nil)
+        let before = decodePixelLimit
+        decodePixelLimit = 1000
+        try:
+          expect CodecError:
+            discard decode(codec, data)
+        finally:
+          decodePixelLimit = before
+        check decode(codec, data).width == 64
 
     if canEncode(codec):
       test name & ": written files are recognized and read back":

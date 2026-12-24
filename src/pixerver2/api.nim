@@ -131,6 +131,12 @@ proc bearerToken(ctx: Context): string =
 proc fail(ctx: Context; code: HttpCode; msg: string) {.async.} =
   await ctx.json(%*{"error": msg}, code)
 
+template note(problem: var string; e: ref Exception) =
+  ## Keeps what was caught for the answer that follows the try statement. The
+  ## answer cannot be sent from inside it: Nim 2.2 never frees an exception
+  ## caught by a try/except that contains an `await` (see server.nim).
+  problem = if e.msg.len > 0: e.msg else: $e.name
+
 proc bodyObject(ctx: Context): JsonNode =
   try:
     result = parseJson(ctx.req.body)
@@ -164,10 +170,11 @@ proc mountApi*(s: Server; app: App) =
       await ctx.next()
       return
     var token: UploadToken
-    try:
-      token = parseUploadToken(bearer)
-    except TokenError as e:
-      await ctx.fail(Http401, e.msg)
+    var problem = ""
+    try: token = parseUploadToken(bearer)
+    except TokenError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http401, problem)
       return
     let name = ctx.header(TenantHeader).strip()
     if name.len == 0:
@@ -223,10 +230,11 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http403, "an upload needs an upload token, signed with one of the tenant's secrets")
       return
     let token = ctx.get("uploadToken", UploadToken)
-    try:
-      token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
-    except TokenError as e:
-      await ctx.fail(Http401, e.msg)
+    var problem = ""
+    try: token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
+    except TokenError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http401, problem)
       return
     if tenant.suspended:
       await ctx.fail(Http403, "uploads of this tenant are suspended")
@@ -281,6 +289,7 @@ proc mountApi*(s: Server; app: App) =
       let jobId = newJobId()
       var plan: JobPlan
       var callback: CallbackPlan
+      var problem = ""
       try:
         (plan, callback) = buildPlan(tenant, token.contract, jobId, app.dataDir, hint,
                                      allowHttpsCallbacks = defined(ssl),
@@ -288,19 +297,24 @@ proc mountApi*(s: Server; app: App) =
                                      keepOriginals = app.keepOriginals, keyPrefix = token.id)
         validateBackends(plan)
       except SpecError, StorageError, NetPolicyError:
-        await ctx.fail(Http400, getCurrentExceptionMsg())
+        problem.note getCurrentException()
+      if problem.len > 0:
+        await ctx.fail(Http400, problem)
         return
-      try:
-        discard await app.jobs.submit(plan, callback, move upload.data, $token.contract,
-                                      token.id, token.expiresAt, token.reference)
-        accepted = true
-      except QueueFullError as e:
-        await ctx.fail(Http503, e.msg)
+      let queued = app.jobs.submit(plan, callback, move upload.data, $token.contract,
+                                   token.id, token.expiresAt, token.reference)
+      yield queued
+      if queued.failed:
+        let e = queued.error
+        if e of QueueFullError:
+          await ctx.fail(Http503, e.msg)
+        elif e of StateDbError:
+          echo "pixerver2: could not queue a job: ", e.msg
+          await ctx.fail(Http503, "the job could not be saved; retry later")
+        else:
+          raise e
         return
-      except StateDbError as e:
-        echo "pixerver2: could not queue a job: ", e.msg
-        await ctx.fail(Http503, "the job could not be saved; retry later")
-        return
+      accepted = true
       await ctx.json(%*{"jobId": jobId, "uploadId": token.id, "status": "queued",
                         "statusUrl": "/v1/jobs/" & jobId}, Http202)
     finally:
@@ -420,14 +434,17 @@ proc mountApi*(s: Server; app: App) =
   jobs.delete("/:id") do (ctx: Context) {.async.}:
     let rec = await ctx.ownJob()
     if rec == nil: return
-    try:
-      if not app.jobs.remove(rec):
-        await ctx.fail(Http409, if rec.finished: "the callback is still being sent"
-                                else: "the job is not finished; cancel it first")
-        return
-    except StateDbError as e:
-      echo "pixerver2: could not delete job ", rec.id, ": ", e.msg
+    var removed = false
+    var problem = ""
+    try: removed = app.jobs.remove(rec)
+    except StateDbError as e: problem.note e
+    if problem.len > 0:
+      echo "pixerver2: could not delete job ", rec.id, ": ", problem
       await ctx.fail(Http500, "the change could not be saved; retry it")
+      return
+    if not removed:
+      await ctx.fail(Http409, if rec.finished: "the callback is still being sent"
+                              else: "the job is not finished; cancel it first")
       return
     await ctx.send(Http204, "")
 
@@ -441,10 +458,11 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http403, "this describes an upload token; send one, with " & TenantHeader)
       return
     let token = ctx.get("uploadToken", UploadToken)
-    try:
-      token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
-    except TokenError as e:
-      await ctx.fail(Http401, e.msg)
+    var problem = ""
+    try: token.checkTimes(getTime().toUnix(), tenant.limits.maxTokenSeconds)
+    except TokenError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http401, problem)
       return
     if tenant.suspended:
       await ctx.fail(Http403, "uploads of this tenant are suspended")
@@ -460,7 +478,9 @@ proc mountApi*(s: Server; app: App) =
                                    allowPrivateNetworks = app.allowPrivateNetworks,
                                    keepOriginals = app.keepOriginals, keyPrefix = token.id).plan)
       except SpecError, StorageError, NetPolicyError:
-        await ctx.fail(Http400, getCurrentExceptionMsg())
+        problem.note getCurrentException()
+      if problem.len > 0:
+        await ctx.fail(Http400, problem)
         return
     var answer = %*{"tenant": tenant.id, "uploadId": token.id, "used": used,
                     "expiresAt": fromUnix(token.expiresAt).utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'"),
@@ -540,28 +560,35 @@ proc mountApi*(s: Server; app: App) =
           await ctx.fail(Http400, "allowedHosts must be an array of host patterns")
           return
         hosts.add h.getStr()
+    var problem = ""
+    var created, wasSuspended = false
+    var tenant: Tenant
+    var answer: JsonNode
     try:
       # Validate the allowlist before touching the store.
       Tenant(id: id).setAllowedHosts(hosts)
-      let created = app.tenants.addTenant(id)
-      let tenant = app.tenants.getTenant(id)
+      created = app.tenants.addTenant(id)
+      tenant = app.tenants.getTenant(id)
       tenant.setAllowedHosts(hosts)
-      let wasSuspended = tenant.suspended
+      wasSuspended = tenant.suspended
       if body.hasKey("suspended"):
         tenant.suspended = body["suspended"].getBool()
-      var answer = %*{"tenant": id, "created": created, "allowedHosts": hosts,
-                      "suspended": tenant.suspended}
+      answer = %*{"tenant": id, "created": created, "allowedHosts": hosts,
+                  "suspended": tenant.suspended}
       if created:
         let issued = app.tenants.issueToken(tenant)
         answer["token"] = %issued.token
         answer["tokenId"] = %issued.id
-      if not persisted(ctx, app.persistTenant(tenant)):
-        tenant.suspended = wasSuspended
-        if created: discard app.tenants.removeTenant(id)
-        return
-      await ctx.json(answer, if created: Http201 else: Http200)
     except TenantError as e:
-      await ctx.fail(Http400, e.msg)
+      problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http400, problem)
+      return
+    if not persisted(ctx, app.persistTenant(tenant)):
+      tenant.suspended = wasSuspended
+      if created: discard app.tenants.removeTenant(id)
+      return
+    await ctx.json(answer, if created: Http201 else: Http200)
 
   admin.post("/tenants/:tenant/tokens") do (ctx: Context) {.async.}:
     ## Another tenant token. The earlier one keeps working until it is revoked.
@@ -569,14 +596,17 @@ proc mountApi*(s: Server; app: App) =
     if tenant == nil:
       await ctx.fail(Http404, "tenant not found")
       return
-    try:
-      let issued = app.tenants.issueToken(tenant)
-      if not persisted(ctx, db.saveTenantToken(tenant.id, issued.id, tenant.tokenHashOf(issued.id))):
-        discard app.tenants.revokeToken(tenant, issued.id)
-        return
-      await ctx.json(%*{"tenant": tenant.id, "token": issued.token, "tokenId": issued.id}, Http201)
-    except TenantError as e:
-      await ctx.fail(Http409, e.msg)
+    var problem = ""
+    var issued: typeof(app.tenants.issueToken(tenant))
+    try: issued = app.tenants.issueToken(tenant)
+    except TenantError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http409, problem)
+      return
+    if not persisted(ctx, db.saveTenantToken(tenant.id, issued.id, tenant.tokenHashOf(issued.id))):
+      discard app.tenants.revokeToken(tenant, issued.id)
+      return
+    await ctx.json(%*{"tenant": tenant.id, "token": issued.token, "tokenId": issued.id}, Http201)
 
   admin.delete("/tenants/:tenant/tokens/:id") do (ctx: Context) {.async.}:
     let tenant = app.tenants.getTenant(ctx.params.getOrDefault("tenant"))
@@ -619,15 +649,17 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http400, "body must be {\"value\": ...}")
       return
     let value = body["value"]
-    try:
-      let name = ctx.params.getOrDefault("key")
-      let text = if value.kind == JString: value.getStr() else: $value
-      tenant.setKey(name, text)
-      if not persisted(ctx, db.saveKey(tenant.id, name, text)):
-        return
-      await ctx.send(Http204, "")
-    except TenantError as e:
-      await ctx.fail(Http400, e.msg)
+    let name = ctx.params.getOrDefault("key")
+    let text = if value.kind == JString: value.getStr() else: $value
+    var problem = ""
+    try: tenant.setKey(name, text)
+    except TenantError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http400, problem)
+      return
+    if not persisted(ctx, db.saveKey(tenant.id, name, text)):
+      return
+    await ctx.send(Http204, "")
 
   proc deleteKey(ctx: Context; tenant: Tenant) {.async.} =
     let name = ctx.params.getOrDefault("key")
@@ -679,6 +711,7 @@ proc mountApi*(s: Server; app: App) =
       return
     var plan: JobPlan
     var callback: CallbackPlan
+    var problem = ""
     try:
       (plan, callback) = buildPlan(tenant, spec, newJobId(), app.dataDir, "",
                                    allowHttpsCallbacks = defined(ssl),
@@ -686,7 +719,9 @@ proc mountApi*(s: Server; app: App) =
                                    keepOriginals = app.keepOriginals, keyPrefix = uploadId)
       validateBackends(plan)
     except SpecError, StorageError, NetPolicyError:
-      await ctx.json(%*{"ok": false, "error": getCurrentExceptionMsg()}, Http400)
+      problem.note getCurrentException()
+    if problem.len > 0:
+      await ctx.json(%*{"ok": false, "error": problem}, Http400)
       return
     var writes = newJArray()
     for output in plan.outputs:
@@ -724,10 +759,11 @@ proc mountApi*(s: Server; app: App) =
     let generated = not body.hasKey("secret")
     let secret = if generated: newSecret() else: body["secret"].getStr()
     let before = tenant.secretOf(id)
-    try:
-      tenant.setSecret(id, secret)
-    except TenantError as e:
-      await ctx.fail(Http400, e.msg)
+    var problem = ""
+    try: tenant.setSecret(id, secret)
+    except TenantError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http400, problem)
       return
     if not persisted(ctx, db.saveSecret(tenant.id, id, secret)):
       if before.len > 0: tenant.setSecret(id, before) else: discard tenant.deleteSecret(id)
@@ -751,10 +787,11 @@ proc mountApi*(s: Server; app: App) =
   own.put("/limits") do (ctx: Context) {.async.}:
     let tenant = ctx.get("tenant", Tenant)
     var limits: TenantLimits
-    try:
-      limits = parseLimits(ctx.bodyObject(), tenant.limits)
-    except TenantError as e:
-      await ctx.fail(Http400, e.msg)
+    var problem = ""
+    try: limits = parseLimits(ctx.bodyObject(), tenant.limits)
+    except TenantError as e: problem.note e
+    if problem.len > 0:
+      await ctx.fail(Http400, problem)
       return
     if not persisted(ctx, db.saveTenant(tenant.id, tenant.allowedHosts, $limits.toJson(),
                                         tenant.suspended)):

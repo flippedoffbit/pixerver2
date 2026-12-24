@@ -61,6 +61,9 @@ proc decodeWebp*(data: openArray[uint8]): RawImage =
   if data.len == 0:
     raise newException(ValueError, "WebP input is empty")
   var width, height: cint
+  if WebPGetInfo(dataPtr(data), data.len.csize_t, addr width, addr height) == 0:
+    raise newException(CodecError, "WebP decode failed")
+  checkDecodeDimensions(width.int, height.int, "WebP")
   let decoded = WebPDecodeRGBA(dataPtr(data), data.len.csize_t, addr width, addr height)
   if decoded == nil or width <= 0 or height <= 0:
     raise newException(CodecError, "WebP decode failed")

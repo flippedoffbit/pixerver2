@@ -84,10 +84,13 @@ proc main() {.async.} =
 
 
   s.router.post("/upload") do (ctx: Context) {.async.}:
-    try:
-      ctx.parseForm(maxMemory = 10 * 1024 * 1024) # 10 MB per-route limit
-    except FormSizeError as e:
-      await ctx.tooLarge("Upload too large: " & e.msg)
+    # Answer after the try statement, not inside it: Nim 2.2 never frees an
+    # exception caught by a try/except that contains an `await`.
+    var tooLarge = ""
+    try: ctx.parseForm(maxMemory = 10 * 1024 * 1024) # 10 MB per-route limit
+    except FormSizeError as e: tooLarge = e.msg
+    if tooLarge.len > 0:
+      await ctx.tooLarge("Upload too large: " & tooLarge)
       return
 
     if not ctx.hasFile("file"):
@@ -105,10 +108,11 @@ proc main() {.async.} =
 
   # Multiple files in one request
   s.router.post("/upload/multi") do (ctx: Context) {.async.}:
-    try:
-      ctx.parseForm(maxMemory = 50 * 1024 * 1024) # 50 MB for batch
-    except FormSizeError as e:
-      await ctx.tooLarge(e.msg)
+    var tooLarge = ""
+    try: ctx.parseForm(maxMemory = 50 * 1024 * 1024) # 50 MB for batch
+    except FormSizeError as e: tooLarge = e.msg
+    if tooLarge.len > 0:
+      await ctx.tooLarge(tooLarge)
       return
 
     var arr = newJArray()
@@ -120,10 +124,11 @@ proc main() {.async.} =
   # ---- URL-encoded form ---------------------------------------------------
 
   s.router.post("/form") do (ctx: Context) {.async.}:
-    try:
-      ctx.parseForm(maxMemory = 1 * 1024 * 1024) # 1 MB for plain forms
-    except FormSizeError as e:
-      await ctx.tooLarge(e.msg)
+    var tooLarge = ""
+    try: ctx.parseForm(maxMemory = 1 * 1024 * 1024) # 1 MB for plain forms
+    except FormSizeError as e: tooLarge = e.msg
+    if tooLarge.len > 0:
+      await ctx.tooLarge(tooLarge)
       return
     await ctx.json(%*{
       "name": ctx.field("name"),

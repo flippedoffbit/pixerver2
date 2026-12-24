@@ -191,6 +191,7 @@ proc decodeJxl*(data: openArray[uint8]): RawImage =
             rgba16
           else:
             rgba8
+        checkDecodeDimensions(info.xsize.int, info.ysize.int, "JPEG XL")
         result = initRawImage(info.xsize.int, info.ysize.int, format)
         result.alphaMode =
           if info.alpha_bits == 0:

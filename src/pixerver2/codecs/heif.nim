@@ -19,6 +19,7 @@
 
 import std/os
 import pixerver2/rawimage
+from pixerver2/imagecodecs/common import checkDecodeDimensions
 
 const
   PixerverRoot = currentSourcePath().parentDir().parentDir().parentDir().parentDir()
@@ -228,6 +229,7 @@ proc decodePrimaryImage(ctx: ptr heif_context; format: PixelFormat): RawImage =
     let height = heif_image_handle_get_height(handle)
     if width <= 0 or height <= 0:
       raise newException(IOError, "HEIF primary image has invalid dimensions")
+    checkDecodeDimensions(width.int, height.int, "HEIC") # before anything is decoded
 
     var decoded: ptr heif_image
     heif_decode_image(

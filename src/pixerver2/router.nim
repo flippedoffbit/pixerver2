@@ -200,10 +200,12 @@ proc dispatch*(r: Router, req: Request; reader: BodyReader = nil;
     ctx.finalHandler = route.handler
 
     # An unhandled error in one handler must not take down the server loop.
-    try:
-      await ctx.next()
-    except CatchableError as e:
-      echo "handler error on ", req.reqMethod, " ", req.url.path, ": ", e.msg
+    # Waited for with `yield`: a try/except around an `await` never frees what
+    # it catches (see server.nim).
+    let done = ctx.next()
+    yield done
+    if done.failed:
+      echo "handler error on ", req.reqMethod, " ", req.url.path, ": ", done.error.msg
       if not ctx.responded:
         await ctx.internalError()
     return

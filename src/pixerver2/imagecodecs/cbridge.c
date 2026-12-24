@@ -158,6 +158,12 @@ size_t pixerver2_avif_icc(avifImage* image, uint8_t** out) {
   return copy_out(image->icc.data, image->icc.size, out);
 }
 
+/* Size of the picture, known after avifDecoderParse. */
+void pixerver2_avif_parsed_size(avifDecoder* decoder, uint32_t* width, uint32_t* height) {
+  *width = decoder->image ? decoder->image->width : 0;
+  *height = decoder->image ? decoder->image->height : 0;
+}
+
 /* EXIF orientation equivalent to the image's irot and imir properties. */
 int pixerver2_avif_orientation(avifImage* image) {
   const int angle = (image->transformFlags & AVIF_TRANSFORM_IROT) ? (image->irot.angle & 3) : 0;
