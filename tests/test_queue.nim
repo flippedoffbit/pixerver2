@@ -47,8 +47,9 @@ proc start(db: StateDb; withKeys = true): App =
 proc save(db: StateDb; callback = false; data = upload; store = false): string =
   ## A job as `submit` saves it, before a worker had it.
   result = newJobId()
+  saveUpload(db.uploadPath(result), data)
   db.enqueue(result, "acme", $(%*{"jobId": result, "status": "queued",
-    "createdAt": "2026-01-02T03:04:05.678Z"}), $request(callback, store), "image/png", data)
+    "createdAt": "2026-01-02T03:04:05.678Z"}), $request(callback, store), "image/png", data.len)
 
 proc settled(app: App; id: string): JsonNode =
   for _ in 0 ..< 500:
@@ -75,7 +76,7 @@ suite "job queue":
     let tenant = app.tenants.getTenant("acme")
     let (plan, callback) = buildPlan(tenant, request(true), id, app.dataDir, "image/png",
                                      allowPrivateNetworks = true)
-    discard app.jobs.submit(plan, callback, upload, $request(true))
+    discard waitFor app.jobs.submit(plan, callback, upload, $request(true))
     check db.queuedJobs()[id].bytes == upload.len
     check readFile(db.uploadPath(id)) == upload
     check getFilePermissions(db.uploadDir) == {fpUserRead, fpUserWrite, fpUserExec}
@@ -160,7 +161,7 @@ suite "job queue":
       var spec = request()
       change(spec)
       let (plan, callback) = buildPlan(tenant, spec, id, app.dataDir, "")
-      discard app.jobs.submit(plan, callback, upload, $spec)
+      discard waitFor app.jobs.submit(plan, callback, upload, $spec)
       (id, app.settled(id))
 
     let (id, done) = run(proc(spec: JsonNode) = discard)
@@ -309,7 +310,7 @@ suite "job queue":
     let id = newJobId()
     let (plan, callback) = buildPlan(app.tenants.getTenant("acme"), request(), id, app.dataDir, "")
     expect StateDbError:
-      discard app.jobs.submit(plan, callback, upload, $request())
+      discard waitFor app.jobs.submit(plan, callback, upload, $request())
     check app.jobs.find("acme", id) == nil
     check app.jobs.pendingJobs == before
     check db.queuedJobs().len == 0

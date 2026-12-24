@@ -294,31 +294,35 @@ proc syncToDisk(path: string) =
     discard posix.close(fd)
     if failed: raiseOSError(error, path)
 
-proc saveUpload(d: StateDb; jobId, data: string) =
+proc saveUpload*(path, data: string) =
+  ## Returns when the upload is on the disk, which takes a while for a big one:
+  ## not for the server thread. Uses no database connection.
+  let dir = parentDir(path)
   try:
-    if not dirExists(d.uploadDir):
-      createDir(d.uploadDir)
-      setFilePermissions(d.uploadDir, {fpUserRead, fpUserWrite, fpUserExec})
-    writeFile(d.uploadPath(jobId), data)
-    syncToDisk(d.uploadPath(jobId))
-    syncToDisk(d.uploadDir) # the file's name
+    if not dirExists(dir):
+      createDir(dir)
+      setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+    writeFile(path, data)
+    syncToDisk(path)
+    syncToDisk(dir) # the file's name
   except OSError, IOError:
+    discard tryRemoveFile(path)
     raise newException(StateDbError, "could not save the upload: " & getCurrentExceptionMsg())
 
 proc deleteUpload*(d: StateDb; jobId: string) =
   discard tryRemoveFile(d.uploadPath(jobId))
 
-proc enqueue*(d: StateDb; id, tenantId, record, request, hint, data: string) =
-  ## Saves everything a job needs and returns when it is on the disk: the client
-  ## is then told that we have it. Raises `StateDbError`, leaving nothing.
+proc enqueue*(d: StateDb; id, tenantId, record, request, hint: string; bytes: int) =
+  ## Adds a job whose upload was saved with `saveUpload`, and returns when that is
+  ## on the disk: the client is then told that we have it. Raises
+  ## `StateDbError`, leaving nothing, not even the upload.
   try:
     d.exec("PRAGMA synchronous = FULL")
     defer: d.exec("PRAGMA synchronous = NORMAL")
-    d.saveUpload(id, data)
     d.transaction:
       d.saveJob(id, tenantId, 0, record)
       d.run("INSERT INTO queue(job_id, request, hint, bytes) VALUES (?1, ?2, ?3, ?4)",
-            v(id), v(request), v(hint), v(data.len.int64))
+            v(id), v(request), v(hint), v(bytes.int64))
   except StateDbError:
     d.deleteUpload(id)
     raise

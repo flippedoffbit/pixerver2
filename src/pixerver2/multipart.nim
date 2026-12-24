@@ -60,7 +60,9 @@ proc parseMultipart*(body, contentType: string): (Table[string, seq[string]], Ta
 
     let headerStr = body[start ..< sepIdx]
     let bodyStart = sepIdx + sepLen
-    let partBody = if stop > bodyStart: body[bodyStart ..< stop] else: ""
+    var partBody = newString(max(0, stop - bodyStart))
+    if partBody.len > 0: # much faster than a slice, which copies byte by byte
+      copyMem(addr partBody[0], unsafeAddr body[bodyStart], partBody.len)
 
     var partCT       = "application/octet-stream"
     var partName     = ""

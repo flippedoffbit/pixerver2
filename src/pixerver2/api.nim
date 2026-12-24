@@ -108,15 +108,16 @@ proc mountApi*(s: Server; app: App) =
 
   v1.post("/jobs") do (ctx: Context) {.async.}:
     let tenant = ctx.get("tenant", Tenant)
-    try:
-      ctx.parseMultipartForm(maxMemory = app.maxUploadBytes + 1024 * 1024)
-    except FormSizeError as e:
-      await ctx.fail(Http413, e.msg)
+    if ctx.req.body.len > app.maxUploadBytes + 1024 * 1024:
+      await ctx.fail(Http413, "the request is larger than allowed")
       return
+    let form = await app.jobs.parseUpload(move ctx.req.body, ctx.contentType())
+    ctx.formData.fields = move form.fields
+    ctx.formData.files = move form.files
     if not ctx.hasFile("file"):
       await ctx.fail(Http400, "multipart field 'file' with the image is required")
       return
-    let upload = ctx.file("file")
+    var upload = move ctx.formData.files["file"][0]
     if upload.data.len == 0:
       await ctx.fail(Http400, "uploaded file is empty")
       return
@@ -154,7 +155,7 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http400, getCurrentExceptionMsg())
       return
     try:
-      discard app.jobs.submit(plan, callback, upload.data, specText)
+      discard await app.jobs.submit(plan, callback, move upload.data, specText)
     except QueueFullError as e:
       await ctx.fail(Http503, e.msg)
       return

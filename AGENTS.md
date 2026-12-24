@@ -40,6 +40,11 @@ Read next, depending on the task:
 The first library build takes minutes; let it finish. Use `./build.sh test`
 rather than `nim c -r`, which can miss a newly added format.
 
+When `git config pixerver.devhost` names a machine, build and test there with
+`scripts/dev.sh test [SUITE]`. It copies the working tree over SSH and runs in a
+container without network access and with limits, because that machine is shared:
+don't run builds or tests on it any other way. macOS-only work still runs locally.
+
 ## Task: add a format
 
 1. `./build.sh new NAME`. Do not start from an empty file.
@@ -74,6 +79,9 @@ rather than `nim c -r`, which can miss a newly added format.
   dependency on a system library: the container image is empty.
 - `build.sh` and the recipes are POSIX sh. They run in dash, in BusyBox and in
   the macOS shell.
+- The server thread only reads requests, answers and keeps the job table. Anything
+  that takes time with size (converting, splitting forms, writing uploads, sending
+  files or callbacks) runs on the worker, upload or callback threads in `jobs.nim`.
 - Settings of a backend or format use the names, structure and values of its own
   official documentation: `storageClass` for S3, `accessTier` for Azure. Don't invent
   common names across them or translate between them: an infrastructure expert

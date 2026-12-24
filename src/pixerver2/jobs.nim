@@ -24,11 +24,13 @@ import std/[asyncdispatch, atomics, json, os, strutils, tables, times]
 import pixerver2/curl
 import pixerver2/httpout
 import pixerver2/ids
+import pixerver2/multipart
 import pixerver2/netpolicy
 import pixerver2/pipeline
 import pixerver2/spec
 import pixerver2/statedb
 import pixerver2/storage
+import pixerver2/types
 
 type
   QueueFullError* = object of CatchableError
@@ -77,7 +79,22 @@ type
     timeoutMs: int
     allowPrivate: bool
 
+  FormParts* = object
+    fields*: Table[string, seq[string]]
+    files*: Table[string, seq[UploadedFile]]
+
+  UploadItem = object
+    id: string ## empty: shutdown sentinel
+    path: string ## where to save `data`; empty: split `data` as a form instead
+    contentType: string
+    data: string
+
+  ParsedForm = object
+    id: string
+    parts: FormParts
+
   WorkEventKind = enum
+    eventSaved
     eventStarted
     eventFinished
     eventCallbackAttempt
@@ -100,6 +117,9 @@ type
     jobs: Table[string, JobRecord]
     workers: seq[Thread[void]]
     callbackThreads: seq[Thread[void]]
+    uploadThreads: seq[Thread[void]]
+    parsing: Table[string, Future[ref FormParts]]
+    saving: Table[string, Future[string]] ## uploads being saved; completed with the error
     pending: int
     running: bool
     retention*: Duration
@@ -112,14 +132,36 @@ type
     waiting: Table[string, Time] ## jobs between attempts
     db*: StateDb ## when set, job records are saved for polling across restarts
 
-const CallbackThreads = 4
+const
+  CallbackThreads = 4
+  UploadThreads = 2
 
 var
   workQueue: Channel[WorkItem]
   callbackQueue: Channel[CallbackItem]
+  uploadQueue: Channel[UploadItem]
+  parsedForms: Channel[ParsedForm]
   workEvents: Channel[WorkEvent]
   stopping: Atomic[bool]
   managerActive = false
+
+proc uploadLoop() {.thread.} =
+  ## Splits upload forms and writes uploads to the disk, so that a big one or a
+  ## slow disk does not hold up the server thread.
+  while true:
+    let item = uploadQueue.recv()
+    if item.id.len == 0:
+      break
+    if item.path.len == 0:
+      var form = ParsedForm(id: item.id)
+      try: (form.parts.fields, form.parts.files) = parseMultipart(item.data, item.contentType)
+      except CatchableError: discard # an empty form is refused with a reason
+      parsedForms.send(move form)
+      continue
+    var event = WorkEvent(kind: eventSaved, jobId: item.id)
+    try: saveUpload(item.path, item.data)
+    except CatchableError as e: event.error = e.msg
+    workEvents.send(event)
 
 proc workerLoop() {.thread.} =
   while true:
@@ -512,10 +554,16 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
 # Manager
 
 proc handle(m: JobManager; event: WorkEvent) =
+  if event.kind == eventSaved:
+    var saved: Future[string]
+    if m.saving.pop(event.jobId, saved):
+      saved.complete(event.error)
+    return
   let rec = m.jobs.getOrDefault(event.jobId)
   if rec == nil:
     return
   case event.kind
+  of eventSaved: discard # above
   of eventStarted:
     rec.status = statusRunning
     rec.startedAt = getTime()
@@ -560,6 +608,15 @@ proc pump(m: JobManager) {.async.} =
       if not ok:
         break
       m.handle(event)
+    while true:
+      var (ok, form) = parsedForms.tryRecv()
+      if not ok:
+        break
+      var waiting: Future[ref FormParts]
+      if m.parsing.pop(form.id, waiting):
+        let parts = new FormParts
+        parts[] = move form.parts
+        waiting.complete(parts)
     inc ticks
     if ticks mod 100 == 0: # about once a second
       m.retryDue()
@@ -581,9 +638,13 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   zeroMem(addr workQueue, sizeof(workQueue))
   zeroMem(addr callbackQueue, sizeof(callbackQueue))
   zeroMem(addr workEvents, sizeof(workEvents))
+  zeroMem(addr uploadQueue, sizeof(uploadQueue))
+  zeroMem(addr parsedForms, sizeof(parsedForms))
   workQueue.open()
   callbackQueue.open()
   workEvents.open()
+  uploadQueue.open()
+  parsedForms.open()
   result = JobManager(jobs: initTable[string, JobRecord](), retention: retention,
                       maxPending: maxPending, running: true,
                       callbackDelaysMs: @[1_000, 5_000, 30_000],
@@ -596,37 +657,66 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   result.callbackThreads.setLen(CallbackThreads)
   for i in 0 ..< CallbackThreads:
     createThread(result.callbackThreads[i], callbackLoop)
+  result.uploadThreads.setLen(UploadThreads)
+  for i in 0 ..< UploadThreads:
+    createThread(result.uploadThreads[i], uploadLoop)
   asyncCheck result.pump()
 
-proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
-             data: string; request = ""): JobRecord =
-  ## Queues a job. Raises `QueueFullError` when too many jobs are waiting.
-  ## With a state database and the client's `request`, the job is saved first
-  ## and survives a restart; raises `StateDbError` when that fails.
+proc parseUpload*(m: JobManager; body: sink string; contentType: string): Future[ref FormParts] =
+  ## Splits a multipart form without holding up the server thread.
+  let id = randomToken(8)
+  result = newFuture[ref FormParts]("parseUpload")
+  m.parsing[id] = result
+  uploadQueue.send(UploadItem(id: id, contentType: contentType, data: body))
+
+proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
+                  upload: ref string; request: string): Future[JobRecord] {.async.} =
   m.prune()
   if m.pending >= m.maxPending:
     raise newException(QueueFullError, "too many jobs are queued; retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      createdAt: getTime(), callback: callback)
   if m.db != nil and request.len > 0:
-    m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, data)
+    let bytes = upload[].len
+    inc m.pending # counts while it is being saved
+    try:
+      let saved = newFuture[string]("saveUpload")
+      m.saving[result.id] = saved
+      uploadQueue.send(UploadItem(id: result.id, path: m.db.uploadPath(result.id),
+                                  data: move upload[]))
+      let problem = await saved
+      if problem.len > 0:
+        raise newException(StateDbError, problem)
+      m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, bytes)
+    except StateDbError:
+      dec m.pending
+      raise
     result.queued = true
     result.maxRetries = m.retryDelays.len
     m.jobs[result.id] = result
-    inc m.pending
     workQueue.send(WorkItem(plan: plan, path: m.db.uploadPath(result.id),
                             mayRetry: m.rebuild != nil and m.retryDelays.len > 0))
     return
   # One copy into shared memory; the channel then only carries the pointer
   # (sending the string itself would copy it twice more).
   var buffer: pointer = nil
-  if data.len > 0:
-    buffer = allocShared(data.len)
-    copyMem(buffer, unsafeAddr data[0], data.len)
+  let len = upload[].len
+  if len > 0:
+    buffer = allocShared(len)
+    copyMem(buffer, addr upload[][0], len)
   m.jobs[result.id] = result
   m.persist(result)
   inc m.pending
-  workQueue.send(WorkItem(plan: plan, data: buffer, len: data.len))
+  workQueue.send(WorkItem(plan: plan, data: buffer, len: len))
+
+proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
+             data: sink string; request = ""): Future[JobRecord] =
+  ## Queues a job. Fails with `QueueFullError` when too many jobs are waiting.
+  ## With a state database and the client's `request`, the job is saved first
+  ## and survives a restart; fails with `StateDbError` when that is impossible.
+  let upload = new string
+  upload[] = data
+  m.submitUpload(plan, callback, upload, request)
 
 proc pendingJobs*(m: JobManager): int = m.pending
 proc waitingJobs*(m: JobManager): int = m.waiting.len
@@ -648,7 +738,12 @@ proc shutdown*(m: JobManager) =
   for _ in 0 ..< m.callbackThreads.len:
     callbackQueue.send(CallbackItem())
   joinThreads(m.callbackThreads)
+  for _ in 0 ..< m.uploadThreads.len:
+    uploadQueue.send(UploadItem())
+  joinThreads(m.uploadThreads)
   workQueue.close()
   callbackQueue.close()
+  uploadQueue.close()
+  parsedForms.close()
   workEvents.close()
   managerActive = false

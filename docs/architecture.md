@@ -8,7 +8,8 @@
 3. **`spec`** turns the request into a plan and rejects mistakes with 400:
    unknown formats, backends, resolutions and keys.
 4. **`jobs`** saves the request in the database and the upload beside it, queues
-   the plan for a worker thread and answers 202.
+   the plan for a worker thread and answers 202. Splitting the form and writing the
+   upload happen on two upload threads, so a big upload holds up nobody else.
 5. **`pipeline`** decodes once, turns the image upright, and for every output
    crops and rotates, resizes, draws watermarks and encodes.
 6. **`storage`** hands each file to its backends. A failed write affects only
@@ -99,6 +100,9 @@ through the [admin API](configuration.md#tenants-and-keys).
   - SIGKILL with eight unfinished jobs, which all finish after a restart;
   - the private-network refusal when `PIXERVER_ALLOW_PRIVATE_NETWORKS` is off;
   - `pixerver2 convert`.
+
+`scripts/dev.sh test` runs the suites on a Linux machine over SSH, from your own
+working tree. `scripts/dev.sh help` explains the setup.
 
 `scripts/image-test.sh IMAGE` tests a built container image on any Linux host
 with Docker: a locked-down run, conversions, outbound HTTPS, the
