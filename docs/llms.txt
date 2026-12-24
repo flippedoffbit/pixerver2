@@ -9,7 +9,10 @@
 - Writes: JPEG, PNG, WebP, AVIF, JPEG XL, QOI. Not HEIC.
 - Changes images by: resize (inside, cover, fill), crop, rotate, flip, watermark. EXIF orientation is applied and ICC color profiles are kept (except in QOI).
 - Needs nothing else at run time: no database server, queue, ImageMagick or system libraries. State is one SQLite file, plus waiting uploads beside it.
-- Survives restarts: a job is saved before it is accepted. After a crash, queued and running jobs run again under the same id and undelivered callbacks are sent again, so callbacks can arrive twice.
+- Survives restarts: a 202 means that the upload and the request are on the disk (503 if that fails). After a crash, queued and running jobs run again under the same id and undelivered callbacks are sent again, so callbacks can arrive twice.
+- Retries: writes that failed are tried again up to 3 times, after 1, 5 and 30 minutes (`PIXERVER_JOB_RETRY_MIN`); the callback waits for the final result. Reports list every write in `passed` or `failed`, and `retry` has the count and the last and next time. Reports are kept for `PIXERVER_JOB_RETENTION_DAYS` (1).
+- Originals: every readable upload is kept: in the backend named in `keepOriginal`, or else in a private folder on the server. `"keepOriginal": false` turns it off for a request, `PIXERVER_KEEP_ORIGINALS=false` for the service.
+- Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; use the storage or a CDN for that.
 - Security: uploads need a tenant token, credentials are never part of a request, and outbound requests to private networks are refused by default.
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 

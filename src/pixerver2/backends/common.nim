@@ -62,6 +62,11 @@ proc str*(node: JsonNode; key, what: string; default = ""; required = false): st
   if required and result.len == 0:
     raise newException(StorageError, what & "." & key & " is required")
 
+proc oneOf*(value: string; allowed: openArray[string]; what: string) =
+  ## Checks an optional setting against the provider's own values.
+  if value.len > 0 and value notin allowed:
+    raise newException(StorageError, what & " must be one of " & allowed.join(", "))
+
 proc boolean*(node: JsonNode; key, what: string; default: bool): bool =
   if not node.hasKey(key):
     return default

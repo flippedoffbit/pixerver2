@@ -464,6 +464,55 @@ suite "service end to end":
     check code == 400
     check "bucket" in body["error"].getStr()
 
+  test "storage tiers use each provider's own names":
+    let azureKey = "azure-test-account-key-0123456789"
+    for (key, value) in [
+        ("cold-azure", %*{"account": "acmestore", "container": "images", "accessTier": "Archive",
+                          "endpoint": StoreBase & "/acmestore"}),
+        ("again-azure", %*{"account": "acmestore", "container": "archived", "accessTier": "Archive",
+                           "endpoint": StoreBase & "/acmestore"}),
+        ("cold-s3", %*{"bucket": "media", "endpoint": StoreBase, "storageClass": "DEEP_ARCHIVE"})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
+                 $(%*{"value": value}))[0] == 204
+    var spec = baseSpec()
+    spec.delete("keepOrginal")
+    spec["backends"] = %*{"azure": {"configKey": "cold-azure", "credentialsKey": "azure-secret"},
+                          "azure:again": {"configKey": "again-azure", "credentialsKey": "azure-secret"},
+                          "s3": {"configKey": "cold-s3", "credentialsKey": "s3-secret"}}
+    spec["conversionJobs"] = %*[{"type": "webp", "resolutions": ["small"],
+                                 "destinationBackends": ["azure", "azure:again", "s3"]}]
+    let before = storeLog.requests.len
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
+    check code == 202
+    let done = waitForJob(accepted["jobId"].getStr(), AcmeToken)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded" # also where it was archived already
+    for r in storeLog.requests[before .. ^1]:
+      if r.path.startsWith("/acmestore/"):
+        check r.headers["x-ms-access-tier"] == "Archive"
+        check r.headers["authorization"] == sharedKeyAuthorization("acmestore", azureKey, "PUT",
+          r.body.len, "image/webp",
+          @[("x-ms-blob-type", "BlockBlob"), ("x-ms-date", r.headers.joined("x-ms-date", ", ")),
+            ("x-ms-version", AzureApiVersion), ("x-ms-access-tier", "Archive")], r.path)
+      else:
+        check r.headers["x-amz-storage-class"] == "DEEP_ARCHIVE"
+        check "x-amz-storage-class" in r.headers.joined("authorization", ",")
+
+    for (backend, config, answer) in [
+        ("azure", %*{"account": "acmestore", "container": "images", "accessTier": "archive"},
+         "Hot, Cool, Cold, Archive"),
+        ("gcs", %*{"bucket": "media", "storageClass": "GLACIER"}, "NEARLINE"),
+        ("s3", %*{"bucket": "media", "storageClass": "GLACIAL"}, "DEEP_ARCHIVE")]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/wrong", AdminToken,
+                 $(%*{"value": config}))[0] == 204
+      var bad = baseSpec()
+      bad["backends"][backend] = %*{"configKey": "wrong",
+        "credentialsKey": (if backend == "azure": "azure-secret" else: "s3-secret")}
+      let (badCode, body) = submit(AcmeToken, gradientJpeg(8, 8), bad)
+      checkpoint($body)
+      check badCode == 400
+      check answer in body["error"].getStr()
+
   test "a tenant host allowlist restricts callbacks and endpoints":
     check call(HttpPut, "/admin/v1/tenants/gamma", AdminToken, $(%*{
       "token": "gamma-token-0123456789abcdefgh",

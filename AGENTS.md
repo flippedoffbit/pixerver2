@@ -13,6 +13,16 @@ Read next, depending on the task:
 - a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
 - how the parts fit together: `docs/architecture.md`
 - the build: `docs/building.md`
+- what a job request is meant to be: `basetoken.json`, the owner's own example.
+  It shows the intent: named storage, sizes and edits, settings and secrets only by
+  key name, the original kept in private storage, and a callback. Sizes and
+  destinations are chosen per output on purpose: every format and size can go to
+  the storage that suits it, such as the original to cold archive storage and
+  thumbnails straight to the CDN's bucket. Don't merge them into one shared list.
+  The service only writes: it never serves or reads back stored files, so don't
+  add downloads, resizing by URL or reprocessing of stored originals. New request
+  features should fit it. Its key names are placeholders. Don't delete or
+  "clean up" this file.
 
 ## Commands
 
@@ -64,6 +74,10 @@ rather than `nim c -r`, which can miss a newly added format.
   dependency on a system library: the container image is empty.
 - `build.sh` and the recipes are POSIX sh. They run in dash, in BusyBox and in
   the macOS shell.
+- Settings of a backend or format use the names, structure and values of its own
+  official documentation: `storageClass` for S3, `accessTier` for Azure. Don't invent
+  common names across them or translate between them: an infrastructure expert
+  should recognize a config at once and find each setting in the provider's docs.
 - Outbound connections go through `httpout` or `curl`, which enforce the
   network policy.
 - Keep the programs in `examples/` working; they document the web toolkit.

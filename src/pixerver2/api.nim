@@ -37,6 +37,7 @@ type
     dataDir*: string
     maxUploadBytes*: int
     allowPrivateNetworks*: bool
+    keepOriginals*: bool ## unless a request says otherwise
     db*: StateDb ## durable copy of tenants and keys; nil keeps them in memory only
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
@@ -46,7 +47,7 @@ proc newApp*(jobs: JobManager; dataDir, adminToken: string;
   jobs.allowPrivateNetworks = allowPrivateNetworks
   App(tenants: newTenantStore(), jobs: jobs, adminToken: adminToken,
       dataDir: dataDir, maxUploadBytes: maxUploadBytes,
-      allowPrivateNetworks: allowPrivateNetworks)
+      allowPrivateNetworks: allowPrivateNetworks, keepOriginals: true)
 
 proc restoreJobs*(app: App): int =
   ## Continues after a restart. The tenants have to be loaded.
@@ -57,7 +58,8 @@ proc restoreJobs*(app: App): int =
       raise newException(SpecError, "the tenant was removed")
     buildPlan(tenant, parseJson(request), jobId, app.dataDir, hint,
               allowHttpsCallbacks = defined(ssl),
-              allowPrivateNetworks = app.allowPrivateNetworks))
+              allowPrivateNetworks = app.allowPrivateNetworks,
+              keepOriginals = app.keepOriginals))
 
 proc bearerToken(ctx: Context): string =
   let value = ctx.header("authorization").strip()
@@ -145,7 +147,8 @@ proc mountApi*(s: Server; app: App) =
     try:
       (plan, callback) = buildPlan(tenant, specJson, jobId, app.dataDir, hint,
                                    allowHttpsCallbacks = defined(ssl),
-                                   allowPrivateNetworks = app.allowPrivateNetworks)
+                                   allowPrivateNetworks = app.allowPrivateNetworks,
+                                   keepOriginals = app.keepOriginals)
       validateBackends(plan)
     except SpecError, StorageError, NetPolicyError:
       await ctx.fail(Http400, getCurrentExceptionMsg())

@@ -126,7 +126,7 @@ template transaction*(d: StateDb; body: untyped) =
     discard sqlite3_exec(d.db, "ROLLBACK", nil, nil, nil)
     raise e
 
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 proc openStateDb*(path: string): StateDb =
   ## Opens (creating if needed) the state database at `path`.
@@ -192,6 +192,16 @@ proc openStateDb*(path: string): StateDb =
           restarts INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
         PRAGMA user_version = 2;
+      """)
+  if version < 3:
+    result.transaction:
+      result.exec("""
+        -- Retries. Times are Unix milliseconds; next_attempt_at is 0 unless
+        -- the job is waiting for one.
+        ALTER TABLE queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE queue ADD COLUMN last_attempt_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE queue ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version = 3;
       """)
 
 proc close*(d: StateDb) =
@@ -266,11 +276,23 @@ iterator jobs*(d: StateDb): tuple[id, tenantId: string; finishedAtMs: int64; rec
 type QueuedJob* = object
   request*, hint*: string
   bytes*: int
-  starts*: int   ## how often a worker began
+  attempts*: int ## how often it ran to the end
+  lastAttemptAt*, nextAttemptAt*: int64
+  starts*: int   ## how often a worker began since then
   restarts*: int ## how often it was found again after a restart
 
 proc uploadDir*(d: StateDb): string = d.path & ".uploads"
 proc uploadPath*(d: StateDb; jobId: string): string = d.uploadDir / jobId
+
+proc syncToDisk(path: string) =
+  ## Returns when the content would survive a power cut.
+  when defined(posix):
+    let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+    if fd < 0: raiseOSError(osLastError(), path)
+    let failed = fsync(fd) != 0 and errno != EINVAL # EINVAL: not supported here
+    let error = osLastError()
+    discard posix.close(fd)
+    if failed: raiseOSError(error, path)
 
 proc saveUpload(d: StateDb; jobId, data: string) =
   try:
@@ -278,6 +300,8 @@ proc saveUpload(d: StateDb; jobId, data: string) =
       createDir(d.uploadDir)
       setFilePermissions(d.uploadDir, {fpUserRead, fpUserWrite, fpUserExec})
     writeFile(d.uploadPath(jobId), data)
+    syncToDisk(d.uploadPath(jobId))
+    syncToDisk(d.uploadDir) # the file's name
   except OSError, IOError:
     raise newException(StateDbError, "could not save the upload: " & getCurrentExceptionMsg())
 
@@ -285,8 +309,11 @@ proc deleteUpload*(d: StateDb; jobId: string) =
   discard tryRemoveFile(d.uploadPath(jobId))
 
 proc enqueue*(d: StateDb; id, tenantId, record, request, hint, data: string) =
-  ## Saves everything a job needs. Raises `StateDbError`, leaving nothing.
+  ## Saves everything a job needs and returns when it is on the disk: the client
+  ## is then told that we have it. Raises `StateDbError`, leaving nothing.
   try:
+    d.exec("PRAGMA synchronous = FULL")
+    defer: d.exec("PRAGMA synchronous = NORMAL")
     d.saveUpload(id, data)
     d.transaction:
       d.saveJob(id, tenantId, 0, record)
@@ -297,19 +324,26 @@ proc enqueue*(d: StateDb; id, tenantId, record, request, hint, data: string) =
     raise
 
 proc countStart*(d: StateDb; id: string) =
-  d.run("UPDATE queue SET starts = starts + 1 WHERE job_id = ?1", v(id))
+  d.run("UPDATE queue SET starts = starts + 1, next_attempt_at = 0 WHERE job_id = ?1", v(id))
+
+proc scheduleRetry*(d: StateDb; id: string; attempts: int; lastAt, nextAt: int64) =
+  d.run("""UPDATE queue SET attempts = ?2, last_attempt_at = ?3, next_attempt_at = ?4,
+           starts = 0, restarts = 0 WHERE job_id = ?1""",
+        v(id), v(attempts.int64), v(lastAt), v(nextAt))
 
 proc countRestart*(d: StateDb) =
-  d.run("UPDATE queue SET restarts = restarts + 1")
+  d.run("UPDATE queue SET restarts = restarts + 1 WHERE next_attempt_at = 0")
 
 proc dequeue*(d: StateDb; id: string) =
   d.run("DELETE FROM queue WHERE job_id = ?1", v(id))
 
 proc queuedJobs*(d: StateDb): Table[string, QueuedJob] =
-  for row in d.rows("SELECT job_id, request, hint, bytes, starts, restarts FROM queue"):
+  for row in d.rows("""SELECT job_id, request, hint, bytes, starts, restarts, attempts,
+                         last_attempt_at, next_attempt_at FROM queue"""):
     result[row.text(0)] = QueuedJob(request: row.text(1), hint: row.text(2),
       bytes: sqlite3_column_int64(row, 3).int, starts: sqlite3_column_int64(row, 4).int,
-      restarts: sqlite3_column_int64(row, 5).int)
+      restarts: sqlite3_column_int64(row, 5).int, attempts: sqlite3_column_int64(row, 6).int,
+      lastAttemptAt: sqlite3_column_int64(row, 7), nextAttemptAt: sqlite3_column_int64(row, 8))
 
 proc lockQueue*(d: StateDb; waitMs = 5_000): bool =
   ## False when another process still works on this queue after `waitMs`; both

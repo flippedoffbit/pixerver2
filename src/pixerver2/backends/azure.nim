@@ -6,6 +6,7 @@
 ##   endpoint       default https://<account>.blob.core.windows.net
 ##   prefix         optional key prefix
 ##   cacheControl   optional x-ms-blob-cache-control
+##   accessTier     optional x-ms-access-tier: "Hot", "Cool", "Cold" or "Archive"
 ##   publicBaseUrl  optional reported location base
 ##
 ## credentials: {"accountKey": "<base64>"} for Shared Key signing, or
@@ -19,11 +20,13 @@ import pixerver2/netpolicy
 import pixerver2/spec
 import pixerver2/backends/common
 
-const AzureApiVersion* = "2023-11-03"
+const
+  AzureApiVersion* = "2023-11-03"
+  AccessTiers = ["Hot", "Cool", "Cold", "Archive"]
 
 type
   AzureConfig* = object
-    account*, container*, endpoint*, prefix*, cacheControl*, publicBaseUrl*: string
+    account*, container*, endpoint*, prefix*, cacheControl*, accessTier*, publicBaseUrl*: string
     accountKey*: string ## decoded key bytes
     sasToken*: string
 
@@ -42,6 +45,8 @@ proc parseAzure*(target: BackendTarget): AzureConfig =
   result.prefix = cfg.str("prefix", what)
   discard safeSegments(result.prefix, what & ".prefix")
   result.cacheControl = cfg.str("cacheControl", what)
+  result.accessTier = cfg.str("accessTier", what)
+  oneOf(result.accessTier, AccessTiers, what & ".accessTier")
   if cfg.hasKey("publicBaseUrl"):
     result.publicBaseUrl = baseUrl(cfg.str("publicBaseUrl", what), what & ".publicBaseUrl")
 
@@ -101,6 +106,8 @@ proc putAzure*(policy: NetPolicy; target: BackendTarget; key: string;
     ("x-ms-version", AzureApiVersion)]
   if cfg.cacheControl.len > 0:
     msHeaders.add ("x-ms-blob-cache-control", cfg.cacheControl)
+  if cfg.accessTier.len > 0:
+    msHeaders.add ("x-ms-access-tier", cfg.accessTier)
   var headers = newHttpHeaders(msHeaders)
   headers["Content-Type"] = contentType
   var url = base
@@ -109,7 +116,13 @@ proc putAzure*(policy: NetPolicy; target: BackendTarget; key: string;
   else:
     headers["Authorization"] = sharedKeyAuthorization(cfg.account, cfg.accountKey, "PUT",
       data.len, contentType, msHeaders, path)
-  discard send(policy, HttpPut, url, headers, toStr(data), "backend '" & target.name & "'")
+  try:
+    discard send(policy, HttpPut, url, headers, toStr(data), "backend '" & target.name & "'")
+  except OutboundError as e:
+    # Archived blobs cannot be overwritten. Keys contain the job's id, so this
+    # one was stored by an attempt that was interrupted before it was recorded.
+    if "BlobArchived" notin e.msg:
+      raise
   StoredObject(location:
     if cfg.publicBaseUrl.len > 0: cfg.publicBaseUrl & "/" & uriEncode(fullKey, keepSlash = true)
     else: base)

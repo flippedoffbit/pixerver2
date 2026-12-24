@@ -2,11 +2,12 @@
 ## watermark, encode and store every requested output. Runs on worker threads; it only touches
 ## its `JobPlan` and the input bytes.
 
-import std/[base64, json, math, monotimes, options, strutils, times]
+import std/[base64, json, math, monotimes, options, strutils, tables, times]
 
 import pixerver2/rawimage
 import pixerver2/imagecodecs
 import pixerver2/imageops
+import pixerver2/netpolicy
 import pixerver2/spec
 import pixerver2/storage
 
@@ -22,6 +23,7 @@ type
     ok*: bool
     location*: string
     error*: string
+    temporary*: bool ## the write failed in a way that a later try may not
 
   OutputReport* = object
     job*: string
@@ -157,14 +159,34 @@ proc codecSettings(text: string): JsonNode =
     if result.hasKey(k):
       result.delete(k)
 
+proc canRetry*(report: JobReport): bool =
+  ## Whether a write failed that may work later. Images that cannot be decoded
+  ## or encoded, and refused destinations, stay that way.
+  for d in report.original:
+    if d.temporary: return true
+  for o in report.outputs:
+    for d in o.destinations:
+      if d.temporary: return true
+
 proc writeTo(plan: JobPlan; backend, key: string; data: openArray[uint8];
-             contentType: string): DestinationReport =
+             contentType: string; done: seq[DestinationReport];
+             down: var Table[string, string]; skipDown: bool): DestinationReport =
+  for d in done: # by an earlier attempt
+    if d.ok and d.backend == backend and d.key == key:
+      return d
   result = DestinationReport(backend: backend, key: key)
+  if skipDown and backend in down:
+    result.error = "not tried, an earlier write failed: " & down[backend]
+    result.temporary = true
+    return
   try:
     result.location = store(plan, backend, key, data, contentType).location
     result.ok = true
   except CatchableError as e:
     result.error = e.msg
+    result.temporary = not (e of NetPolicyError) or e of ResolveError
+    if result.temporary:
+      down[backend] = e.msg
 
 type
   PreparedOutput* = object
@@ -215,7 +237,8 @@ proc finish(report: var JobReport; started: MonoTime) =
   report.succeeded = 0
   report.failed = 0
   for d in report.original:
-    if d.ok: inc report.succeeded else: inc report.failed
+    if not d.ok: inc report.failed
+    elif d.backend != PrivateFolder: inc report.succeeded # a safety copy delivers nothing
   for o in report.outputs:
     for d in o.destinations:
       if d.ok: inc report.succeeded else: inc report.failed
@@ -225,10 +248,17 @@ proc finish(report: var JobReport; started: MonoTime) =
     else: outcomePartial
   report.processingMs = int((getMonoTime() - started).inMilliseconds)
 
-proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
+proc processJob*(plan: JobPlan; data: openArray[uint8];
+                 previous = JobReport(); uploadPath = "";
+                 skipDown = false): JobReport =
   ## Runs every output in `plan`. Failures are recorded per destination; only
-  ## a source that cannot be decoded fails the whole job.
+  ## a source that cannot be decoded fails the whole job. With the report of a
+  ## `previous` attempt, only the writes that may work now are repeated.
+  ## `uploadPath` is the file `data` came from, if any. With `skipDown`, a
+  ## backend that failed gets no more writes in this attempt, so that it does
+  ## not hold up the others; meant for when another attempt follows.
   let started = getMonoTime()
+  var down: Table[string, string] # backend -> error
   var image: RawImage
   var codec: ImageCodec
   try:
@@ -240,11 +270,38 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
 
   if plan.keepOriginal:
     let key = plan.jobId & "/original." & extensionFor(codec)
+    if plan.originalBackends.len == 0:
+      var kept = DestinationReport(backend: PrivateFolder, key: key)
+      for d in previous.original:
+        if d.ok: kept = d
+      if not kept.ok:
+        try:
+          kept.location = keepOriginal(plan, data, uploadPath, extensionFor(codec)).location
+          kept.ok = true
+        except StorageError as e:
+          kept.error = e.msg
+          kept.temporary = true
+      result.original.add kept
     for backend in plan.originalBackends:
       result.original.add writeTo(plan, backend, key, data,
-                                  result.source.mime)
+                                  result.source.mime, previous.original, down, skipDown)
+
+  proc earlier(output, resolution: string): OutputReport =
+    for o in previous.outputs:
+      if o.job == output and o.resolution == resolution: return o
+
+  proc settled(o: OutputReport): bool =
+    for d in o.destinations:
+      if d.temporary: return false
+    o.destinations.len > 0
 
   for output in plan.outputs:
+    var open = false
+    for res in output.resolutions:
+      if not settled(earlier(output.name, res.name)): open = true
+    if not open:
+      for res in output.resolutions: result.outputs.add earlier(output.name, res.name)
+      continue
     var prepared: PreparedOutput
     var jobError = ""
     try:
@@ -253,6 +310,10 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
       jobError = e.msg
 
     for res in output.resolutions:
+      let before = earlier(output.name, res.name)
+      if settled(before):
+        result.outputs.add before
+        continue
       let key = plan.jobId & "/" & output.name & "/" & res.name & "." &
                 extensionFor(output.codec)
       var rep = OutputReport(job: output.name, codec: codecName(output.codec),
@@ -266,7 +327,8 @@ proc processJob*(plan: JobPlan; data: openArray[uint8]): JobReport =
           rep.height = height
           rep.bytes = encoded.len
           for backend in output.destinations:
-            rep.destinations.add writeTo(plan, backend, key, encoded, rep.mime)
+            rep.destinations.add writeTo(plan, backend, key, encoded, rep.mime,
+                                             before.destinations, down, skipDown)
         except CatchableError as e:
           rep.error = e.msg
       if rep.error.len > 0:

@@ -7,7 +7,10 @@
 ##   PIXERVER_WORKERS              processing threads (default: CPU count)
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
-##   PIXERVER_JOB_RETENTION_MIN    minutes finished jobs stay pollable (default 1440)
+##   PIXERVER_JOB_RETENTION_DAYS   days finished jobs stay pollable (default 1)
+##   PIXERVER_KEEP_ORIGINALS       "false": keep uploads only when a request asks
+##   PIXERVER_JOB_RETRY_MIN        minutes before each retry of failed writes
+##                                 (default "1,5,30"; "off" for none)
 ##   PIXERVER_TENANTS_FILE         JSON file seeding tenants and keys at startup
 ##                                 (see tenants.loadTenants)
 ##   PIXERVER_STATE_DB             SQLite file holding tenants, keys and job
@@ -114,7 +117,19 @@ proc runService*() =
   let workers = envInt("PIXERVER_WORKERS", max(1, countProcessors()))
   let maxUpload = envInt("PIXERVER_MAX_UPLOAD_MB", 100) * 1024 * 1024
   let maxPending = envInt("PIXERVER_MAX_PENDING_JOBS", 1000)
-  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN", 1440))
+  # The setting in minutes is older and still works.
+  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN",
+    envInt("PIXERVER_JOB_RETENTION_DAYS", 1) * 1440))
+  let retries = getEnv("PIXERVER_JOB_RETRY_MIN", "1,5,30").strip()
+  var retryDelays: seq[Duration]
+  if retries.toLowerAscii() notin ["", "off", "none", "0"]:
+    for part in retries.split(','):
+      try:
+        let minutes = parseInt(part.strip())
+        if minutes notin 0 .. 10_080: raise newException(ValueError, "")
+        retryDelays.add initDuration(minutes = minutes)
+      except ValueError:
+        quit("PIXERVER_JOB_RETRY_MIN must be minutes separated by commas, such as 1,5,30, or off", 2)
   let allowPrivate = getEnv("PIXERVER_ALLOW_PRIVATE_NETWORKS").strip().toLowerAscii() in
     ["1", "true", "yes"]
 
@@ -131,7 +146,10 @@ proc runService*() =
 
   createDir(dataDir)
   let manager = newJobManager(workers, retention, maxPending)
+  manager.retryDelays = retryDelays
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
+  app.keepOriginals = getEnv("PIXERVER_KEEP_ORIGINALS").strip().toLowerAscii() notin
+    ["0", "false", "no", "off"]
   if allowPrivate:
     echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
   let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
@@ -157,7 +175,7 @@ proc runService*() =
         echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
       let jobs = app.restoreJobs()
       if jobs > 0:
-        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " still to do"
+        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " to run now, ", manager.waitingJobs, " waiting for a retry"
     except CatchableError as e:
       quit("could not use the state database " & path & ": " & e.msg, 2)
   elif tenantsFile.len > 0:

@@ -372,6 +372,17 @@ suite "daemon end to end":
       checkpoint(path)
       fail()
 
+  test "202 is only sent for a saved upload":
+    let uploads = dataDir / "pixerver.db.uploads"
+    removeDir(uploads)
+    writeFile(uploads, "in the way")
+    let (code, body) = submit(gradientJpeg(20, 20), fullSpec())
+    checkpoint($body)
+    check code == 503
+    check "could not be saved" in $body
+    removeFile(uploads)
+    check submit(gradientJpeg(20, 20), fullSpec())[0] == 202
+
 suite "command line conversion":
 
   test "formats lists built-in formats and extensions":

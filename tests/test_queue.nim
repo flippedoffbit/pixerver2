@@ -4,7 +4,7 @@
 import std/[asyncdispatch, asynchttpserver, json, os, strutils, tables, times]
 import unittest
 
-import pixerver2/[api, ids, imagecodecs, jobs, rawimage, spec, statedb, tenants]
+import pixerver2/[api, ids, imagecodecs, jobs, pipeline, rawimage, spec, statedb, tenants]
 import fakes
 
 const HookPort = 18795
@@ -21,11 +21,14 @@ let upload = block:
   copyMem(addr text[0], unsafeAddr data[0], data.len)
   text
 
-proc request(callback = false): JsonNode =
+proc request(callback = false; store = false): JsonNode =
   result = %*{"backends": {"directory": {"configKey": "dir"}},
               "resolutions": {"small": {"width": 20}},
               "conversionJobs": [{"type": "png", "resolutions": ["small"],
                                   "destinationBackends": ["directory"]}]}
+  if store:
+    result["backends"]["http"] = %*{"configKey": "store"}
+    result["conversionJobs"][0]["destinationBackends"].add %"http"
   if callback:
     result["callbackUrl"] = %("http://127.0.0.1:" & $HookPort & "/done")
     result["callbackCredentialsKey"] = %"cb"
@@ -39,12 +42,13 @@ proc start(db: StateDb; withKeys = true): App =
   if withKeys:
     result.tenants.getTenant("acme").setKey("dir", """{"path": "out"}""")
     result.tenants.getTenant("acme").setKey("cb", "hook-secret")
+    result.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:18796/up/"}""")
 
-proc save(db: StateDb; callback = false; data = upload): string =
+proc save(db: StateDb; callback = false; data = upload; store = false): string =
   ## A job as `submit` saves it, before a worker had it.
   result = newJobId()
   db.enqueue(result, "acme", $(%*{"jobId": result, "status": "queued",
-    "createdAt": "2026-01-02T03:04:05.678Z"}), $request(callback), "image/png", data)
+    "createdAt": "2026-01-02T03:04:05.678Z"}), $request(callback, store), "image/png", data)
 
 proc settled(app: App; id: string): JsonNode =
   for _ in 0 ..< 500:
@@ -147,6 +151,145 @@ suite "job queue":
     app.jobs.shutdown()
     check db.queuedJobs().len == 0
     check db.files() == 0
+
+  test "the original is kept privately, without a second copy, unless told not to":
+    let app = start(db)
+    let tenant = app.tenants.getTenant("acme")
+    proc run(change: proc(spec: JsonNode)): (string, JsonNode) =
+      let id = newJobId()
+      var spec = request()
+      change(spec)
+      let (plan, callback) = buildPlan(tenant, spec, id, app.dataDir, "")
+      discard app.jobs.submit(plan, callback, upload, $spec)
+      (id, app.settled(id))
+
+    let (id, done) = run(proc(spec: JsonNode) = discard)
+    check done["original"][0]["backend"].getStr() == "private"
+    check done["original"][0]["location"].getStr() == "originals/acme/" & id & ".png"
+    check done["summary"]["succeeded"].getInt() == 1 # only the output counts
+    proc kept(id: string): string = app.dataDir / "originals" / "acme" / id & ".png"
+    check readFile(kept(id)) == upload
+    check getFilePermissions(app.dataDir / "originals") == {fpUserRead, fpUserWrite, fpUserExec}
+    check db.files() == 0
+
+    for off in [%false, %*{"keep": false}]:
+      let (id, done) = run(proc(spec: JsonNode) = spec["keepOriginal"] = off)
+      check done["original"].len == 0
+      check not fileExists(kept(id))
+    let (named, there) = run(proc(spec: JsonNode) =
+      spec["keepOriginal"] = %*{"destinationBackend": "directory"})
+    check there["original"][0]["backend"].getStr() == "directory"
+    check not fileExists(kept(named))
+    check not buildPlan(tenant, request(), id, app.dataDir, "", keepOriginals = false).plan.keepOriginal
+    app.jobs.shutdown()
+
+  test "a failed write is tried again, alone, and the upload is kept until then":
+    let id = db.save(callback = true, store = true)
+    let app = start(db)
+    app.jobs.retryDelays = @[initDuration(seconds = 1), initDuration(seconds = 1)]
+    discard app.restoreJobs()
+    let rec = app.jobs.find("acme", id)
+    while rec.attempts == 0: waitFor sleepAsync(10)
+    let waiting = rec.toJson()
+    checkpoint($waiting)
+    check waiting["status"].getStr() == "queued"
+    check waiting["retry"]["count"].getInt() == 0
+    check waiting["retry"]["max"].getInt() == 2
+    check waiting["retry"]["lastAttemptAt"].getStr().len > 0
+    check waiting["retry"]["nextAttemptAt"].getStr() > waiting["retry"]["lastAttemptAt"].getStr()
+    check waiting["passed"].len == waiting["summary"]["succeeded"].getInt()
+    check waiting["passed"][0]["backend"].getStr() == "directory"
+    check waiting["failed"].len == 1
+    check waiting["failed"][0]["backend"].getStr() == "http"
+    check db.queuedJobs()[id].nextAttemptAt > db.queuedJobs()[id].lastAttemptAt
+    check waiting["outputs"][0]["destinations"][0]["status"].getStr() == "stored"
+    check waiting["outputs"][0]["destinations"][1]["status"].getStr() == "failed"
+    check deliveries(id) == 0
+    check fileExists(db.uploadPath(id))
+    check db.queuedJobs()[id].starts == 0
+    for (saved, _, finishedAt, record) in db.jobs(): # what a poll after a restart is built from
+      if saved == id:
+        check finishedAt == 0
+        check "nextAttemptAt" in record
+
+    # The stored output must not be written again.
+    let stored = dir / "data" / "tenants" / "acme" / "out" / id / "png" / "small.png"
+    removeFile(stored)
+    let (storeServer, store) = startStoreServer(18796)
+    let done = app.settled(id)
+    checkpoint($done)
+    check done["status"].getStr() == "succeeded"
+    check done["retry"]["count"].getInt() == 1
+    check done["retry"]["nextAttemptAt"].kind == JNull
+    check done["failed"].len == 0
+    check store.requests.len == 1
+    check not fileExists(stored)
+    check deliveries(id) == 1
+    check db.queuedJobs().len == 0
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "retries end, also across restarts, and permanent errors have none":
+    let id = db.save(callback = true, store = true)
+    db.scheduleRetry(id, 1, 1_000, 0) # stopped during its first retry
+    let bad = db.save(data = "not an image")
+    let app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(seconds = 1)]
+    discard app.restoreJobs()
+    let done = app.settled(id)
+    check done["status"].getStr() == "partial"
+    check done["retry"]["count"].getInt() == 1
+    check deliveries(id) == 1
+    check app.settled(bad)["retry"]["count"].getInt() == 0
+    check db.queuedJobs().len == 0
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "the retry queue and what is stored survive a restart":
+    let id = db.save(store = true)
+    var app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(seconds = 3)]
+    discard app.restoreJobs()
+    while app.jobs.waitingJobs == 0: waitFor sleepAsync(10)
+    let before = app.jobs.find("acme", id).toJson()
+    app.jobs.shutdown()
+    let stored = dir / "data" / "tenants" / "acme" / "out" / id / "png" / "small.png"
+    removeFile(stored)
+
+    app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(seconds = 3)]
+    discard app.restoreJobs()
+    check app.jobs.pendingJobs == 0 # it is not its turn yet
+    check app.jobs.waitingJobs == 1
+    let after = app.jobs.find("acme", id).toJson()
+    for part in ["status", "retry", "outputs", "original", "passed", "failed", "source"]:
+      checkpoint(part)
+      check after[part] == before[part]
+    let done = app.settled(id)
+    check done["status"].getStr() == "partial"
+    check done["retry"]["count"].getInt() == 1
+    check not fileExists(stored) # not written again
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "a failed backend gets no more writes until the retry":
+    let app = start(db)
+    var spec = request(store = true)
+    spec["resolutions"]["tiny"] = %*{"width": 10}
+    spec["conversionJobs"][0]["resolutions"].add %"tiny"
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    let (plan, _) = buildPlan(app.tenants.getTenant("acme"), spec, newJobId(), app.dataDir, "",
+                              allowPrivateNetworks = true)
+    for skip in [true, false]:
+      let report = processJob(plan, upload.toOpenArrayByte(0, upload.high), skipDown = skip)
+      check report.succeeded == 2
+      check report.failed == 2
+      check report.canRetry()
+      check ("not tried" in report.outputs[1].destinations[1].error) == skip
+    app.jobs.shutdown()
 
   test "files without a job are deleted, others are left alone":
     writeFile(db.uploadPath(newJobId()), "orphan")

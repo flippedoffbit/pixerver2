@@ -18,6 +18,8 @@ import std/[nativesockets, net, strutils, uri]
 
 type
   NetPolicyError* = object of CatchableError
+  ResolveError* = object of NetPolicyError
+    ## The name did not resolve. Unlike a refusal, this can pass.
 
   NetPolicy* = object
     allowPrivate*: bool
@@ -129,9 +131,9 @@ proc resolveDestination*(policy: NetPolicy; url, what: string;
   try:
     addrs = resolveAll(host)
   except OSError as e:
-    raise newException(NetPolicyError, what & " host '" & host & "' does not resolve: " & e.msg)
+    raise newException(ResolveError, what & " host '" & host & "' does not resolve: " & e.msg)
   if addrs.len == 0:
-    raise newException(NetPolicyError, what & " host '" & host & "' does not resolve")
+    raise newException(ResolveError, what & " host '" & host & "' does not resolve")
   for ip in addrs:
     if not isPublicAddress(ip):
       raise newException(NetPolicyError, what & " host '" & host &

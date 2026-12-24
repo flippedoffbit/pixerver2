@@ -9,7 +9,9 @@
 ##   prefix         optional key prefix
 ##   acl            optional x-amz-acl, e.g. "public-read"
 ##   cacheControl   optional Cache-Control
-##   storageClass   optional x-amz-storage-class
+##   storageClass   optional x-amz-storage-class, in the provider's own words:
+##                  "GLACIER_IR" or "DEEP_ARCHIVE" for S3, "NEARLINE" or
+##                  "ARCHIVE" for gcs. Not checked for a custom endpoint.
 ##   publicBaseUrl  optional; reported location becomes <publicBaseUrl>/<key>
 ##
 ## credentials (JSON, from credentialsKey):
@@ -22,6 +24,11 @@ import pixerver2/httpout
 import pixerver2/netpolicy
 import pixerver2/spec
 import pixerver2/backends/[common, sigv4]
+
+const
+  S3Classes = ["STANDARD", "STANDARD_IA", "ONEZONE_IA", "INTELLIGENT_TIERING", "GLACIER_IR",
+               "GLACIER", "DEEP_ARCHIVE", "REDUCED_REDUNDANCY"]
+  GcsClasses = ["STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE"]
 
 type
   S3Config* = object
@@ -55,6 +62,9 @@ proc parseS3*(target: BackendTarget): S3Config =
   result.acl = cfg.str("acl", what)
   result.cacheControl = cfg.str("cacheControl", what)
   result.storageClass = cfg.str("storageClass", what)
+  if not customEndpoint:
+    if isGcs: oneOf(result.storageClass, GcsClasses, what & ".storageClass")
+    else: oneOf(result.storageClass, S3Classes, what & ".storageClass")
   if cfg.hasKey("publicBaseUrl"):
     result.publicBaseUrl = baseUrl(cfg.str("publicBaseUrl", what), what & ".publicBaseUrl")
 
