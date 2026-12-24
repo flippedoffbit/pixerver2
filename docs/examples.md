@@ -19,6 +19,8 @@ start from [one setup](#set-up-the-service) and build on each other.
 | protect or brand photos | [watermarks](#watermarks) |
 | convert a folder once | [a shell loop](#a-whole-folder) |
 | add uploads to an app | [the jobs API](#one-upload-many-files), with [polling](#wait-for-the-result) or [callbacks](#get-a-callback) |
+| find a mistake in a request before users meet it | [check it](#check-a-request-before-you-use-it) |
+| stop one client's uploads for a while | [suspend it](#see-what-the-service-is-doing) |
 | put it on the internet, behind nginx or Caddy | [the deploying guide](deploying.md), with files to copy |
 | serve the stored images, one address for AVIF, WebP and JPEG | [nginx or Caddy](deploying.md#serving-the-images) |
 | store files in S3, R2, MinIO, Google Cloud or Azure | [a storage key](#deliver-to-s3-r2-or-minio) |
@@ -202,6 +204,19 @@ This writes `avatar-42/avif/thumb.avif`, `avatar-42/avif/large.avif` and the sam
 WebP, so the client knows the names before the upload. The token works once: a
 second upload with it gets 409.
 
+### Check a request before you use it
+
+Ask what a request would do, without an upload. A mistake comes back as 400 with
+the reason:
+
+```sh
+curl -s -X POST "$API/v1/requests/check?uploadId=avatar-43" -H "$TENANT" -d @request.json
+# {"ok":true,"writes":[{"output":"avif","resolution":"thumb","backend":"directory","key":"avatar-43/avif/thumb.avif"},...],
+#  "original":{"kept":true,"backends":["private"],"key":"avatar-43/original.{ext}"},"callback":false}
+sed 's/"files"/"flies"/' request.json | curl -s -X POST $API/v1/requests/check -H "$TENANT" -d @-
+# {"ok":false,"error":"backends.directory.configKey: key 'flies' is not set for this tenant"}
+```
+
 ### Wait for the result
 
 The client's backend asks by its own name for the upload:
@@ -226,12 +241,55 @@ The user can ask too, with the upload token it has, about its own upload only:
 curl -sf $API/v1/jobs/avatar-42 -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
 ```
 
+Or in one request: `?wait=30` answers when the job is finished, or after 30 seconds
+with what there is. The user's app can ask first what its token allows:
+
+```sh
+curl -s $API/v1/upload-token -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
+# {"tenant":"acme","uploadId":"avatar-43","used":false,"expiresAt":"2026-12-24T11:16:36Z","maxBytes":104857600}
+curl -s "$API/v1/jobs/avatar-43?wait=30" -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
+```
+
 ### See all jobs
 
 ```sh
 curl -sf "$API/v1/jobs?limit=20" -H "$TENANT"
 curl -sf "$API/v1/jobs?status=failed" -H "$TENANT"
 curl -sf "$API/v1/jobs?uploadIdPrefix=avatar-" -H "$TENANT"
+curl -sf "$API/v1/jobs?limit=2&before=NEXT" -H "$TENANT"     # the next page: "next" of the answer before
+```
+
+### Cancel, try again, forget
+
+The client's backend can end a job that still waits, bring its next attempt forward,
+have the callback sent again, and delete the report of a finished job. Each says why
+when it does not apply:
+
+```sh
+curl -s -X POST $API/v1/jobs/avatar-44/cancel -H "$TENANT"     # {"error":"the job is finished"}
+curl -s -X POST $API/v1/jobs/avatar-44/retry -H "$TENANT"      # {"error":"the job is not waiting for another attempt"}
+curl -s -X POST $API/v1/jobs/avatar-44/callback -H "$TENANT"   # 409 here: this request has no callbackUrl
+curl -s -X DELETE $API/v1/jobs/avatar-44 -H "$TENANT"          # 204; the stored files stay
+```
+
+### See what the service is doing
+
+You, with the admin token:
+
+```sh
+curl -s $API/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+# {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
+curl -s $API/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
+# {"version":"0.1.2","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
+```
+
+To stop a client's uploads without deleting it, suspend it. Its users then get 403,
+and everything else goes on:
+
+```sh
+curl -s -X PUT $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" -d '{"suspended": true}'
+# {"tenant":"acme","created":false,"allowedHosts":[],"suspended":true}
+curl -s -X PUT $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" -d '{"suspended": false}'
 ```
 
 ### Watermark, crop and keep the original
@@ -261,6 +319,11 @@ curl -sf $API/v1/jobs -H "X-Pixerver-Tenant: acme" -F file=@photo.jpg \
 
 ### Deliver to S3, R2 or MinIO
 
+This is setup, done once by the client's backend with its tenant token. It has
+nothing to do with an upload token: it saves two **keys** on the service, one with
+where the bucket is and one with the login for it. Upload tokens then only name
+those keys, so the login never travels with an upload and a user never sees it.
+
 ```sh
 curl -sf -X PUT $API/v1/keys/bucket -H "$TENANT" -d '{"value": {
   "bucket": "acme-media", "region": "auto", "prefix": "img",
@@ -269,7 +332,8 @@ curl -sf -X PUT $API/v1/keys/bucket-login -H "$TENANT" -d '{"value": {
   "accessKeyId": "...", "secretAccessKey": "..."}}'
 ```
 
-Then name the backend in requests:
+The JSON after `"value"` is what is saved under that name. Then requests name the
+backend and the two keys:
 `"backends": {"s3": {"configKey": "bucket", "credentialsKey": "bucket-login"}}`.
 Leave `endpoint` out for Amazon S3. One request can use several backends at once.
 The [storage guide](storage.md) has Google Cloud, Azure, HTTP, FTP and SFTP.

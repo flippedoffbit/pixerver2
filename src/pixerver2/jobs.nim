@@ -883,16 +883,107 @@ proc findUpload*(m: JobManager; tenantId, uploadId: string): JobRecord =
   if entry.jobId.len > 0: m.find(tenantId, entry.jobId) else: nil
 
 proc list*(m: JobManager; tenantId: string; status = ""; uploadIdPrefix = "";
-           limit = 50): seq[JobRecord] =
-  ## A tenant's jobs, newest first.
+           limit = 50; before = ""): seq[JobRecord] =
+  ## A tenant's jobs, newest first; with `before`, those older than that job.
   var ids: seq[string]
   for id, rec in m.jobs:
     if rec.tenantId == tenantId and rec.uploadId.startsWith(uploadIdPrefix) and
+        (before.len == 0 or id < before) and
         (status.len == 0 or (if rec.stored != nil: rec.stored{"status"}.getStr() else: $rec.status) == status):
       ids.add id
   ids.sort(order = SortOrder.Descending) # ids start with the time
   for id in ids[0 ..< min(ids.len, limit)]:
     result.add m.jobs[id]
+
+proc workerCount*(m: JobManager): int = m.workers.len
+proc knownJobs*(m: JobManager): int = m.jobs.len
+proc pendingJobs*(m: JobManager; tenantId: string): int = m.pendingBy[tenantId]
+
+proc finished*(rec: JobRecord): bool =
+  ## Its result is final. A job that waits for another attempt is not.
+  rec.finishedAt != Time()
+
+proc stop(m: JobManager; rec: JobRecord; why: string) =
+  var report = rec.report # keeps what an earlier attempt stored
+  report.error = why
+  report.outcome = if report.succeeded == 0: outcomeFailed else: outcomePartial
+  m.settle(rec, report)
+
+proc cancel*(m: JobManager; rec: JobRecord): bool =
+  ## Ends a job that waits for a worker or for its next attempt: it fails with
+  ## "cancelled", keeping what was stored, and its callback is sent. False for
+  ## a job that a worker has or that is finished.
+  if rec.finished:
+    return false
+  if rec.id in m.waiting:
+    m.waiting.del(rec.id)
+    rec.nextAttemptAt = Time()
+    m.stop(rec, "cancelled")
+    return true
+  let tenant = rec.tenantId
+  if tenant notin m.backlog:
+    return false
+  var rest = initDeque[WorkItem]()
+  var found = false
+  while m.backlog[tenant].len > 0:
+    var item = m.backlog[tenant].popFirst()
+    if not found and item.plan.jobId == rec.id:
+      found = true
+      if item.data != nil: deallocShared(item.data)
+    else:
+      rest.addLast(item)
+  if rest.len > 0:
+    m.backlog[tenant] = rest
+  else:
+    m.backlog.del(tenant)
+    var turns = initDeque[string]()
+    for other in m.turns:
+      if other != tenant: turns.addLast(other)
+    m.turns = turns
+  if found:
+    m.countPending(tenant, -1)
+    m.stop(rec, "cancelled")
+  found
+
+proc retryNow*(m: JobManager; rec: JobRecord): bool =
+  ## Makes the next attempt of a waiting job due. False when it does not wait.
+  if rec.id notin m.waiting:
+    return false
+  rec.nextAttemptAt = getTime()
+  m.waiting[rec.id] = rec.nextAttemptAt
+  try:
+    m.db.scheduleRetry(rec.id, rec.attempts, rec.lastAttemptAt.toUnixMs(),
+                       rec.nextAttemptAt.toUnixMs())
+  except StateDbError as e:
+    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+  m.persist(rec)
+  true
+
+proc resendCallback*(m: JobManager; rec: JobRecord): bool =
+  ## Sends the callback of a finished job again, or now when it waits for its
+  ## next round. False without a callback, and while one is being sent.
+  if not rec.finished or rec.callback.url.len == 0:
+    return false
+  if rec.id in m.callbacksWaiting:
+    m.callbacksWaiting.del(rec.id)
+  elif rec.callbackStatus == callbackPending:
+    return false
+  m.queueCallback(rec)
+  if rec.stored != nil:
+    rec.stored["callback"] = rec.callbackJson()
+  m.persist(rec)
+  true
+
+proc remove*(m: JobManager; rec: JobRecord): bool =
+  ## Forgets a finished job. False while it runs, waits or sends its callback.
+  ## Raises `StateDbError` when the database cannot be changed.
+  if not rec.finished or rec.callbackStatus == callbackPending:
+    return false
+  if m.db != nil:
+    m.db.deleteJob(rec.id)
+  m.dequeue(rec)
+  m.jobs.del(rec.id)
+  true
 
 proc noteCleanStop*(m: JobManager) =
   ## To be called right before the process ends on request. Running jobs start

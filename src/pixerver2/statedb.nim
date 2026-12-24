@@ -127,7 +127,7 @@ template transaction*(d: StateDb; body: untyped) =
     discard sqlite3_exec(d.db, "ROLLBACK", nil, nil, nil)
     raise e
 
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 proc openStateDb*(path: string): StateDb =
   ## Opens (creating if needed) the state database at `path`.
@@ -242,6 +242,13 @@ proc openStateDb*(path: string): StateDb =
         result.run("INSERT OR IGNORE INTO tenant_tokens(tenant_id, id, hash) VALUES (?1, ?2, ?3)",
                    v(id), v(hash[0 .. 7]), v(hash))
       result.exec("UPDATE tenants SET token = id; PRAGMA user_version = 4;")
+  if version < 5:
+    result.transaction:
+      result.exec("""
+        -- Set by the operator: the tenant's users cannot upload.
+        ALTER TABLE tenants ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version = 5;
+      """)
 
 proc close*(d: StateDb) =
   if d != nil and d.db != nil:
@@ -251,10 +258,11 @@ proc close*(d: StateDb) =
 # ---------------------------------------------------------------------------
 # Tenants
 
-proc saveTenant*(d: StateDb; id: string; allowedHosts: seq[string]; limits = "{}") =
-  d.run("""INSERT INTO tenants(id, token, allowed_hosts, limits) VALUES (?1, ?1, ?2, ?3)
-           ON CONFLICT(id) DO UPDATE SET allowed_hosts = ?2, limits = ?3""",
-        v(id), v($(%allowedHosts)), v(limits))
+proc saveTenant*(d: StateDb; id: string; allowedHosts: seq[string]; limits = "{}";
+                  suspended = false) =
+  d.run("""INSERT INTO tenants(id, token, allowed_hosts, limits, suspended) VALUES (?1, ?1, ?2, ?3, ?4)
+           ON CONFLICT(id) DO UPDATE SET allowed_hosts = ?2, limits = ?3, suspended = ?4""",
+        v(id), v($(%allowedHosts)), v(limits), v(suspended.int64))
 
 proc saveTenantToken*(d: StateDb; tenantId, tokenId, hash: string) =
   d.run("""INSERT INTO tenant_tokens(tenant_id, id, hash) VALUES (?1, ?2, ?3)
@@ -288,7 +296,7 @@ proc tenantCount*(d: StateDb): int =
 proc loadTenantDocument*(d: StateDb): JsonNode =
   ## Everything, in the shape `tenants.loadTenants` validates and loads.
   var tenants = newJObject()
-  for row in d.rows("SELECT id, allowed_hosts, limits FROM tenants ORDER BY id"):
+  for row in d.rows("SELECT id, allowed_hosts, limits, suspended FROM tenants ORDER BY id"):
     var hosts = newJArray()
     var limits = newJObject()
     try:
@@ -297,7 +305,8 @@ proc loadTenantDocument*(d: StateDb): JsonNode =
     except JsonParsingError:
       discard
     tenants[row.text(0)] = %*{"allowedHosts": hosts, "limits": limits, "tokenHashes": {},
-                              "secrets": {}, "keys": {}}
+                              "secrets": {}, "keys": {},
+                              "suspended": sqlite3_column_int64(row, 3) != 0}
   for row in d.rows("SELECT tenant_id, id, hash FROM tenant_tokens ORDER BY tenant_id, id"):
     if tenants.hasKey(row.text(0)):
       tenants[row.text(0)]["tokenHashes"][row.text(1)] = %row.text(2)
@@ -320,6 +329,9 @@ proc saveJob*(d: StateDb; id, tenantId: string; finishedAtMs: int64; record: str
         v(id), v(tenantId), v(finishedAtMs), v(record))
   if finishedAtMs == 0:
     d.run("UPDATE jobs SET finished_at = NULL WHERE id = ?1", v(id))
+
+proc deleteJob*(d: StateDb; id: string) =
+  d.run("DELETE FROM jobs WHERE id = ?1", v(id))
 
 proc pruneJobs*(d: StateDb; finishedBeforeMs: int64) =
   d.run("DELETE FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ?1",

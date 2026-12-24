@@ -221,6 +221,30 @@ suite "job queue":
     check db.files() == 0
     app.jobs.shutdown()
 
+  test "a callback that waits for its next try is sent when asked":
+    let id = db.save(hook = "http://127.0.0.1:18798/done")
+    let app = start(db)
+    app.jobs.callbackDelaysMs = @[10]
+    app.jobs.retryDelays = @[initDuration(hours = 1)]
+    discard app.restoreJobs()
+    let rec = app.jobs.find("acme", id)
+    while rec.toJson(){"callback", "nextAttemptAt"} == nil: waitFor sleepAsync(10)
+    check not app.jobs.remove(rec) # not while its callback is owed
+    let (_, late) = startHookServer(18798)
+    check app.jobs.resendCallback(rec) # an hour early
+    let done = app.settled(id)
+    checkpoint($done)
+    check done["callback"]["status"].getStr() == "delivered"
+    check not done["callback"].hasKey("nextAttemptAt")
+    check late.hooks.len == 1
+    check db.queuedJobs().len == 0
+    check db.files() == 0
+    check app.jobs.resendCallback(rec) # and once more after it was delivered
+    while late.hooks.len < 2: waitFor sleepAsync(10)
+    check app.settled(id)["callback"]["status"].getStr() == "delivered"
+    check app.jobs.remove(rec)
+    app.jobs.shutdown()
+
   test "callbacks are given up after the last retry":
     let id = db.save(hook = "http://127.0.0.1:" & $HookPort & "/fail")
     let app = start(db)
@@ -364,6 +388,73 @@ suite "job queue":
     check store.requests.len == 1
     check not fileExists(stored)
     check deliveries(id) == 1
+    check db.queuedJobs().len == 0
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "a waiting job is tried again at once, or cancelled":
+    let again = db.save(callback = true, store = true)
+    let dropped = db.save(callback = true, store = true)
+    let app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(hours = 1)]
+    discard app.restoreJobs()
+    let first = app.jobs.find("acme", again)
+    let second = app.jobs.find("acme", dropped)
+    check not app.jobs.retryNow(first) # it does not wait yet
+    while first.attempts == 0 or second.attempts == 0: waitFor sleepAsync(10)
+    check app.jobs.waitingJobs == 2
+    check not first.finished
+    check not app.jobs.remove(first)
+    check not app.jobs.resendCallback(first)
+
+    check app.jobs.retryNow(first)
+    check db.queuedJobs()[again].nextAttemptAt <= getTime().toUnix() * 1000 + 999 # also after a restart
+    let done = app.settled(again) # an hour early
+    checkpoint($done)
+    check done["status"].getStr() == "partial"
+    check done["retry"]["count"].getInt() == 1
+    check deliveries(again) == 1
+    check not app.jobs.retryNow(first)
+    check not app.jobs.cancel(first)
+
+    check app.jobs.cancel(second)
+    let gone = app.settled(dropped)
+    checkpoint($gone)
+    check gone["status"].getStr() == "partial" # what was stored stays stored
+    check gone["error"].getStr() == "cancelled"
+    check gone["retry"]["nextAttemptAt"].kind == JNull
+    check gone["passed"].len == 1
+    check deliveries(dropped) == 1
+    check app.jobs.waitingJobs == 0
+    check not app.jobs.cancel(second)
+    check db.queuedJobs().len == 0
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "a job that waits for a worker is cancelled, others are not":
+    var ids: seq[string]
+    for _ in 1 .. 5:
+      ids.add db.save()
+      sleep(2)
+    let app = start(db)
+    discard app.restoreJobs() # one worker: two are given out, three wait
+    let last = app.jobs.find("acme", ids[^1])
+    check app.jobs.cancel(last)
+    check app.jobs.pendingJobs == 4
+    let gone = app.settled(ids[^1])
+    check gone["status"].getStr() == "failed"
+    check gone["error"].getStr() == "cancelled"
+    check not app.jobs.cancel(last)
+    for id in ids[0 .. ^2]:
+      check app.settled(id)["status"].getStr() == "succeeded"
+    while app.jobs.pendingJobs > 0: waitFor sleepAsync(10)
+    check not fileExists(dir / "data" / "tenants" / "acme" / "out" / ids[^1] / "png" / "small.png")
+    check fileExists(dir / "data" / "tenants" / "acme" / "out" / ids[0] / "png" / "small.png")
+    # A finished job is forgotten when asked, and only then.
+    check app.jobs.remove(last)
+    check app.jobs.find("acme", ids[^1]) == nil
+    for (id, _, _, _) in db.jobs(): check id != ids[^1]
     check db.queuedJobs().len == 0
     check db.files() == 0
     app.jobs.shutdown()

@@ -21,16 +21,36 @@ curl localhost:8080/v1/jobs -H "X-Pixerver-Tenant: acme" -H "Authorization: Bear
 curl localhost:8080/v1/jobs/avatar-42 -H "Authorization: Bearer pxt_..."
 ```
 
-| Route | With | |
-|---|---|---|
-| `POST /v1/jobs` | an upload token | multipart form with the upload in `file`; 202 once it is saved |
-| `GET /v1/jobs/:id` | the tenant token | any of the tenant's jobs, by `jobId` or by your `uploadId` |
-| `GET /v1/jobs/:id` | an upload token | the job of that token only, also after the token expired |
-| `GET /v1/jobs` | the tenant token | the tenant's jobs, newest first: `?status=`, `?uploadIdPrefix=`, `?limit=` (50, at most 500) |
+## Every route, by who calls it
+
+**The user**, with an upload token and the `X-Pixerver-Tenant` header. Browsers of
+any site may call these:
+
+| Route | |
+|---|---|
+| `GET /v1/upload-token` | [what the token allows](#look-at-a-token-before-uploading), without using it up |
+| `POST /v1/jobs` | multipart form with the upload in `file`; 202 once it is saved |
+| `GET /v1/jobs/:id` | the job of that token only, also after the token expired. `?wait=30` [answers when it is finished](#wait-instead-of-polling) |
+
+**The tenant's backend**, with its tenant token:
+
+| Route | |
+|---|---|
+| `POST /v1/requests/check` | [check a request](#check-a-request) without an upload |
+| `GET /v1/jobs` | its jobs, newest first: `?status=`, `?uploadIdPrefix=`, `?limit=` (50, at most 500), `?before=` for [the next page](#pages) |
+| `GET /v1/jobs/:id` | any of its jobs, by `jobId` or by your `uploadId`; `?wait=` as above |
+| `POST /v1/jobs/:id/cancel` | [end a job](#cancel-try-again-forget) that waits for a worker or for its next attempt |
+| `POST /v1/jobs/:id/retry` | the next attempt now, not when it is due |
+| `POST /v1/jobs/:id/callback` | send the callback once more |
+| `DELETE /v1/jobs/:id` | forget a finished job |
+| `GET /v1/tenant`, `/v1/secrets`, `/v1/limits`, `/v1/keys` | [its settings](configuration.md#what-a-tenant-does-with-its-tenant-token) |
+
+**You, who run the service**, with the admin token: tenants, their tokens and the
+state of the service, under [`/admin/v1`](configuration.md#what-you-do-with-the-admin-token).
 
 Requests with an upload token name the tenant in the `X-Pixerver-Tenant` header:
-that is whose secret the signature is checked with. Browsers of any site may
-call these routes.
+that is whose secret the signature is checked with. A user can only read: changing
+a job needs the tenant token.
 
 ## Upload tokens
 
@@ -61,12 +81,28 @@ What the answers mean:
 | 202 | the upload is saved and will be processed |
 | 400 | the request in the token is wrong; the answer says what. The token can be used again |
 | 401 | no token, a wrong signature or tenant, or the token expired |
+| 403 | the tenant's uploads are [suspended](configuration.md#what-you-do-with-the-admin-token) |
 | 409 | this token, or another one with the same `jti`, was used before; `jobId` names its job |
 | 413 | the upload is larger than allowed |
 | 503 | too many jobs are waiting, or the upload could not be saved. The token can be used again |
 
 Keep tenant tokens and signing secrets on your server. A stolen upload token is
 worth one upload, to where you said, until it expires.
+
+### Look at a token before uploading
+
+An app can ask what its upload token allows before it sends a large file. This uses
+nothing up and can be repeated:
+
+```sh
+curl localhost:8080/v1/upload-token -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
+# {"tenant":"acme","uploadId":"avatar-43","used":false,"expiresAt":"2026-12-24T11:16:36Z","maxBytes":104857600}
+```
+
+`maxBytes` is the smallest of the token's, the tenant's and the service's limit. Once the
+token was used, `used` is true and `jobId` and `statusUrl` name its job. A token that an
+upload would be refused with gets the same answer here: 401 when it is expired or
+wrongly signed, 400 when its request is wrong, 403 when the tenant is suspended.
 
 ## The request
 
@@ -137,6 +173,26 @@ separately:
  "summary": {"succeeded": 5, "failed": 1}}
 ```
 
+### Check a request
+
+Before you sign a request into tokens, ask what it would do. Nothing is uploaded,
+written or connected to; the answer is what an upload with it would get:
+
+```sh
+curl -X POST "localhost:8080/v1/requests/check?uploadId=avatar-43" -H "Authorization: Bearer pxt_..." -d @request.json
+# {"ok":true,
+#  "writes":[{"output":"avif","resolution":"thumb","backend":"directory","key":"avatar-43/avif/thumb.avif"}, ...],
+#  "original":{"kept":true,"backends":["private"],"key":"avatar-43/original.{ext}"},
+#  "callback":false}
+```
+
+`writes` lists every file with its key, in the form of `passed` and `failed` in a
+report. Without `?uploadId=`, keys start with `{uploadId}`. A request that is wrong
+gets 400 with `{"ok": false, "error": "..."}`, for example
+`backends.directory.configKey: key 'flies' is not set for this tenant`. It checks
+the request and the settings in your keys, not whether a bucket accepts your
+credentials: that shows with the first upload.
+
 ### Originals
 
 Every upload is kept, unless the request has `"keepOriginal": false` or the service
@@ -158,6 +214,19 @@ delivered, it is tried 3 times within seconds and then again after 1, 5 and 30 m
 same [delays](configuration.md#environment-variables) as for failed writes. Its delivery
 state appears under `callback` when polling, with `nextAttemptAt` while it waits. The
 result itself can be polled right away.
+
+#### Wait instead of polling
+
+`GET /v1/jobs/:id?wait=30` answers as soon as the job is finished, or after that many
+seconds (at most 60) with what there is by then. One request does for most uploads:
+
+```sh
+curl "localhost:8080/v1/jobs/avatar-43?wait=30" -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD"
+```
+
+A job that waits for another attempt is not finished, so look at `status` in the
+answer. Behind a web server, keep `wait` below its timeout for answers; the nginx
+files in [`deploy/`](deploying.md) allow 120 seconds.
 
 #### What passed, what failed, and retries
 
@@ -183,6 +252,31 @@ far and `nextAttemptAt`. The callback is sent once, with the final result.
 When the image itself cannot be read, `error` says why, both lists are empty and there
 is no retry. Under `outputs`, `"temporary": false` marks a failure that trying again
 won't fix.
+
+### Cancel, try again, forget
+
+With the tenant token, by `jobId` or `uploadId`:
+
+| Route | Works for | Else |
+|---|---|---|
+| `POST /v1/jobs/:id/cancel` | a job that waits for a worker or for its next attempt. It ends as `failed`, or `partial` when files were stored already, with `"error": "cancelled"`, and its callback is sent | 409: a worker has it, or it is finished |
+| `POST /v1/jobs/:id/retry` | a job that waits for its next attempt: that one starts within a second. Answers 202 | 409: it does not wait. A finished job cannot be run again, because its upload is deleted when it ends |
+| `POST /v1/jobs/:id/callback` | a finished job whose request had a `callbackUrl`: the same report is sent once more. Also brings forward a callback that waits for its next try. Answers 202 | 409: the job is not finished, has no callback, or the service was restarted since the callback was settled |
+| `DELETE /v1/jobs/:id` | a finished job: its report is gone, 204 | 409: it is not finished (cancel it first), or its callback is still being sent |
+
+Deleting a job removes the report only. The stored files stay where they are: the
+service never reads or deletes what it delivered. The upload id stays taken until its
+token has expired.
+
+### Pages
+
+`GET /v1/jobs` returns at most `limit` jobs. When there are more, the answer has
+`"next"`; pass it as `?before=` together with the same filters:
+
+```sh
+curl "localhost:8080/v1/jobs?limit=2" -H "Authorization: Bearer pxt_..."            # {"jobs":[...], "next":"01makv..."}
+curl "localhost:8080/v1/jobs?limit=2&before=01makv..." -H "Authorization: Bearer pxt_..."
+```
 
 Queued and running jobs [survive a restart](configuration.md#environment-variables).
 An interrupted job runs again and writes the same object keys; a callback can
