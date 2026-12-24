@@ -95,8 +95,11 @@ originals or outputs. Files that cannot be read as an image are not kept.
 
 `status` is `queued`, `running`, `succeeded`, `partial` or `failed`.
 A callback is a POST with the tenant's `callbackCredentialsKey` value as a
-bearer token and an `X-Pixerver-Job` header. It is retried after 1 s, 5 s
-and 30 s, and its delivery state appears under `callback` when polling.
+bearer token and an `X-Pixerver-Job` header. When it cannot be
+delivered, it is tried 3 times within seconds and then again after 1, 5 and 30 minutes, the
+same [delays](configuration.md#environment-variables) as for failed writes. Its delivery
+state appears under `callback` when polling, with `nextAttemptAt` while it waits. The
+result itself can be polled right away.
 
 #### What passed, what failed, and retries
 

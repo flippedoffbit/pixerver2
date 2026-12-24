@@ -14,6 +14,7 @@ import unittest
 import pixerver2/imagecodecs
 import pixerver2/pipeline
 import pixerver2/rawimage
+import pixerver2/statedb
 import ./fakes
 import ./ftpfake
 
@@ -334,6 +335,34 @@ suite "daemon end to end":
     check code == 2
     check "another pixerver2" in second.outputStream.readAll()
     second.close()
+
+  test "a stop with SIGTERM is not held against a running job, and images have a limit":
+    discard stopDaemon(daemon)
+    putEnv("PIXERVER_MAX_IMAGE_MEGAPIXELS", "1")
+    daemon = startDaemon(allowPrivate = true)
+    var spec = fullSpec()
+    spec.delete("keepOriginal")
+    spec["resolutions"] = %*{"big": {"width": 900}}
+    spec["conversionJobs"] = %*[{"type": "avif", "resolutions": ["big"], "settings": {"speed": 1},
+                                 "destinationBackends": ["directory"]}]
+    let large = settle(submit(gradientJpeg(1200, 1000), spec)[1]["jobId"].getStr())
+    checkpoint($large)
+    check large["status"].getStr() == "failed"
+    check "at most 1 megapixels" in large["error"].getStr()
+
+    let id = submit(gradientJpeg(1000, 900), spec)[1]["jobId"].getStr()
+    while call(HttpGet, "/v1/jobs/" & id, AcmeToken)[1]["status"].getStr() == "queued":
+      waitFor sleepAsync(5)
+    let (code, output) = stopDaemon(daemon)
+    checkpoint(output)
+    check code == 0
+    let db = openStateDb(dataDir / "pixerver.db")
+    check id in db.queuedJobs() # it was still running
+    check db.queuedJobs().getOrDefault(id).starts == 0
+    db.close()
+    delEnv("PIXERVER_MAX_IMAGE_MEGAPIXELS")
+    daemon = startDaemon(allowPrivate = true)
+    check settle(id)["status"].getStr() == "succeeded"
 
   test "killed with work in the queue, it finishes everything after a restart":
     discard stopDaemon(daemon)

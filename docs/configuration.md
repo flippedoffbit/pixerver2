@@ -16,9 +16,11 @@ and their storage settings are managed through the admin API.
 | `PIXERVER_WORKERS` | CPU count | processing threads |
 | `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
+| `PIXERVER_MAX_PENDING_PER_TENANT` | half of the above | the same for one tenant, so that nobody can fill the queue; with a single tenant, set it to the same number |
+| `PIXERVER_MAX_IMAGE_MEGAPIXELS` | `128` | largest image that is read, up to 268. Decoding takes about 4 MB of memory per megapixel and worker, more for some formats. Raise it for photos from 200-megapixel phones |
 | `PIXERVER_JOB_RETENTION_DAYS` | `1` | days until the report of a finished job is deleted |
 | `PIXERVER_KEEP_ORIGINALS` | `true` | keep every upload in a private folder; `false` keeps them only when a request asks for it |
-| `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored; `off` for none |
+| `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored or a callback was not delivered; `off` for none |
 | `PIXERVER_HARDWARE_ENCODER` | `off` | [experimental](#hardware-encoding-experimental): `nvenc`, `qsv`, `vaapi` or `amf` |
 | `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
@@ -41,8 +43,7 @@ vendored SQLite, compiled into the binary; the file is created with mode
 - A job is accepted (202) only after its upload and request are on the disk, so
   it survives a crash or a power cut. When they cannot be saved, the answer is 503.
 - The upload waits in `pixerver.db.uploads/`, readable only by the service. It is
-  deleted when the
-  job is done and its callback was delivered or given up. Leave room for twice
+  deleted when the job is done and its callback was delivered or given up. Leave room for twice
   `PIXERVER_MAX_PENDING_JOBS` uploads: queued jobs, and jobs waiting for a retry.
 - When an output could not be stored, the job is tried again after
   `PIXERVER_JOB_RETRY_MIN`, for the missing writes only. The retry queue is in the
@@ -51,8 +52,11 @@ vendored SQLite, compiled into the binary; the file is created with mode
   refused address is not tried again. This needs the state database.
 - The report stays in the database for `PIXERVER_JOB_RETENTION_DAYS`, readable
   with the tenant's token, also when its callback could not be delivered.
-- A resumed job uses the tenant's current keys. If the service stops three times
+- A resumed job uses the tenant's current keys. If the service crashes three times
   while a job is running, the job is reported as failed instead of tried again.
+  Stopping it with SIGTERM, as `docker stop` does, doesn't count.
+- Tenants take turns: a job of one tenant doesn't wait until the long queue of another
+  is empty.
 - A power cut can lose the last moments of progress; that work is then repeated.
 
 Originals without a [backend of their own](api.md#originals) are kept in

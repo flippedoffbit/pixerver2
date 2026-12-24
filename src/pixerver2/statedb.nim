@@ -276,7 +276,7 @@ iterator jobs*(d: StateDb): tuple[id, tenantId: string; finishedAtMs: int64; rec
 type QueuedJob* = object
   request*, hint*: string
   bytes*: int
-  attempts*: int ## how often it ran to the end
+  attempts*: int ## how often it ran to the end; once finished: rounds of callbacks
   lastAttemptAt*, nextAttemptAt*: int64
   starts*: int   ## how often a worker began since then
   restarts*: int ## how often it was found again after a restart
@@ -337,6 +337,14 @@ proc scheduleRetry*(d: StateDb; id: string; attempts: int; lastAt, nextAt: int64
 
 proc countRestart*(d: StateDb) =
   d.run("UPDATE queue SET restarts = restarts + 1 WHERE next_attempt_at = 0")
+
+proc noteCleanStop*(d: StateDb; running: openArray[string]) =
+  ## An ordinary stop says nothing about the jobs, so it must not count towards
+  ## the limits that are meant for crashes.
+  d.transaction:
+    for id in running:
+      d.run("UPDATE queue SET starts = max(starts - 1, 0) WHERE job_id = ?1", v(id))
+    d.run("UPDATE queue SET restarts = restarts - 1 WHERE next_attempt_at = 0")
 
 proc dequeue*(d: StateDb; id: string) =
   d.run("DELETE FROM queue WHERE job_id = ?1", v(id))

@@ -7,6 +7,8 @@
 ##   PIXERVER_WORKERS              processing threads (default: CPU count)
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
+##   PIXERVER_MAX_PENDING_PER_TENANT  the same for one tenant (default: half of it)
+##   PIXERVER_MAX_IMAGE_MEGAPIXELS    largest image that is decoded (default 128)
 ##   PIXERVER_JOB_RETENTION_DAYS   days finished jobs stay pollable (default 1)
 ##   PIXERVER_KEEP_ORIGINALS       "false": keep uploads only when a request asks
 ##   PIXERVER_JOB_RETRY_MIN        minutes before each retry of failed writes
@@ -41,6 +43,7 @@ const Version* = NimblePkgVersion
 import pixerver2/api
 import pixerver2/cli
 from pixerver2/imagecodecs/avif import tryHardware
+from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit
 import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
@@ -77,10 +80,21 @@ proc healthcheck(): int =
     client.close()
 
 when defined(posix):
+  var stopRequested {.volatile.}: bool
+
   proc onTerminate(sig: cint) {.noconv.} =
     # As PID 1 in a container, signals without a handler are ignored, so
     # `docker stop` would wait for its timeout and then SIGKILL. Every
-    # database change is its own transaction, so there is nothing to flush.
+    # database change is its own transaction, so ending here loses nothing.
+    if stopRequested or sig == SIGALRM:
+      exitnow(0)
+    stopRequested = true
+    discard alarm(3) # in case the event loop does not get to it
+
+  proc stopOnRequest(manager: JobManager) {.async.} =
+    while not stopRequested:
+      await sleepAsync(50)
+    manager.noteCleanStop()
     exitnow(0)
 
 proc runService*() =
@@ -109,6 +123,7 @@ proc runService*() =
   when defined(posix):
     discard signal(SIGTERM, onTerminate)
     discard signal(SIGINT, onTerminate)
+    discard signal(SIGALRM, onTerminate)
 
   let host = getEnv("PIXERVER_HOST", "0.0.0.0")
   let port = envInt("PIXERVER_PORT", 8080)
@@ -145,7 +160,13 @@ proc runService*() =
     quit(e.msg, 2)
 
   createDir(dataDir)
+  let megapixels = envInt("PIXERVER_MAX_IMAGE_MEGAPIXELS", 128)
+  if megapixels notin 1 .. MaxDecodePixels div 1_000_000:
+    quit("PIXERVER_MAX_IMAGE_MEGAPIXELS must be between 1 and " & $(MaxDecodePixels div 1_000_000), 2)
+  decodePixelLimit = megapixels * 1_000_000
   let manager = newJobManager(workers, retention, maxPending)
+  manager.maxPendingPerTenant = max(1, envInt("PIXERVER_MAX_PENDING_PER_TENANT",
+                                              manager.maxPendingPerTenant))
   manager.retryDelays = retryDelays
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
   app.keepOriginals = getEnv("PIXERVER_KEEP_ORIGINALS").strip().toLowerAscii() notin
@@ -189,4 +210,6 @@ proc runService*() =
   mountApi(s, app)
   echo "pixerver2: ", workers, " workers, data in ", dataDir,
     (if HeicSupported: "" else: ", built without HEIC input")
+  when defined(posix):
+    asyncCheck stopOnRequest(manager)
   waitFor s.start()

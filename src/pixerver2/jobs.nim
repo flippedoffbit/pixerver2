@@ -12,14 +12,14 @@
 ##
 ## A job with writes that failed is tried again after `retryDelays`, for the
 ## missing writes only. The upload is kept until the job is done and its
-## callback was sent or given up.
+## callback was sent or given up. Callbacks are tried again after the same delays.
 ##
 ## Results are kept in memory for `retention` after they finish, for polling.
 ## When the request named a callback URL, the final result is POSTed there
 ## (with the tenant's callback bearer token) by a small pool of callback
 ## threads, retried with backoff.
 
-import std/[asyncdispatch, atomics, json, os, strutils, tables, times]
+import std/[asyncdispatch, atomics, deques, json, os, strutils, tables, times]
 
 import pixerver2/curl
 import pixerver2/httpout
@@ -61,6 +61,9 @@ type
     callbackStatus*: CallbackStatus
     callbackAttempts*: int
     callbackError*: string
+    callbackRounds: int ## retries scheduled so far, each with a few quick tries
+    callbackBase: int   ## attempts before this round
+    callbackNextAt: Time
     stored: JsonNode ## restored from the state database after a restart
     queued: bool     ## has a row in the database's queue
 
@@ -105,6 +108,7 @@ type
     jobId: string
     report: JobReport
     delivered: bool
+    temporary: bool ## a failed callback may work later
     attempts: int
     error: string
 
@@ -121,15 +125,21 @@ type
     parsing: Table[string, Future[ref FormParts]]
     saving: Table[string, Future[string]] ## uploads being saved; completed with the error
     pending: int
+    pendingBy: CountTable[string]             ## the same per tenant
+    backlog: Table[string, Deque[WorkItem]]   ## per tenant, not yet given to a worker
+    turns: Deque[string]                      ## tenants with a backlog, next one first
+    dispatched: int                           ## given to the workers and not finished
     running: bool
     retention*: Duration
     maxPending*: int
+    maxPendingPerTenant*: int ## so that one tenant cannot fill the queue
     callbackDelaysMs*: seq[int] ## waits before each retry
     callbackTimeoutMs*: int
     allowPrivateNetworks*: bool ## let callbacks reach private addresses
     retryDelays*: seq[Duration] ## waits before each further attempt
     rebuild: RebuildProc
     waiting: Table[string, Time] ## jobs between attempts
+    callbacksWaiting: Table[string, Time] ## finished jobs whose callback is tried again
     db*: StateDb ## when set, job records are saved for polling across restarts
 
 const
@@ -219,6 +229,8 @@ proc callbackJson(rec: JobRecord): JsonNode =
   result = %*{"status": $rec.callbackStatus, "attempts": rec.callbackAttempts}
   if rec.callbackError.len > 0:
     result["error"] = %rec.callbackError
+  if rec.callbackNextAt != Time():
+    result["nextAttemptAt"] = isoTime(rec.callbackNextAt)
 
 proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
   ## Public view of a job. Never includes resolved keys or credentials.
@@ -317,8 +329,10 @@ proc deliver(item: CallbackItem): WorkEvent =
     pins = resolvePins(item.url,
       resolveDestination(NetPolicy(allowPrivate: item.allowPrivate), item.url, "callbackUrl"))
   except NetPolicyError as e:
-    result.error = e.msg # a refusal will not change on retry
+    result.error = e.msg
+    result.temporary = e of ResolveError # a refusal will not change on retry
     return
+  result.temporary = true
   let headers = newHttpHeaders({"Content-Type": "application/json",
                                 "X-Pixerver-Job": item.jobId})
   if item.token.len > 0:
@@ -349,15 +363,20 @@ proc callbackLoop() {.thread.} =
     try:
       event = deliver(item)
     except CatchableError as e:
-      event = WorkEvent(kind: eventCallbackDone, jobId: item.jobId,
+      event = WorkEvent(kind: eventCallbackDone, jobId: item.jobId, temporary: true,
                         error: "callback failed: " & e.msg)
     workEvents.send(event)
 
 proc queueCallback(m: JobManager; rec: JobRecord) =
   rec.callbackStatus = callbackPending
+  rec.callbackNextAt = Time()
+  rec.callbackBase = rec.callbackAttempts
+  var delays = m.callbackDelaysMs
+  if rec.queued and m.rebuild != nil and m.retryDelays.len > 0 and delays.len > 2:
+    delays.setLen(2) # the retry queue takes over from there and blocks no thread
   callbackQueue.send(CallbackItem(
     jobId: rec.id, url: rec.callback.url, token: rec.callback.token,
-    body: $rec.toJson(includeCallback = false), delaysMs: m.callbackDelaysMs,
+    body: $rec.toJson(includeCallback = false), delaysMs: delays,
     timeoutMs: m.callbackTimeoutMs, allowPrivate: m.allowPrivateNetworks))
 
 # ---------------------------------------------------------------------------
@@ -399,8 +418,39 @@ proc settle(m: JobManager; rec: JobRecord; report: JobReport) =
   if rec.callback.url.len > 0:
     m.queueCallback(rec)
   m.persist(rec)
+  if rec.callback.url.len > 0 and rec.queued:
+    # From here on, the entry counts the rounds of callbacks.
+    try: m.db.scheduleRetry(rec.id, 0, 0, 0)
+    except StateDbError as e: echo "pixerver2: could not save job ", rec.id, ": ", e.msg
   if rec.callback.url.len == 0:
     m.dequeue(rec)
+
+proc dispatch(m: JobManager) =
+  ## Gives work to the workers, one job per tenant in turn. Only a little more
+  ## than they can take at once, so that a tenant with one photo does not wait
+  ## for another one's thousand.
+  while m.turns.len > 0 and m.dispatched < 2 * m.workers.len:
+    let tenant = m.turns.popFirst()
+    workQueue.send(m.backlog[tenant].popFirst())
+    inc m.dispatched
+    if m.backlog[tenant].len > 0:
+      m.turns.addLast(tenant)
+    else:
+      m.backlog.del(tenant)
+
+proc addWork(m: JobManager; item: sink WorkItem) =
+  let tenant = item.plan.tenantId
+  if tenant notin m.backlog:
+    m.backlog[tenant] = initDeque[WorkItem]()
+    m.turns.addLast(tenant)
+  m.backlog[tenant].addLast(item)
+  m.dispatch()
+
+proc countPending(m: JobManager; tenantId: string; change: int) =
+  m.pending += change
+  m.pendingBy.inc(tenantId, change)
+  if m.pendingBy[tenantId] <= 0:
+    m.pendingBy.del(tenantId)
 
 const
   MaxStarts = 3
@@ -427,9 +477,9 @@ proc resume(m: JobManager; rec: JobRecord; saved: QueuedJob; rebuild: RebuildPro
       try: size = getFileSize(path)
       except OSError: discard
       if size == saved.bytes:
-        inc m.pending
-        workQueue.send(WorkItem(plan: plan, previous: rec.report, path: path,
-                                mayRetry: rec.attempts < m.retryDelays.len))
+        m.countPending(rec.tenantId, 1)
+        m.addWork(WorkItem(plan: plan, previous: rec.report, path: path,
+                           mayRetry: rec.attempts < m.retryDelays.len))
         return
       problem = "the upload was lost; submit it again"
   var report = rec.report # keeps what an earlier attempt stored
@@ -444,6 +494,11 @@ proc retryLater(m: JobManager; rec: JobRecord; report: JobReport): bool =
   if not rec.queued or m.rebuild == nil or not report.canRetry() or
       rec.attempts > m.retryDelays.len or m.waiting.len >= m.maxPending:
     return false
+  var sameTenant = 0
+  for id in m.waiting.keys:
+    if m.jobs[id].tenantId == rec.tenantId: inc sameTenant
+  if sameTenant >= m.maxPendingPerTenant:
+    return false
   rec.report = report
   rec.status = statusQueued
   rec.nextAttemptAt = getTime() + m.retryDelays[rec.attempts - 1]
@@ -456,9 +511,31 @@ proc retryLater(m: JobManager; rec: JobRecord; report: JobReport): bool =
   m.persist(rec)
   true
 
+proc callbackLater(m: JobManager; rec: JobRecord): bool =
+  ## Schedules another round for a callback that was not delivered.
+  if not rec.queued or m.rebuild == nil or rec.callbackRounds >= m.retryDelays.len:
+    return false
+  let now = getTime()
+  rec.callbackNextAt = now + m.retryDelays[rec.callbackRounds]
+  inc rec.callbackRounds
+  m.callbacksWaiting[rec.id] = rec.callbackNextAt
+  try:
+    m.db.scheduleRetry(rec.id, rec.callbackRounds, now.toUnixMs(), rec.callbackNextAt.toUnixMs())
+  except StateDbError as e:
+    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+  true
+
 proc retryDue(m: JobManager) =
   let now = getTime()
   var due: seq[string]
+  for id, at in m.callbacksWaiting:
+    if at <= now: due.add id
+  for id in due:
+    m.callbacksWaiting.del(id)
+    let rec = m.jobs.getOrDefault(id)
+    if rec != nil:
+      m.queueCallback(rec)
+  due.setLen(0)
   for id, at in m.waiting:
     if at <= now: due.add id
   if due.len == 0:
@@ -534,7 +611,14 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
                         callback: callback, callbackStatus: callbackNone, queued: id in queue)
     m.jobs[id] = rec
     if callback.url.len > 0:
-      m.queueCallback(rec)
+      rec.callbackStatus = callbackPending
+      rec.callbackAttempts = view["callback"]{"attempts"}.getInt()
+      rec.callbackRounds = queue[id].attempts
+      if queue[id].nextAttemptAt > 0:
+        rec.callbackNextAt = fromUnixMs(queue[id].nextAttemptAt)
+        m.callbacksWaiting[id] = rec.callbackNextAt
+      else:
+        m.queueCallback(rec)
     else:
       m.dequeue(rec)
     if changed:
@@ -571,21 +655,26 @@ proc handle(m: JobManager; event: WorkEvent) =
       try: m.db.countStart(rec.id)
       except StateDbError as e: echo "pixerver2: could not save job ", rec.id, ": ", e.msg
   of eventFinished:
-    dec m.pending
+    m.countPending(rec.tenantId, -1)
+    dec m.dispatched
+    m.dispatch()
     inc rec.attempts
     rec.lastAttemptAt = getTime()
     if not m.retryLater(rec, event.report):
       m.settle(rec, event.report)
   of eventCallbackAttempt:
-    rec.callbackAttempts = event.attempts
+    rec.callbackAttempts = rec.callbackBase + event.attempts
   of eventCallbackDone:
-    rec.callbackAttempts = event.attempts
+    rec.callbackAttempts = rec.callbackBase + event.attempts
     rec.callbackError = event.error
-    rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
+    let again = not event.delivered and event.temporary and m.callbackLater(rec)
+    if not again:
+      rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
     if rec.stored != nil: # finished before a restart
       rec.stored["callback"] = rec.callbackJson()
     m.persist(rec)
-    m.dequeue(rec)
+    if not again:
+      m.dequeue(rec)
 
 proc prune(m: JobManager) =
   let cutoff = getTime() - m.retention
@@ -646,7 +735,8 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   uploadQueue.open()
   parsedForms.open()
   result = JobManager(jobs: initTable[string, JobRecord](), retention: retention,
-                      maxPending: maxPending, running: true,
+                      maxPending: maxPending, maxPendingPerTenant: max(1, maxPending div 2),
+                      running: true,
                       callbackDelaysMs: @[1_000, 5_000, 30_000],
                       callbackTimeoutMs: 10_000,
                       retryDelays: @[initDuration(minutes = 1), initDuration(minutes = 5),
@@ -674,11 +764,13 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
   m.prune()
   if m.pending >= m.maxPending:
     raise newException(QueueFullError, "too many jobs are queued; retry later")
+  if m.pendingBy[plan.tenantId] >= m.maxPendingPerTenant:
+    raise newException(QueueFullError, "this tenant has too many jobs queued; retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      createdAt: getTime(), callback: callback)
   if m.db != nil and request.len > 0:
     let bytes = upload[].len
-    inc m.pending # counts while it is being saved
+    m.countPending(plan.tenantId, 1) # also while it is being saved
     try:
       let saved = newFuture[string]("saveUpload")
       m.saving[result.id] = saved
@@ -689,13 +781,13 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
         raise newException(StateDbError, problem)
       m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, bytes)
     except StateDbError:
-      dec m.pending
+      m.countPending(plan.tenantId, -1)
       raise
     result.queued = true
     result.maxRetries = m.retryDelays.len
     m.jobs[result.id] = result
-    workQueue.send(WorkItem(plan: plan, path: m.db.uploadPath(result.id),
-                            mayRetry: m.rebuild != nil and m.retryDelays.len > 0))
+    m.addWork(WorkItem(plan: plan, path: m.db.uploadPath(result.id),
+                       mayRetry: m.rebuild != nil and m.retryDelays.len > 0))
     return
   # One copy into shared memory; the channel then only carries the pointer
   # (sending the string itself would copy it twice more).
@@ -706,8 +798,8 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
     copyMem(buffer, addr upload[][0], len)
   m.jobs[result.id] = result
   m.persist(result)
-  inc m.pending
-  workQueue.send(WorkItem(plan: plan, data: buffer, len: len))
+  m.countPending(plan.tenantId, 1)
+  m.addWork(WorkItem(plan: plan, data: buffer, len: len))
 
 proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
              data: sink string; request = ""): Future[JobRecord] =
@@ -726,14 +818,29 @@ proc find*(m: JobManager; tenantId, jobId: string): JobRecord =
   let rec = m.jobs.getOrDefault(jobId)
   if rec != nil and rec.tenantId == tenantId: rec else: nil
 
+proc noteCleanStop*(m: JobManager) =
+  ## To be called right before the process ends on request. Running jobs start
+  ## again with the next one.
+  if m.db == nil:
+    return
+  var running: seq[string]
+  for id, rec in m.jobs:
+    if rec.queued and rec.status == statusRunning: running.add id
+  try: m.db.noteCleanStop(running)
+  except StateDbError as e: echo "pixerver2: could not note the stop: ", e.msg
+
 proc shutdown*(m: JobManager) =
-  ## Stops accepting work, lets workers finish their current job and joins them.
+  ## Stops accepting work, lets workers finish what they were given and joins
+  ## them. Work they were not given yet is only kept by the database.
   if not m.running:
     return
   m.running = false
   for _ in 0 ..< m.workers.len:
     workQueue.send(WorkItem())
   joinThreads(m.workers)
+  for items in m.backlog.mvalues:
+    for item in items:
+      if item.data != nil: deallocShared(item.data)
   stopping.store(true) # pending callback retries give up
   for _ in 0 ..< m.callbackThreads.len:
     callbackQueue.send(CallbackItem())
