@@ -2,6 +2,15 @@
 ##
 ##   PIXERVER_HOST                 listen address (default 0.0.0.0)
 ##   PIXERVER_PORT                 listen port (default 8080)
+##   PIXERVER_SOCKET               listen on this Unix socket instead
+##   PIXERVER_SOCKET_MODE          its permissions (default 600; 660 lets the
+##                                 group of a web server connect)
+##   PIXERVER_PROTOCOL             "http" (default) or "fastcgi", for a web
+##                                 server in front. Started with a listening
+##                                 socket as standard input, as FastCGI process
+##                                 managers do, it serves FastCGI on that.
+##   FCGI_WEB_SERVER_ADDRS         addresses that may connect with FastCGI over
+##                                 TCP, separated by commas (default: any)
 ##   PIXERVER_DATA_DIR             root for the directory backend (default ./data)
 ##   PIXERVER_ADMIN_TOKEN          the operator's token; enables the admin API,
 ##                                 which onboards tenants
@@ -30,12 +39,13 @@
 ##   pixerver2 token ...     sign an upload token, as a tenant's backend does
 ##   pixerver2 formats       list the image formats of this build
 ##   pixerver2 hardware      try the experimental hardware encoders
-##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
+##   pixerver2 healthcheck   exit 0 when GET /health answers 200 on PIXERVER_PORT
+##                           or PIXERVER_SOCKET, in PIXERVER_PROTOCOL
 ##                           (for container images without a shell or curl)
 ##   pixerver2 version       print the version
 ##   pixerver2 help          list the subcommands
 
-import std/[asyncdispatch, cpuinfo, httpclient, json, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, json, nativesockets, net, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -44,6 +54,7 @@ const Version* = NimblePkgVersion
 
 import pixerver2/api
 import pixerver2/cli
+import pixerver2/fastcgi
 from pixerver2/imagecodecs/avif import tryHardware
 from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit
 import pixerver2/imagecodecs/hardware
@@ -73,15 +84,34 @@ proc envInt(name: string; default: int): int =
   except ValueError:
     quit("invalid integer in " & name & ": " & raw, 2)
 
+proc protocolSetting(): string =
+  result = getEnv("PIXERVER_PROTOCOL").strip().toLowerAscii()
+  if result notin ["", "http", "fastcgi"]:
+    quit("PIXERVER_PROTOCOL must be http or fastcgi", 2)
+
 proc healthcheck(): int =
-  let port = envInt("PIXERVER_PORT", 8080)
-  let client = newHttpClient(timeout = 2000)
+  ## Asks the running service the way a web server or client would.
+  let path = getEnv("PIXERVER_SOCKET").strip()
+  var sock: Socket
   try:
-    if client.get("http://127.0.0.1:" & $port & "/health").code == Http200: 0 else: 1
+    if path.len > 0:
+      when defined(posix):
+        sock = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, nativesockets.IPPROTO_NONE)
+        sock.connectUnix(path)
+      else:
+        return 1
+    else:
+      sock = newSocket()
+      sock.connect("127.0.0.1", Port(envInt("PIXERVER_PORT", 8080)), timeout = 2000)
+    if protocolSetting() == "fastcgi":
+      return if sock.fastcgiCall("GET", "/health", timeoutMs = 2000).code == 200: 0 else: 1
+    sock.send("GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+    let status = sock.recv(12, timeout = 2000)
+    return if status.startsWith("HTTP/1.") and status.endsWith(" 200"): 0 else: 1
   except CatchableError:
-    1
+    return 1
   finally:
-    client.close()
+    if sock != nil: sock.close()
 
 when defined(posix):
   var stopRequested {.volatile.}: bool
@@ -209,7 +239,25 @@ proc runService*() =
     except CatchableError as e:
       quit("could not load PIXERVER_TENANTS_FILE: " & e.msg, 2)
   # Leave room for multipart framing and the JSON spec on top of the file.
-  let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024)
+  let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024,
+                    unixPath = getEnv("PIXERVER_SOCKET").strip())
+  let protocol = protocolSetting()
+  s.fastcgi = protocol == "fastcgi"
+  if listeningSocket(0):
+    # A FastCGI process manager, such as spawn-fcgi, opened the socket.
+    s.inheritedFd = 0
+    s.fastcgi = protocol != "http"
+  let mode = getEnv("PIXERVER_SOCKET_MODE", "600").strip()
+  try:
+    s.unixMode = fromOct[int](mode)
+    if mode.len notin 3 .. 4 or s.unixMode notin 0o600 .. 0o777 or (s.unixMode and 0o111) != 0:
+      raise newException(ValueError, "")
+  except ValueError:
+    quit("PIXERVER_SOCKET_MODE must be permissions such as 600 or 660", 2)
+  if s.fastcgi:
+    for address in getEnv("FCGI_WEB_SERVER_ADDRS").split(','):
+      if address.strip().len > 0:
+        s.allowedPeers.add address.strip()
   mountApi(s, app)
   echo "pixerver2: ", workers, " workers, data in ", dataDir,
     (if HeicSupported: "" else: ", built without HEIC input")

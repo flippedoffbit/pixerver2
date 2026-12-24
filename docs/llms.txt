@@ -16,6 +16,8 @@
 - Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; use the storage or a CDN for that.
 - Three credentials: the operator's admin token onboards tenants; a tenant token (`pxt_...`, on the tenant's backend) sets its signing secrets, limits and keys and reads all its jobs; an upload token (a JWT signed with HS256 by that backend) lets a user upload one file directly.
 - Upload tokens: the claims are `jti` (the tenant's own unique name for the upload: usable once, the start of every stored file's name, and what it polls by), `exp`, optionally `reference`, `maxBytes`, `nbf`, and the request itself. Requests with one need the header `X-Pixerver-Tenant`. There is no other way to upload.
+- Deployment: it speaks plain HTTP, or FastCGI with `PIXERVER_PROTOCOL=fastcgi`, on a port or a Unix socket (`PIXERVER_SOCKET`), and has to run behind a web server with HTTPS. The repository has tested files for nginx, Caddy, Docker Compose and systemd in `deploy/`. One process per state database: no per-request CGI and no process managers that start several copies.
+- It never serves files. A web server serves what the `directory` backend stores; with `publicBaseUrl` in that backend's config, job reports name each file's URL.
 - Security: tokens are checked before an upload is read, credentials are never part of a request, tenant tokens are stored as SHA-256 only, and outbound requests to private networks are refused by default. Run it behind HTTPS.
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 
@@ -68,6 +70,7 @@ Common mistakes: sending the request as a form field (it belongs in the token); 
 - [Examples and use cases](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/examples.md): direct uploads with signed tokens, websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript clients, callbacks
 - [Jobs API](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/api.md): upload tokens, requests, output settings, callbacks
 - [Configuration](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/configuration.md): environment variables, tenants, tenant tokens, signing secrets, keys, HTTPS, experimental hardware encoding
+- [Deploying](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/deploying.md): nginx, Caddy, Docker Compose, systemd, FastCGI, serving stored images with one address for AVIF, WebP and JPEG
 - [Storage](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/storage.md): S3, GCS, Azure, HTTP, FTP, SFTP, local directory
 - [Building](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/building.md): build.sh, container image, HEIC, releases, troubleshooting
 

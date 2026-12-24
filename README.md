@@ -227,6 +227,7 @@ flowchart LR
 | [Building](docs/building.md) | `build.sh`, container image, HEIC, releases, updating libraries, troubleshooting |
 | [Jobs API](docs/api.md) | upload tokens, requests, output settings, watermarks, callbacks |
 | [Configuration](docs/configuration.md) | environment variables, tenants, tokens, secrets and keys, [hardware encoding](docs/configuration.md#hardware-encoding-experimental) (untested) |
+| [Deploying](docs/deploying.md) | HTTPS in front with nginx or Caddy, Docker Compose, systemd, FastCGI, serving the stored images |
 | [Storage](docs/storage.md) | every backend and its settings |
 | [Architecture](docs/architecture.md) | life of a request, source layout, tests, [examples](docs/architecture.md#examples) such as a CSV checker and a server that issues upload tokens |
 

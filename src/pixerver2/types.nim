@@ -32,6 +32,8 @@ type
   BodyReader*   = proc(ctx: Context): Future[bool] {.gcsafe.}
     ## Reads the request body into `ctx.req.body`. Yields false when that
     ## failed and the client has already been answered.
+  Responder*    = proc(status: HttpCode; body: string; headers: HttpHeaders): Future[void] {.gcsafe.}
+    ## Sends the answer where it is not plain HTTP on `req.client`.
 
   ContextObj* = object
     req*:          Request
@@ -43,6 +45,7 @@ type
     responded*:    bool
     responseHeaders*: HttpHeaders ## added to whatever is sent; nil for none
     bodyReader*:   BodyReader               # set while the body is still unread
+    responder*:    Responder                # nil: HTTP on the request's socket
     # internal middleware chain
     chain*:        seq[MiddlewareFn]
     chainIdx*:     int

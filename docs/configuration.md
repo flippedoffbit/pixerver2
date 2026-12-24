@@ -10,6 +10,10 @@ secrets and storage settings.
 |---|---|---|
 | `PIXERVER_HOST` | `0.0.0.0` | listen address |
 | `PIXERVER_PORT` | `8080` | listen port |
+| `PIXERVER_SOCKET` | unset | listen on this Unix socket instead, for a web server on the same machine |
+| `PIXERVER_SOCKET_MODE` | `600` | permissions of that socket; `660` lets the group of the web server connect |
+| `PIXERVER_PROTOCOL` | `http` | `fastcgi` to speak [FastCGI](deploying.md#fastcgi) to a web server instead |
+| `FCGI_WEB_SERVER_ADDRS` | unset | with FastCGI over TCP: the only addresses that may connect, separated by commas |
 | `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
 | `PIXERVER_ADMIN_TOKEN` | unset | your token as the operator: enables `/admin/v1`, where [tenants](#tenants) are onboarded (at least 24 characters) |
 | `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys, jobs and the queue; `off` keeps everything in memory, and a restart loses it |
@@ -73,15 +77,10 @@ its own database and route each tenant to a fixed one.
 
 ## Behind HTTPS
 
-Users talk to the service directly, and tokens travel in headers, so put it
-behind a reverse proxy that speaks HTTPS, such as Caddy or nginx, and let only
-the proxy reach its port (`PIXERVER_HOST=127.0.0.1`). The proxy has to:
-
-- accept request headers of 16 KB, because an upload token can be 15 KB;
-- accept bodies as large as `PIXERVER_MAX_UPLOAD_MB`, without a short timeout;
-- pass `Authorization` and `X-Pixerver-Tenant` on unchanged.
-
-You may keep `/admin/v1` away from the internet in the proxy: only you need it.
+Users talk to the service directly, and tokens travel in headers, so it has to
+run behind a web server that speaks HTTPS. [Deploying](deploying.md) has working
+files for nginx and Caddy, over HTTP or FastCGI, and for serving the stored
+images.
 
 ## Hardware encoding (experimental)
 

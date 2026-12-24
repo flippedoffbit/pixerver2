@@ -13,6 +13,7 @@ Read next, depending on the task:
 
 - a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
 - how the parts fit together: `docs/architecture.md`
+- running it behind a web server: `docs/deploying.md` and `deploy/`
 - the build: `docs/building.md`
 - what a job request is meant to be: `basetoken.json`, the owner's own example of
   a base token. The request is a signed contract: a tenant's backend adds the
@@ -108,6 +109,11 @@ the tenant's backend.
 - Outbound connections go through `httpout` or `curl`, which enforce the
   network policy.
 - Keep the programs in `examples/` working; they document the web toolkit.
+- The files in `deploy/` are what people copy. After changing one, or how the
+  service listens, run `scripts/deploy-test.sh IMAGE` on a Linux machine with Docker.
+  Don't describe a web server setup in the docs that was not run.
+- HTTP and FastCGI end in the same router (`server.nim`). A route or check must
+  not depend on which one a request came by.
 - Hardware encoding (`imagecodecs/hardware.nim`) is experimental. Do not describe
   an encoder as working unless it was run on that hardware.
 

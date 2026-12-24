@@ -1,0 +1,52 @@
+# pixerver2 as a systemd service, for a web server on the same machine.
+#
+#   install -m 755 pixerver2 /usr/local/bin/pixerver2
+#   useradd --system --user-group --shell /usr/sbin/nologin pixerver
+#   install -m 600 /dev/null /etc/pixerver2.env     # then: PIXERVER_ADMIN_TOKEN=...
+#   cp deploy/systemd/pixerver2.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now pixerver2
+#
+# Checked with systemd-analyze verify; see docs/deploying.md for what was run.
+
+[Unit]
+Description=pixerver2 image upload pipeline
+Documentation=https://flippedoffbit.github.io/pixerver2/deploying.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pixerver
+Group=pixerver
+# PIXERVER_ADMIN_TOKEN and other settings that are secret, readable by root only.
+EnvironmentFile=/etc/pixerver2.env
+Environment=PIXERVER_DATA_DIR=/var/lib/pixerver2
+Environment=PIXERVER_HOST=127.0.0.1
+# For a Unix socket in place of the port, and FastCGI in place of HTTP:
+#Environment=PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock
+#Environment=PIXERVER_SOCKET_MODE=660
+#Environment=PIXERVER_PROTOCOL=fastcgi
+ExecStart=/usr/local/bin/pixerver2
+Restart=on-failure
+RestartSec=2
+# /var/lib/pixerver2 and /run/pixerver2, owned by the service's user.
+StateDirectory=pixerver2
+RuntimeDirectory=pixerver2
+# Stored files are readable by the web server; the database and kept
+# originals get stricter permissions from the service itself.
+UMask=0022
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
