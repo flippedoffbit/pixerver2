@@ -6,8 +6,11 @@ Guidance for coding agents and people working in this repository.
 
 `pixerver2` is an open source image upload pipeline that small developers host
 themselves, and a command line converter, in Nim, shipped as one static binary.
-Its main promise is that anyone can add a codec or file type as a folder in
-`extensions/`.
+A tenant's users upload straight to it with a token that the tenant's backend
+signed; it converts, writes to the tenant's storage and reports. It runs behind
+a web server with HTTPS, speaking HTTP or FastCGI to it, and never serves files
+itself. Its main promise is that anyone can add a codec or file type as a folder
+in `extensions/`.
 
 Read next, depending on the task:
 
@@ -24,7 +27,8 @@ Read next, depending on the task:
   the storage that suits it, such as the original to cold archive storage and
   thumbnails straight to the CDN's bucket. Don't merge them into one shared list.
   The service only writes: it never serves or reads back stored files, so don't
-  add downloads, resizing by URL or reprocessing of stored originals. New request
+  add downloads, resizing by URL or reprocessing of stored originals. Serving is
+  the storage's, a CDN's or the web server's job; `deploy/` shows the last one. New request
   features should fit it. Its key names are placeholders. Don't delete or
   "clean up" this file.
 
@@ -39,6 +43,7 @@ Read next, depending on the task:
 ./build.sh test            # everything; needed before finishing a change
 ./build.sh new NAME        # start a format
 ./build.sh notices         # after changing vendor/ or a library in extensions/
+scripts/deploy-test.sh IMAGE   # after changing deploy/: real nginx and Caddy, needs Docker
 ```
 
 The first library build takes minutes; let it finish. Use `./build.sh test`
@@ -119,7 +124,8 @@ the tenant's backend.
 
 ## Tests
 
-- HTTP parsing: `tests/test1.nim` and `tests/test_server.nim`.
+- HTTP parsing: `tests/test1.nim` and `tests/test_server.nim`; FastCGI:
+  `tests/test_fastcgi.nim`. A check on how requests are read belongs in both.
 - Service behavior: `tests/test_service.nim` (in-process) and
   `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.

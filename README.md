@@ -25,12 +25,16 @@ themselves. Your users upload a picture straight to it. It makes every format
 and size you asked for, writes them to your storage and tells your backend what
 happened. One server takes several apps or clients, each as its own tenant.
 
+It runs behind nginx or Caddy, over HTTP or FastCGI, and the [files for
+that](docs/deploying.md) are included: HTTPS, Docker Compose, systemd, and
+serving the stored images with one address that answers AVIF, WebP or JPEG.
+
 It is also a command line converter, and a codec platform you extend by adding
 a folder.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>One file to deploy</b><br>Codecs, TLS, SFTP and SQLite are compiled in. The container image holds no shell and no libc.</td>
+    <td width="33%" valign="top"><b>One file to deploy</b><br>Codecs, TLS, SFTP and SQLite are compiled in. The container image holds no shell and no libc. <a href="docs/deploying.md">Tested configs</a> put it behind nginx or Caddy.</td>
     <td width="33%" valign="top"><b>Your formats too</b><br>One Nim file adds a format to the service and the command line. C and C++ libraries work as well.</td>
     <td width="33%" valign="top"><b>Made for untrusted uploads</b><br>Every upload needs a token signed by your backend that says what to do with it. It works once and is checked before the upload is read.</td>
   </tr>
@@ -110,6 +114,10 @@ docker run -p 8080:8080 -e PIXERVER_ADMIN_TOKEN -v pixerver-data:/data pixerver2
 
 </details>
 
+> [!IMPORTANT]
+> On the internet it needs a web server with HTTPS in front. [Deploying](docs/deploying.md)
+> has the files for nginx and Caddy, with Docker Compose or systemd.
+
 <details>
 <summary><b>Send a first upload: one file, two formats, two sizes</b></summary>
 
@@ -161,6 +169,8 @@ covers callbacks, watermarks, crops and every setting.
 - **Your own storage:** deliver to [S3, R2 or MinIO](docs/examples.md#deliver-to-s3-r2-or-minio),
   Google Cloud, Azure, FTP or SFTP, and get [a callback](docs/examples.md#get-a-callback).
 - **Several apps or clients on one server,** [kept apart](docs/examples.md#several-clients).
+- **A small server of your own:** [nginx or Caddy in front](docs/deploying.md), which also
+  [serves the images](docs/deploying.md#serving-the-images), cached for a year.
 - **Unusual file types:** [add yours](docs/adding-a-format.md) and it works everywhere.
 
 Not for resizing while a visitor waits, video, or Windows.

@@ -99,11 +99,12 @@ a { color: var(--accent); }
 <main>
 <header><img src="assets/banner.svg" alt="pixerver2: self-hosted image upload pipeline, in one small static binary"></header>
 <h1>Image uploads on your own server, converted to AVIF, WebP and JPEG XL</h1>
-<p class="lead">Your users upload a picture straight to pixerver2, with a token that your backend signed. It makes every format and size you asked for, writes them to your storage and tells your backend what happened. It is a single small program with an HTTP API and a command line, free and open source under the MIT license.</p>
+<p class="lead">Your users upload a picture straight to pixerver2, with a token that your backend signed. It makes every format and size you asked for, writes them to your storage and tells your backend what happened. It is a single small program with an HTTP API and a command line, free and open source under the MIT license. It runs behind nginx or Caddy, and the <a href="deploying.html">files for that</a> are included.</p>
 <ul class="facts">
   <li><b>Direct uploads</b> with <a href="api.html#upload-tokens">signed upload tokens</a> that work once. Several apps or clients share one server, each as its own tenant.</li>
   <li><b>Reads and writes</b> JPEG, PNG, WebP, AVIF, JPEG XL and QOI. Reads HEIC when built with it.</li>
   <li><b>Delivers to</b> S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder.</li>
+  <li><b>Easy to put online</b> <a href="deploying.html">Tested configs</a> for nginx and Caddy, over HTTP or FastCGI, with Docker Compose or systemd. They also serve the stored images, one address for AVIF, WebP and JPEG.</li>
   <li><b>Yours to extend</b> <a href="adding-a-format.html">Add an image codec or file type</a> as one folder, in Nim, C or C++.</li>
 </ul>
 

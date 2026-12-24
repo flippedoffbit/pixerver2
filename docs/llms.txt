@@ -1,6 +1,6 @@
 # pixerver2
 
-> Open source, self-hosted image upload pipeline for small developers: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI files in any number of sizes, delivered to S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder. One program with a multi-tenant HTTP API and a command line, written in Nim. New image codecs and file types are added as a folder. MIT license.
+> Open source, self-hosted image upload pipeline for small developers: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI files in any number of sizes, delivered to S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder. One program with a multi-tenant HTTP API and a command line, written in Nim. It runs behind nginx or Caddy, over HTTP or FastCGI, and the repository has tested files for that. New image codecs and file types are added as a folder. MIT license.
 
 ## Facts
 
@@ -13,11 +13,10 @@
 - Retries: writes that failed are tried again up to 3 times, after 1, 5 and 30 minutes (`PIXERVER_JOB_RETRY_MIN`); the callback waits for the final result, and an undelivered one is tried again with the same delays. Reports list every write in `passed` or `failed`, and `retry` has the count and the last and next time. Reports are kept for `PIXERVER_JOB_RETENTION_DAYS` (1).
 - Limits: images up to 128 megapixels (`PIXERVER_MAX_IMAGE_MEGAPIXELS`); 1000 waiting jobs, half of them for one tenant (`PIXERVER_MAX_PENDING_JOBS`, `PIXERVER_MAX_PENDING_PER_TENANT`), then 503. Tenants take turns.
 - Originals: every readable upload is kept: in the backend named in `keepOriginal`, or else in a private folder on the server. `"keepOriginal": false` turns it off for a request, `PIXERVER_KEEP_ORIGINALS=false` for the service.
-- Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; use the storage or a CDN for that.
+- Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; the storage, a CDN or the web server in front does that.
 - Three credentials: the operator's admin token onboards tenants; a tenant token (`pxt_...`, on the tenant's backend) sets its signing secrets, limits and keys and reads all its jobs; an upload token (a JWT signed with HS256 by that backend) lets a user upload one file directly.
 - Upload tokens: the claims are `jti` (the tenant's own unique name for the upload: usable once, the start of every stored file's name, and what it polls by), `exp`, optionally `reference`, `maxBytes`, `nbf`, and the request itself. Requests with one need the header `X-Pixerver-Tenant`. There is no other way to upload.
 - Deployment: it speaks plain HTTP, or FastCGI with `PIXERVER_PROTOCOL=fastcgi`, on a port or a Unix socket (`PIXERVER_SOCKET`), and has to run behind a web server with HTTPS. The repository has tested files for nginx, Caddy, Docker Compose and systemd in `deploy/`. One process per state database: no per-request CGI and no process managers that start several copies.
-- It never serves files. A web server serves what the `directory` backend stores; with `publicBaseUrl` in that backend's config, job reports name each file's URL.
 - Security: tokens are checked before an upload is read, credentials are never part of a request, tenant tokens are stored as SHA-256 only, and outbound requests to private networks are refused by default. Run it behind HTTPS.
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 
@@ -64,6 +63,28 @@ Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on por
 Files are stored as `{uploadId}/{output}/{resolution}.{ext}`.
 
 Common mistakes: sending the request as a form field (it belongs in the token); a `jti` that was used before; leaving out `X-Pixerver-Tenant`; giving a browser the tenant token or the signing secret; "configKey" is the name of a key and not the settings themselves; every name in "resolutions" and "destinationBackends" has to be defined in the same request; a 400 answer says what is wrong.
+
+## Putting it online
+
+It has to run behind a web server with HTTPS, because users upload to it directly. Files to copy are in [deploy/](https://github.com/flippedoffbit/pixerver2/tree/main/deploy): `compose.yaml` with a `Caddyfile`, `nginx/pixerver2.conf`, `nginx/pixerver2-fastcgi.conf`, `systemd/pixerver2.service`.
+
+The web server has to: be the only one that reaches the service (`PIXERVER_HOST=127.0.0.1` or `PIXERVER_SOCKET`); accept request headers of 16 KB, since an upload token is one header of up to 15 KB (nginx: `large_client_header_buffers 4 32k;`); accept bodies of `PIXERVER_MAX_UPLOAD_MB` (nginx: `client_max_body_size`); pass `Authorization` and `X-Pixerver-Tenant` on; keep `/admin/` away from the internet.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_request_buffering off;
+}
+```
+
+FastCGI instead of HTTP: start with `PIXERVER_PROTOCOL=fastcgi` (and usually `PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock`, `PIXERVER_SOCKET_MODE=660`), then `include fastcgi_params; fastcgi_pass unix:/run/pixerver2/pixerver2.sock; fastcgi_request_buffering off;`. Started by `spawn-fcgi`, which hands over a listening socket as standard input, it serves FastCGI on that without the setting. Below a path prefix, the web server sets the `PATH_INFO` parameter to the path without the prefix. HTTP is the simpler choice; FastCGI adds nothing but compatibility.
+
+Serving stored images is the web server's part, and only for the `directory` backend, whose files are in `PIXERVER_DATA_DIR/tenants/TENANT/`. With `"publicBaseUrl": "https://img.example.com"` in that backend's config key, reports give each file's URL in `location`. The nginx and Caddy files serve that folder with a year of caching (a stored file never changes) and one address for every browser: `/images/avatar-42/thumb` answers AVIF, WebP or JPEG by the `Accept` header, when the request made those three with their default names.
+
+Common mistakes when deploying: leaving nginx's header limit at 8 KB (nginx then refuses large tokens itself); publishing port 8080 or `/admin/` to the internet; running two copies on one data folder (the second refuses to start); using it as per-request CGI or under a process manager that starts and stops copies; expecting the service to serve the files.
 
 ## Guides
 
