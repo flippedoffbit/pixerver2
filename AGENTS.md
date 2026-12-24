@@ -144,5 +144,8 @@ the tenant's backend.
 - `docs/` is also the website, built by Jekyll. A new guide needs a title and a
   description in `docs/_config.yml` and a link in `docs/_layouts/default.html`.
   Link to files outside `docs/` with their full GitHub address.
-- `docs/index.html` generates download and build commands. Update it when an option of
-  `build.sh` changes; it must stay one file without dependencies.
+- `docs/index.html` is the landing page and generates download and build commands.
+  Update it when an option of `build.sh` changes; it must stay one file without
+  dependencies. Its code samples are copies from `docs/examples.md` and `docs/api.md`:
+  change them together. The look of the guides is `docs/_layouts/default.html`; both
+  files carry the same colors and header, so change those in both.
