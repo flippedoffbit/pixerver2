@@ -148,13 +148,16 @@ UPLOAD=$(build/pixerver2 token --id avatar-42 request.json)
 # 4. The client's user uploads with that token, straight to the service.
 curl $API/v1/jobs -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD" -F file=@photo.jpg
 
-# 5. The client asks by its own name for the upload. Files are in data/tenants/acme/out/avatar-42/.
-curl $API/v1/jobs/avatar-42 -H "$TENANT"
+# 5. The client asks by its own name for the upload, and the answer comes when the job
+#    is finished. Files are in data/tenants/acme/out/avatar-42/.
+curl "$API/v1/jobs/avatar-42?wait=30" -H "$TENANT"
 ```
 
 An upload token is a JWT, so step 3 is [a few lines in any
 language](docs/examples.md#from-your-own-code). The [API guide](docs/api.md)
-covers callbacks, watermarks, crops and every setting.
+covers callbacks, watermarks, crops and every setting, and has [every route by who
+calls it](docs/api.md#every-route-by-who-calls-it): checking a request before
+using it, cancelling and retrying jobs, and suspending a client.
 
 </details>
 

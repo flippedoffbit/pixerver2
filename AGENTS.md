@@ -85,7 +85,12 @@ another, or add a fourth:
 - an upload token: signed by the tenant's backend, for one upload by its user.
   Its `jti` is the tenant's own name for the upload: usable once, the start of the
   stored files' names, and what the tenant polls by. It is the only way to upload,
-  and it reads only its own job.
+  and it reads only its own job. It never changes one: cancel, retry, resend and
+  delete are the tenant token's.
+
+Every route is listed by credential in `docs/api.md` and at the top of `api.nim`. A new
+route goes into both, into `docs/llms.txt`, and gets a test that the other two
+credentials are refused.
 
 The file goes from the user straight to the service; only the signing happens on
 the tenant's backend.
