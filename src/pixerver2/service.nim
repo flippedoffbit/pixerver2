@@ -3,7 +3,8 @@
 ##   PIXERVER_HOST                 listen address (default 0.0.0.0)
 ##   PIXERVER_PORT                 listen port (default 8080)
 ##   PIXERVER_DATA_DIR             root for the directory backend (default ./data)
-##   PIXERVER_ADMIN_TOKEN          enables the admin API when set
+##   PIXERVER_ADMIN_TOKEN          the operator's token; enables the admin API,
+##                                 which onboards tenants
 ##   PIXERVER_WORKERS              processing threads (default: CPU count)
 ##   PIXERVER_MAX_UPLOAD_MB        largest accepted upload (default 100)
 ##   PIXERVER_MAX_PENDING_JOBS     queued + running jobs before 503 (default 1000)
@@ -26,6 +27,7 @@
 ##
 ##   pixerver2 [serve]       run the service
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
+##   pixerver2 token ...     sign an upload token, as a tenant's backend does
 ##   pixerver2 formats       list the image formats of this build
 ##   pixerver2 hardware      try the experimental hardware encoders
 ##   pixerver2 healthcheck   exit 0 when GET /health on PIXERVER_PORT answers 200
@@ -33,7 +35,7 @@
 ##   pixerver2 version       print the version
 ##   pixerver2 help          list the subcommands
 
-import std/[asyncdispatch, cpuinfo, httpclient, json, options, os, strutils, times]
+import std/[asyncdispatch, cpuinfo, httpclient, json, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -50,10 +52,12 @@ import pixerver2/jobs
 import pixerver2/server
 import pixerver2/statedb
 import pixerver2/tenants
+import pixerver2/tokencli
 
 const Usage = """
 usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
        pixerver2 convert IN OUT...    convert image files (--help lists the options)
+       pixerver2 token REQUEST.json   sign an upload token (--help lists the options)
        pixerver2 formats              list the image formats this build reads and writes
        pixerver2 hardware             try the experimental hardware encoders
        pixerver2 healthcheck          exit 0 when the local service is healthy
@@ -104,6 +108,8 @@ proc runService*() =
       quit(healthcheck())
     of "convert":
       quit(runConvert(commandLineParams()[1 .. ^1]))
+    of "token":
+      quit(runToken(commandLineParams()[1 .. ^1]))
     of "formats":
       printFormats()
       quit(0)
@@ -188,11 +194,8 @@ proc runService*() =
       elif tenantsFile.len > 0:
         let doc = parseFile(tenantsFile)
         let count = app.tenants.loadTenants(doc)
-        app.db.transaction:
-          for id, entry in doc["tenants"].pairs:
-            app.db.saveTenant(id, entry["token"].getStr(), app.tenants.getTenant(id).allowedHosts)
-            for name in app.tenants.getTenant(id).keyNames():
-              app.db.saveKey(id, name, app.tenants.getTenant(id).getKey(name).get())
+        for id in app.tenants.tenantIds():
+          app.persistTenant(app.tenants.getTenant(id))
         echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
       let jobs = app.restoreJobs()
       if jobs > 0:

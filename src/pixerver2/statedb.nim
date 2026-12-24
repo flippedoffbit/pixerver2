@@ -7,6 +7,7 @@
 ## transaction that writes only the rows it touches.
 
 import std/[json, os, tables]
+import pixerver2/crypto
 when defined(posix):
   import std/posix
 
@@ -126,7 +127,7 @@ template transaction*(d: StateDb; body: untyped) =
     discard sqlite3_exec(d.db, "ROLLBACK", nil, nil, nil)
     raise e
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 proc openStateDb*(path: string): StateDb =
   ## Opens (creating if needed) the state database at `path`.
@@ -141,7 +142,7 @@ proc openStateDb*(path: string): StateDb =
     if result.db != nil: discard sqlite3_close_v2(result.db)
     raise newException(StateDbError, "could not open " & path & ": " & msg)
   when defined(posix):
-    # Tokens and credentials live here.
+    # Signing secrets and credentials live here.
     try: setFilePermissions(path, {fpUserRead, fpUserWrite})
     except OSError: discard
   discard sqlite3_busy_timeout(result.db, 5000)
@@ -203,6 +204,44 @@ proc openStateDb*(path: string): StateDb =
         ALTER TABLE queue ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
         PRAGMA user_version = 3;
       """)
+  if version < 4:
+    result.transaction:
+      result.exec("""
+        -- Tenant tokens, by their SHA-256 only.
+        CREATE TABLE IF NOT EXISTS tenant_tokens (
+          tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          id TEXT NOT NULL,
+          hash TEXT NOT NULL UNIQUE,
+          PRIMARY KEY (tenant_id, id)
+        ) WITHOUT ROWID;
+        -- Signing secrets of upload tokens. Checking a signature needs the
+        -- secret itself.
+        CREATE TABLE IF NOT EXISTS tenant_secrets (
+          tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          id TEXT NOT NULL,
+          secret BLOB NOT NULL,
+          PRIMARY KEY (tenant_id, id)
+        ) WITHOUT ROWID;
+        -- Upload tokens that were used, until they expire (Unix seconds).
+        CREATE TABLE IF NOT EXISTS upload_tokens (
+          tenant_id TEXT NOT NULL,
+          token_id TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          PRIMARY KEY (tenant_id, token_id)
+        ) WITHOUT ROWID;
+        ALTER TABLE tenants ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
+      """)
+      # Tokens used to be kept as they are. The column stays, because a column
+      # that is UNIQUE cannot be dropped, and holds the tenant's name instead.
+      var old: seq[(string, string)]
+      for row in result.rows("SELECT id, token FROM tenants WHERE token != id"):
+        old.add (row.text(0), row.text(1))
+      for (id, token) in old:
+        let hash = toHex(sha256(token))
+        result.run("INSERT OR IGNORE INTO tenant_tokens(tenant_id, id, hash) VALUES (?1, ?2, ?3)",
+                   v(id), v(hash[0 .. 7]), v(hash))
+      result.exec("UPDATE tenants SET token = id; PRAGMA user_version = 4;")
 
 proc close*(d: StateDb) =
   if d != nil and d.db != nil:
@@ -212,10 +251,24 @@ proc close*(d: StateDb) =
 # ---------------------------------------------------------------------------
 # Tenants
 
-proc saveTenant*(d: StateDb; id, token: string; allowedHosts: seq[string]) =
-  d.run("""INSERT INTO tenants(id, token, allowed_hosts) VALUES (?1, ?2, ?3)
-           ON CONFLICT(id) DO UPDATE SET token = ?2, allowed_hosts = ?3""",
-        v(id), v(token), v($(%allowedHosts)))
+proc saveTenant*(d: StateDb; id: string; allowedHosts: seq[string]; limits = "{}") =
+  d.run("""INSERT INTO tenants(id, token, allowed_hosts, limits) VALUES (?1, ?1, ?2, ?3)
+           ON CONFLICT(id) DO UPDATE SET allowed_hosts = ?2, limits = ?3""",
+        v(id), v($(%allowedHosts)), v(limits))
+
+proc saveTenantToken*(d: StateDb; tenantId, tokenId, hash: string) =
+  d.run("""INSERT INTO tenant_tokens(tenant_id, id, hash) VALUES (?1, ?2, ?3)
+           ON CONFLICT(tenant_id, id) DO UPDATE SET hash = ?3""", v(tenantId), v(tokenId), v(hash))
+
+proc deleteTenantToken*(d: StateDb; tenantId, tokenId: string) =
+  d.run("DELETE FROM tenant_tokens WHERE tenant_id = ?1 AND id = ?2", v(tenantId), v(tokenId))
+
+proc saveSecret*(d: StateDb; tenantId, id, secret: string) =
+  d.run("""INSERT INTO tenant_secrets(tenant_id, id, secret) VALUES (?1, ?2, ?3)
+           ON CONFLICT(tenant_id, id) DO UPDATE SET secret = ?3""", v(tenantId), v(id), v(secret))
+
+proc deleteSecret*(d: StateDb; tenantId, id: string) =
+  d.run("DELETE FROM tenant_secrets WHERE tenant_id = ?1 AND id = ?2", v(tenantId), v(id))
 
 proc deleteTenant*(d: StateDb; id: string) =
   d.run("DELETE FROM tenants WHERE id = ?1", v(id))
@@ -235,13 +288,22 @@ proc tenantCount*(d: StateDb): int =
 proc loadTenantDocument*(d: StateDb): JsonNode =
   ## Everything, in the shape `tenants.loadTenants` validates and loads.
   var tenants = newJObject()
-  for row in d.rows("SELECT id, token, allowed_hosts FROM tenants ORDER BY id"):
+  for row in d.rows("SELECT id, allowed_hosts, limits FROM tenants ORDER BY id"):
     var hosts = newJArray()
+    var limits = newJObject()
     try:
-      hosts = parseJson(row.text(2))
+      hosts = parseJson(row.text(1))
+      limits = parseJson(row.text(2))
     except JsonParsingError:
       discard
-    tenants[row.text(0)] = %*{"token": row.text(1), "allowedHosts": hosts, "keys": {}}
+    tenants[row.text(0)] = %*{"allowedHosts": hosts, "limits": limits, "tokenHashes": {},
+                              "secrets": {}, "keys": {}}
+  for row in d.rows("SELECT tenant_id, id, hash FROM tenant_tokens ORDER BY tenant_id, id"):
+    if tenants.hasKey(row.text(0)):
+      tenants[row.text(0)]["tokenHashes"][row.text(1)] = %row.text(2)
+  for row in d.rows("SELECT tenant_id, id, secret FROM tenant_secrets ORDER BY tenant_id, id"):
+    if tenants.hasKey(row.text(0)):
+      tenants[row.text(0)]["secrets"][row.text(1)] = %row.text(2)
   for row in d.rows("SELECT tenant_id, name, value FROM tenant_keys ORDER BY tenant_id, name"):
     let id = row.text(0)
     if tenants.hasKey(id):
@@ -312,7 +374,20 @@ proc saveUpload*(path, data: string) =
 proc deleteUpload*(d: StateDb; jobId: string) =
   discard tryRemoveFile(d.uploadPath(jobId))
 
-proc enqueue*(d: StateDb; id, tenantId, record, request, hint: string; bytes: int) =
+proc useUploadToken*(d: StateDb; tenantId, tokenId, jobId: string; expiresAt: int64) =
+  ## Raises when the token was used before.
+  d.run("INSERT INTO upload_tokens(tenant_id, token_id, job_id, expires_at) VALUES (?1, ?2, ?3, ?4)",
+        v(tenantId), v(tokenId), v(jobId), v(expiresAt))
+
+proc usedUploadTokens*(d: StateDb; now: int64): seq[tuple[tenantId, tokenId, jobId: string;
+                                                             expiresAt: int64]] =
+  ## Those that could still be used again; older ones are deleted.
+  d.run("DELETE FROM upload_tokens WHERE expires_at < ?1", v(now))
+  for row in d.rows("SELECT tenant_id, token_id, job_id, expires_at FROM upload_tokens"):
+    result.add (row.text(0), row.text(1), row.text(2), sqlite3_column_int64(row, 3))
+
+proc enqueue*(d: StateDb; id, tenantId, record, request, hint: string; bytes: int;
+              tokenId = ""; tokenExpiresAt = 0'i64) =
   ## Adds a job whose upload was saved with `saveUpload`, and returns when that is
   ## on the disk: the client is then told that we have it. Raises
   ## `StateDbError`, leaving nothing, not even the upload.
@@ -321,6 +396,8 @@ proc enqueue*(d: StateDb; id, tenantId, record, request, hint: string; bytes: in
     defer: d.exec("PRAGMA synchronous = NORMAL")
     d.transaction:
       d.saveJob(id, tenantId, 0, record)
+      if tokenId.len > 0: # in the same step, so that a crash cannot free the token
+        d.useUploadToken(tenantId, tokenId, id, tokenExpiresAt)
       d.run("INSERT INTO queue(job_id, request, hint, bytes) VALUES (?1, ?2, ?3, ?4)",
             v(id), v(request), v(hint), v(bytes.int64))
   except StateDbError:

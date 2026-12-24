@@ -59,6 +59,7 @@ type
 
   JobPlan* = object
     jobId*: string
+    keyPrefix*: string ## first part of every stored file's name: the upload id, or the job id
     tenantId*: string
     dataDir*: string
     sourceHint*: string ## upload content type or file extension
@@ -226,12 +227,13 @@ proc parseCallback(tenant: Tenant; spec: JsonNode; allowHttps: bool;
 proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: string;
                 allowHttpsCallbacks = false;
                 allowPrivateNetworks = false;
-                keepOriginals = true): tuple[plan: JobPlan, callback: CallbackPlan] =
+                keepOriginals = true; keyPrefix = ""): tuple[plan: JobPlan, callback: CallbackPlan] =
   ## Validates `spec` and resolves every key reference for `tenant`.
   ## Raises `SpecError` with a message safe to return to the client.
   if spec == nil or spec.kind != JObject:
     fail("request must be a JSON object")
-  var plan = JobPlan(jobId: jobId, tenantId: tenant.id, dataDir: dataDir,
+  var plan = JobPlan(jobId: jobId, keyPrefix: (if keyPrefix.len > 0: keyPrefix else: jobId),
+                     tenantId: tenant.id, dataDir: dataDir,
                      sourceHint: sourceHint, allowPrivateNetworks: allowPrivateNetworks,
                      allowedHosts: tenant.allowedHosts)
   let policy = NetPolicy(allowPrivate: allowPrivateNetworks, allowedHosts: tenant.allowedHosts)

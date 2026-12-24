@@ -4,17 +4,20 @@ Guidance for coding agents and people working in this repository.
 
 ## What this is
 
-`pixerver2` is a multi-tenant image conversion service and command line
-converter in Nim, shipped as one static binary. Its main promise is that
-anyone can add a codec or file type as a folder in `extensions/`.
+`pixerver2` is an open source image upload pipeline that small developers host
+themselves, and a command line converter, in Nim, shipped as one static binary.
+Its main promise is that anyone can add a codec or file type as a folder in
+`extensions/`.
 
 Read next, depending on the task:
 
 - a new format: `docs/adding-a-format.md` and `extensions/qoi/codec.nim`
 - how the parts fit together: `docs/architecture.md`
 - the build: `docs/building.md`
-- what a job request is meant to be: `basetoken.json`, the owner's own example.
-  It shows the intent: named storage, sizes and edits, settings and secrets only by
+- what a job request is meant to be: `basetoken.json`, the owner's own example of
+  a base token. The request is a signed contract: a tenant's backend adds the
+  name and expiry of one upload and signs it (`uploadtoken.nim`), and the tenant's
+  user uploads with that, directly. It shows the intent: named storage, sizes and edits, settings and secrets only by
   key name, the original kept in private storage, and a callback. Sizes and
   destinations are chosen per output on purpose: every format and size can go to
   the storage that suits it, such as the original to cold archive storage and
@@ -64,6 +67,22 @@ don't run builds or tests on it any other way. macOS-only work still runs locall
    ImageMagick or ffmpeg. If none is available, say that this was not done.
 9. Say in the format's module comment what it cannot store, such as color
    profiles or transparency.
+
+## Who may do what
+
+Three credentials, each for one purpose. Don't merge them, let one stand in for
+another, or add a fourth:
+
+- the admin token: the operator onboards tenants and issues their tenant tokens;
+- a tenant token: the tenant's backend sets its signing secrets, limits and keys,
+  and reads all of its jobs. Only its SHA-256 is stored;
+- an upload token: signed by the tenant's backend, for one upload by its user.
+  Its `jti` is the tenant's own name for the upload: usable once, the start of the
+  stored files' names, and what the tenant polls by. It is the only way to upload,
+  and it reads only its own job.
+
+The file goes from the user straight to the service; only the signing happens on
+the tenant's backend.
 
 ## Rules for the code
 

@@ -269,7 +269,7 @@ proc processJob*(plan: JobPlan; data: openArray[uint8];
     return
 
   if plan.keepOriginal:
-    let key = plan.jobId & "/original." & extensionFor(codec)
+    let key = plan.keyPrefix & "/original." & extensionFor(codec)
     if plan.originalBackends.len == 0:
       var kept = DestinationReport(backend: PrivateFolder, key: key)
       for d in previous.original:
@@ -314,7 +314,7 @@ proc processJob*(plan: JobPlan; data: openArray[uint8];
       if settled(before):
         result.outputs.add before
         continue
-      let key = plan.jobId & "/" & output.name & "/" & res.name & "." &
+      let key = plan.keyPrefix & "/" & output.name & "/" & res.name & "." &
                 extensionFor(output.codec)
       var rep = OutputReport(job: output.name, codec: codecName(output.codec),
                              resolution: res.name,

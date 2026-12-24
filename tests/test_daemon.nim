@@ -7,7 +7,7 @@
 ## network policy with private networks disallowed.
 
 import std/[asyncdispatch, asynchttpserver, base64, httpclient, json, os, osproc,
-            streams, strtabs, strutils, tables]
+            streams, strtabs, strutils, tables, times]
 import std/[exitprocs, net]
 import unittest
 
@@ -15,6 +15,8 @@ import pixerver2/imagecodecs
 import pixerver2/pipeline
 import pixerver2/rawimage
 import pixerver2/statedb
+import pixerver2/ids
+import pixerver2/uploadtoken
 import ./fakes
 import ./ftpfake
 
@@ -27,7 +29,6 @@ const
   Base = "http://127.0.0.1:" & $DaemonPort
   StoreBase = "http://127.0.0.1:" & $StorePort
   AdminToken = "admin-token-0123456789abcdef"
-  AcmeToken = "acme-token-0123456789abcdefgh"
   AzureKey = "azure-test-account-key-0123456789"
 
 let root = currentSourcePath().parentDir().parentDir()
@@ -103,17 +104,31 @@ proc stopDaemon(p: Process): (int, string) =
   p.close()
   (code, output)
 
-proc submit(image: string; spec: JsonNode): (int, JsonNode) =
+# The tenant token and the signing secret come from the service.
+var AcmeToken, acmeSecret: string
+
+proc mint(spec: JsonNode; id = newJobId()): string =
+  ## What the tenant's backend does: the request, signed.
+  var claims = spec.copy()
+  claims["jti"] = %id
+  claims["exp"] = %(getTime().toUnix() + 300)
+  signUploadToken(acmeSecret, claims)
+
+proc upload(token, image: string): (int, JsonNode) =
+  ## What the tenant's user does.
   let client = newAsyncHttpClient()
   try:
-    client.headers = newHttpHeaders({"Authorization": "Bearer " & AcmeToken})
+    client.headers = newHttpHeaders({"Authorization": "Bearer " & token,
+                                     "X-Pixerver-Tenant": "acme"})
     var form = newMultipartData()
     form.add("file", image, "photo.jpg", "image/jpeg", useStream = false)
-    form["request"] = $spec
     let resp = waitFor client.post(Base & "/v1/jobs", multipart = form)
     (resp.code.int, parseJson(waitFor resp.body))
   finally:
     client.close()
+
+proc submit(image: string; spec: JsonNode): (int, JsonNode) =
+  upload(mint(spec), image)
 
 proc settle(id: string): JsonNode =
   ## Polls until the job and its callback are final; the event loop keeps
@@ -188,7 +203,7 @@ proc fullSpec(): JsonNode =
     result["conversionJobs"][0]["destinationBackends"].add %"sftp"
 
 var daemon: Process
-var firstJob: string
+var firstJob, firstToken: string
 
 # Clean up on every exit path, including a crash or a failed quit().
 addExitProc(proc () =
@@ -233,15 +248,19 @@ suite "daemon end to end":
                            "privateKey": sftpKey})]:
       if key.startsWith("sftp") and not haveSftp: continue
       if key == "dir":
-        check call(HttpPut, "/admin/v1/tenants/acme", AdminToken,
-                   $(%*{"token": AcmeToken}))[0] == 201
-      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken,
-                 $(%*{"value": value}))[0] == 204
+        # The operator onboards the tenant; the tenant does the rest itself.
+        let (code, created) = call(HttpPut, "/admin/v1/tenants/acme", AdminToken)
+        check code == 201
+        AcmeToken = created["token"].getStr()
+        acmeSecret = call(HttpPut, "/v1/secrets/main", AcmeToken)[1]["secret"].getStr()
+      check call(HttpPut, "/v1/keys/" & key, AcmeToken, $(%*{"value": value}))[0] == 204
 
     # 48x32 pixels stored with EXIF orientation 6: displayed as 32x48.
-    let (code, accepted) = submit(gradientJpeg(48, 32, orientation = 6), fullSpec())
+    firstToken = mint(fullSpec(), "first-upload") # the tenant's own name for it
+    let (code, accepted) = upload(firstToken, gradientJpeg(48, 32, orientation = 6))
     check code == 202
-    firstJob = accepted["jobId"].getStr()
+    firstJob = accepted["uploadId"].getStr()
+    check firstJob == "first-upload"
     let done = settle(firstJob)
     checkpoint($done)
     check done["status"].getStr() == "succeeded"
@@ -304,6 +323,11 @@ suite "daemon end to end":
     let (tcode, tenant) = call(HttpGet, "/admin/v1/tenants/acme", AdminToken)
     check tcode == 200
     check tenant["keys"].getInt() >= 11
+    # The token stays used, and the tenant's secret and token are still known.
+    let (again, refused) = upload(firstToken, gradientJpeg(8, 8))
+    check again == 409
+    check refused["jobId"].getStr() == polled["jobId"].getStr()
+    check AcmeToken notin readFile(dataDir / "pixerver.db") # only its hash is kept
 
   test "without PIXERVER_ALLOW_PRIVATE_NETWORKS, local destinations are refused":
     var spec = fullSpec()
@@ -314,7 +338,7 @@ suite "daemon end to end":
     let hooksBefore = hooks.hooks.len
     let (code, accepted) = submit(gradientJpeg(20, 20), spec)
     check code == 202
-    let done = settle(accepted["jobId"].getStr())
+    let done = settle(accepted["uploadId"].getStr())
     checkpoint($done)
     check done["status"].getStr() == "partial"
     for d in done["outputs"][0]["destinations"]:
@@ -345,20 +369,21 @@ suite "daemon end to end":
     spec["resolutions"] = %*{"big": {"width": 900}}
     spec["conversionJobs"] = %*[{"type": "avif", "resolutions": ["big"], "settings": {"speed": 1},
                                  "destinationBackends": ["directory"]}]
-    let large = settle(submit(gradientJpeg(1200, 1000), spec)[1]["jobId"].getStr())
+    let large = settle(submit(gradientJpeg(1200, 1000), spec)[1]["uploadId"].getStr())
     checkpoint($large)
     check large["status"].getStr() == "failed"
     check "at most 1 megapixels" in large["error"].getStr()
 
-    let id = submit(gradientJpeg(1000, 900), spec)[1]["jobId"].getStr()
+    let slow = submit(gradientJpeg(1000, 900), spec)[1]
+    let id = slow["uploadId"].getStr()
     while call(HttpGet, "/v1/jobs/" & id, AcmeToken)[1]["status"].getStr() == "queued":
       waitFor sleepAsync(5)
     let (code, output) = stopDaemon(daemon)
     checkpoint(output)
     check code == 0
     let db = openStateDb(dataDir / "pixerver.db")
-    check id in db.queuedJobs() # it was still running
-    check db.queuedJobs().getOrDefault(id).starts == 0
+    check slow["jobId"].getStr() in db.queuedJobs() # it was still running
+    check db.queuedJobs().getOrDefault(slow["jobId"].getStr()).starts == 0
     db.close()
     delEnv("PIXERVER_MAX_IMAGE_MEGAPIXELS")
     daemon = startDaemon(allowPrivate = true)
@@ -377,7 +402,7 @@ suite "daemon end to end":
     for _ in 1 .. 8:
       let (code, accepted) = submit(photo, spec)
       check code == 202
-      ids.add accepted["jobId"].getStr()
+      ids.add accepted["uploadId"].getStr()
     daemon.kill() # SIGKILL
     discard daemon.waitForExit(5000)
     daemon.close()

@@ -1,6 +1,6 @@
 # pixerver2
 
-> Self-hosted image conversion: one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI files in any number of sizes, delivered to S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder. One program with a multi-tenant HTTP API and a command line, written in Nim. New image codecs and file types are added as a folder. MIT license.
+> Open source, self-hosted image upload pipeline for small developers: users upload straight to it with a token signed by your backend, and one upload becomes AVIF, WebP, JPEG XL, JPEG, PNG and QOI files in any number of sizes, delivered to S3, Google Cloud Storage, Azure Blob, FTP, SFTP, HTTP or a local folder. One program with a multi-tenant HTTP API and a command line, written in Nim. New image codecs and file types are added as a folder. MIT license.
 
 ## Facts
 
@@ -14,12 +14,14 @@
 - Limits: images up to 128 megapixels (`PIXERVER_MAX_IMAGE_MEGAPIXELS`); 1000 waiting jobs, half of them for one tenant (`PIXERVER_MAX_PENDING_JOBS`, `PIXERVER_MAX_PENDING_PER_TENANT`), then 503. Tenants take turns.
 - Originals: every readable upload is kept: in the backend named in `keepOriginal`, or else in a private folder on the server. `"keepOriginal": false` turns it off for a request, `PIXERVER_KEEP_ORIGINALS=false` for the service.
 - Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; use the storage or a CDN for that.
-- Security: uploads need a tenant token, credentials are never part of a request, and outbound requests to private networks are refused by default.
+- Three credentials: the operator's admin token onboards tenants; a tenant token (`pxt_...`, on the tenant's backend) sets its signing secrets, limits and keys and reads all its jobs; an upload token (a JWT signed with HS256 by that backend) lets a user upload one file directly.
+- Upload tokens: the claims are `jti` (the tenant's own unique name for the upload: usable once, the start of every stored file's name, and what it polls by), `exp`, optionally `reference`, `maxBytes`, `nbf`, and the request itself. Requests with one need the header `X-Pixerver-Tenant`. There is no other way to upload.
+- Security: tokens are checked before an upload is read, credentials are never part of a request, tenant tokens are stored as SHA-256 only, and outbound requests to private networks are refused by default. Run it behind HTTPS.
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 
 ## When to use it
 
-- An app or website needs uploads converted to modern formats and several sizes, without a paid image service.
+- An app or website needs uploads converted to modern formats and several sizes, without a paid image service, and without the files passing through its own backend.
 - Files or folders need converting in a script or build step: use `pixerver2 convert`.
 - Several customers share one conversion server, each with its own storage and credentials.
 - A custom or rare file format has to be read or written next to the common ones.
@@ -43,9 +45,9 @@ Exit codes: 0 all outputs written, 1 a conversion failed, 2 wrong usage.
 
 Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on port 8080.
 
-1. `PUT /admin/v1/tenants/acme` with the admin bearer token and `{"token": "<24+ characters>"}`
-2. `PUT /admin/v1/tenants/acme/keys/files` with `{"value": {"path": "images"}}`
-3. `POST /v1/jobs` with the tenant's bearer token and a multipart form: `file`, and `request` with this JSON:
+1. Operator: `PUT /admin/v1/tenants/acme` with the admin bearer token. The answer has `token`, the tenant token, once.
+2. Tenant's backend, with the tenant token as bearer: `PUT /v1/secrets/main` (the answer has `secret`, once, or send `{"secret": "<32+ characters>"}`), and `PUT /v1/keys/files` with `{"value": {"path": "images"}}`.
+3. Tenant's backend, for each upload: sign a JWT (HS256, that secret) with the claims `jti`, `exp` and this request:
 
 ```json
 {"backends": {"directory": {"configKey": "files"}},
@@ -53,9 +55,13 @@ Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on por
  "conversionJobs": [{"type": "avif", "resolutions": ["thumb", "large"], "destinationBackends": ["directory"], "settings": {"quality": 60}}]}
 ```
 
-4. The answer is 202 with `jobId`. `GET /v1/jobs/{jobId}` until `status` is `succeeded`, `partial` or `failed`, or set `callbackUrl` in the request.
+   `pixerver2 token --id avatar-42 request.json` does that with `PIXERVER_SIGNING_SECRET` set.
+4. User: `POST /v1/jobs` with `X-Pixerver-Tenant: acme`, `Authorization: Bearer <upload token>` and a multipart form with `file`. The answer is 202 with `jobId` and `uploadId`; 409 when the token was used before.
+5. `GET /v1/jobs/{uploadId}` with the tenant token, or `GET /v1/jobs/{jobId}` with the upload token, until `status` is `succeeded`, `partial` or `failed`; or set `callbackUrl` in the request. `GET /v1/jobs?status=failed` lists a tenant's jobs.
 
-Common mistakes: "configKey" is the name of a key and not the settings themselves; every name in "resolutions" and "destinationBackends" has to be defined in the same request; a 400 answer says what is wrong.
+Files are stored as `{uploadId}/{output}/{resolution}.{ext}`.
+
+Common mistakes: sending the request as a form field (it belongs in the token); a `jti` that was used before; leaving out `X-Pixerver-Tenant`; giving a browser the tenant token or the signing secret; "configKey" is the name of a key and not the settings themselves; every name in "resolutions" and "destinationBackends" has to be defined in the same request; a 400 answer says what is wrong.
 
 ## Guides
 

@@ -237,6 +237,40 @@ suite "job queue":
     check db.files() == 0
     app.jobs.shutdown()
 
+  test "a resumed upload keeps the tenant's name for it, and its token stays used":
+    let id = newJobId()
+    saveUpload(db.uploadPath(id), upload)
+    db.enqueue(id, "acme", $(%*{"jobId": id, "uploadId": "avatar-42", "reference": {"record": 7},
+                                "status": "queued", "createdAt": "2026-01-02T03:04:05.678Z"}),
+               $request(), "image/png", upload.len, "avatar-42", getTime().toUnix() + 600)
+    var app = start(db)
+    discard app.restoreJobs()
+    check app.jobs.uploadInUse("acme", "avatar-42") == (true, id)
+    check not app.jobs.reserveUpload("acme", "avatar-42", 0)
+    check app.jobs.reserveUpload("globex", "avatar-42", 0) # names are per tenant
+    let done = app.settled(id)
+    check done["status"].getStr() == "succeeded"
+    check done["uploadId"].getStr() == "avatar-42"
+    check done["reference"] == %*{"record": 7}
+    check app.jobs.findUpload("acme", "avatar-42").id == id
+    check app.jobs.findUpload("globex", "avatar-42") == nil
+    check fileExists(dir / "data" / "tenants" / "acme" / "out" / "avatar-42" / "png" / "small.png")
+    check not dirExists(dir / "data" / "tenants" / "acme" / "out" / id)
+    app.jobs.shutdown()
+
+    app = start(db) # finished now, and still known
+    discard app.restoreJobs()
+    check app.jobs.uploadInUse("acme", "avatar-42") == (true, id)
+    check app.jobs.findUpload("acme", "avatar-42").toJson()["reference"] == %*{"record": 7}
+    # An upload that was refused gives its name back; one in progress holds it.
+    check app.jobs.reserveUpload("acme", "avatar-43", 0)
+    check app.jobs.uploadInUse("acme", "avatar-43") == (true, "")
+    app.jobs.releaseUpload("acme", "avatar-43")
+    check not app.jobs.uploadInUse("acme", "avatar-43").used
+    app.jobs.releaseUpload("acme", "avatar-42") # not that of a job
+    check app.jobs.uploadInUse("acme", "avatar-42").used
+    app.jobs.shutdown()
+
   test "what cannot be resumed fails with the reason":
     let lost = db.save()
     removeFile(db.uploadPath(lost))

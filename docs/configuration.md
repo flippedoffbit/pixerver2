@@ -1,7 +1,8 @@
 # Configuration
 
-The service is configured with environment variables. Tenants, their tokens
-and their storage settings are managed through the admin API.
+The service is configured with environment variables. You onboard
+[tenants](#tenants) through the admin API, and each tenant manages its own signing
+secrets and storage settings.
 
 ## Environment variables
 
@@ -10,11 +11,11 @@ and their storage settings are managed through the admin API.
 | `PIXERVER_HOST` | `0.0.0.0` | listen address |
 | `PIXERVER_PORT` | `8080` | listen port |
 | `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
-| `PIXERVER_ADMIN_TOKEN` | unset | enables `/admin/v1` (at least 24 characters) |
+| `PIXERVER_ADMIN_TOKEN` | unset | your token as the operator: enables `/admin/v1`, where [tenants](#tenants) are onboarded (at least 24 characters) |
 | `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys, jobs and the queue; `off` keeps everything in memory, and a restart loses it |
 | `PIXERVER_TENANTS_FILE` | unset | JSON file that seeds an empty state database (or the in-memory store) |
 | `PIXERVER_WORKERS` | CPU count | processing threads |
-| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests |
+| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests; a tenant and an upload token can only lower it |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
 | `PIXERVER_MAX_PENDING_PER_TENANT` | half of the above | the same for one tenant, so that nobody can fill the queue; with a single tenant, set it to the same number |
 | `PIXERVER_MAX_IMAGE_MEGAPIXELS` | `128` | largest image that is read, up to 268. Decoding takes about 4 MB of memory per megapixel and worker, more for some formats. Raise it for photos from 200-megapixel phones |
@@ -25,7 +26,7 @@ and their storage settings are managed through the admin API.
 | `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
 
-Tokens are checked before an upload is read. A connection is closed when a
+Upload tokens are checked before an upload is read. A connection is closed when a
 request's headers take longer than 15 seconds or its body pauses for 30.
 
 `pixerver2 healthcheck` exits 0 when `/health` answers, which is useful in
@@ -33,7 +34,8 @@ images without a shell. `pixerver2 version` prints the version.
 
 Tenants, keys and job records are kept in an SQLite database. It's the
 vendored SQLite, compiled into the binary; the file is created with mode
-0600 because it holds tokens and credentials.
+0600 because it holds signing secrets and credentials. Tenant tokens are kept
+as SHA-256 only.
 - Admin changes are written as they happen, one small WAL transaction each.
 - After a restart, finished jobs can still be polled until retention
   expires.
@@ -103,30 +105,69 @@ PIXERVER_HARDWARE_ENCODER=vaapi pixerver2 convert photo.jpg photo.avif
 - `PIXERVER_FFMPEG` names another ffmpeg, and `PIXERVER_VAAPI_DEVICE` another
   device.
 
-## Tenants and keys
+## Tenants
 
-Each tenant has a bearer token and its own key map. A request refers to
-configuration and secrets by key name only, so credentials never travel
-with uploads. Key values are strings; JSON objects are stored as JSON text.
+A tenant is one app or client. Three credentials are involved, each for one
+purpose:
+
+| Credential | Who holds it | What it is for |
+|---|---|---|
+| Admin token (`PIXERVER_ADMIN_TOKEN`) | you, who run the service | onboard tenants, issue and revoke their tenant tokens |
+| Tenant token (`pxt_...`) | the tenant's backend | set its signing secrets, limits and keys; see all of its jobs |
+| [Upload token](api.md#upload-tokens) | the tenant's user | upload one file, and ask about that upload |
+
+1. You create the tenant. The answer has its tenant token, **shown this once**:
+   the service keeps only its SHA-256.
+2. The tenant's backend sets a signing secret and its keys with that token.
+3. For every upload, the tenant's backend signs an upload token with the secret.
+   Checking a signature needs the secret itself, so signing secrets are stored as
+   they are, in the state database, which only the service's user can read.
 
 ```sh
-ADMIN="Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-curl -X PUT localhost:8080/admin/v1/tenants/acme -H "$ADMIN" \
-  -d '{"token": "acme-token-0123456789abcdefgh", "allowedHosts": ["*.acme.com", "*.amazonaws.com"]}'
-curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/s3-public -H "$ADMIN" \
+# You
+curl -X PUT localhost:8080/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" \
+  -d '{"allowedHosts": ["*.acme.com", "*.amazonaws.com"]}'
+# {"tenant":"acme","created":true,"allowedHosts":[...],"token":"pxt_...","tokenId":"..."}
+
+# The tenant
+TENANT="Authorization: Bearer pxt_..."
+curl -X PUT localhost:8080/v1/secrets/main -H "$TENANT"      # {"id":"main","created":true,"secret":"pxs_..."}
+curl -X PUT localhost:8080/v1/limits -H "$TENANT" -d '{"maxUploadBytes": 20000000, "maxTokenSeconds": 600}'
+curl -X PUT localhost:8080/v1/keys/s3-public -H "$TENANT" \
   -d '{"value": {"bucket": "acme-media", "region": "eu-west-1", "prefix": "img"}}'
-curl -X PUT localhost:8080/admin/v1/tenants/acme/keys/s3-creds -H "$ADMIN" \
+curl -X PUT localhost:8080/v1/keys/s3-creds -H "$TENANT" \
   -d '{"value": {"accessKeyId": "AKIA...", "secretAccessKey": "..."}}'
 ```
 
+### What you do, with the admin token
+
 | Route | |
 |---|---|
-| `PUT /admin/v1/tenants/:tenant` | create the tenant, or rotate its token: `{"token", "allowedHosts"?}`; leaving out `allowedHosts` keeps the current list, `[]` clears it |
-| `GET /admin/v1/tenants/:tenant` | allowed hosts and key count |
+| `PUT /admin/v1/tenants/:tenant` | create the tenant and get its first tenant token, or change `{"allowedHosts"}`; leaving that out keeps the current list, `[]` clears it |
+| `GET /admin/v1/tenants/:tenant` | allowed hosts, limits, and the names of its tokens, secrets and keys |
 | `DELETE /admin/v1/tenants/:tenant` | remove the tenant |
-| `GET /admin/v1/tenants/:tenant/keys` | key names (never values) |
-| `PUT /admin/v1/tenants/:tenant/keys/:key` | `{"value": ...}`, up to 1 MiB |
-| `DELETE /admin/v1/tenants/:tenant/keys/:key` | |
+| `POST /admin/v1/tenants/:tenant/tokens` | another tenant token, shown once. A tenant has at most two, so that the old one keeps working while the tenant switches |
+| `DELETE /admin/v1/tenants/:tenant/tokens/:id` | revoke one |
+| `GET`, `PUT`, `DELETE /admin/v1/tenants/:tenant/keys[/:key]` | the tenant's keys, as below |
+
+### What a tenant does, with its tenant token
+
+| Route | |
+|---|---|
+| `GET /v1/tenant` | its limits and the names of its tokens, secrets and keys (never a value) |
+| `PUT /v1/secrets/:id` | a signing secret. Without a body the service makes one up and shows it once; `{"secret": "..."}` sets your own, of 32 characters or more. At most four, all valid, so a new one can be rolled out before the old one is deleted. `:id` is the `kid` of upload tokens |
+| `DELETE /v1/secrets/:id` | upload tokens signed with it stop working |
+| `PUT /v1/limits` | `{"maxUploadBytes"?, "maxTokenSeconds"?}`: the largest upload (0: the service's limit) and how far ahead an upload token may expire (3600 unless changed, at most 86400) |
+| `GET /v1/keys` | key names (never values) |
+| `PUT /v1/keys/:key` | `{"value": ...}`, up to 1 MiB |
+| `DELETE /v1/keys/:key` | |
+| `GET /v1/jobs`, `GET /v1/jobs/:id` | its [jobs](api.md#upload-and-poll) |
+
+### Keys
+
+Each tenant has its own key map. A request refers to configuration and secrets
+by key name only, so credentials never travel with uploads. Key values are
+strings; JSON objects are stored as JSON text.
 
 `allowedHosts` restricts where callbacks and network backends may connect,
 for example `["hooks.acme.com", "*.blob.core.windows.net"]`. An empty list
@@ -134,10 +175,14 @@ allows any public host. Regardless of the allowlist, outbound requests never
 go to loopback, private, link-local or cloud-metadata addresses (unless
 `PIXERVER_ALLOW_PRIVATE_NETWORKS` is set), and they never follow redirects.
 
-The tenants file has the same shape:
+A tenants file (`PIXERVER_TENANTS_FILE`) sets tenants up without the API, when
+the state database is still empty. Here the tenant token is of your choosing, 24
+characters or more:
 
 ```json
 {"tenants": {"acme": {"token": "acme-token-0123456789abcdefgh",
                       "allowedHosts": ["*.acme.com"],
+                      "secrets": {"main": "a-signing-secret-0123456789abcdef"},
+                      "limits": {"maxTokenSeconds": 600},
                       "keys": {"dir": {"path": "out"}, "cb-token": "secret"}}}}
 ```

@@ -1,17 +1,74 @@
 # Jobs API
 
-One upload plus one JSON request makes a job. Jobs run in the background:
-poll for the result or receive a callback. Tenants, tokens and keys are set
-up in [configuration.md](configuration.md).
+One upload plus one request makes a job. The request travels inside an **upload
+token**: your backend signs what is to be done with the upload, and your user
+sends the file with that token, straight to the service. Jobs run in the
+background: poll for the result or receive a callback. Tenants, tenant tokens
+and signing secrets are set up in [configuration.md](configuration.md#tenants).
 
-## Submit and poll
+## Upload and poll
 
 ```sh
-curl localhost:8080/v1/jobs -H "Authorization: Bearer acme-token-0123456789abcdefgh" \
-  -F file=@photo.jpg -F request=@request.json
-# 202 {"jobId": "01mahc...", "status": "queued", "statusUrl": "/v1/jobs/01mahc..."}
-curl localhost:8080/v1/jobs/01mahc... -H "Authorization: Bearer acme-token-..."
+# Your backend, with one of your tenant's signing secrets:
+UPLOAD=$(pixerver2 token --id avatar-42 request.json)
+
+# Your user:
+curl localhost:8080/v1/jobs -H "X-Pixerver-Tenant: acme" -H "Authorization: Bearer $UPLOAD" \
+  -F file=@photo.jpg
+# 202 {"jobId": "01mahc...", "uploadId": "avatar-42", "status": "queued", "statusUrl": "/v1/jobs/01mahc..."}
+
+# Your backend, with its tenant token, or your user with the same upload token:
+curl localhost:8080/v1/jobs/avatar-42 -H "Authorization: Bearer pxt_..."
 ```
+
+| Route | With | |
+|---|---|---|
+| `POST /v1/jobs` | an upload token | multipart form with the upload in `file`; 202 once it is saved |
+| `GET /v1/jobs/:id` | the tenant token | any of the tenant's jobs, by `jobId` or by your `uploadId` |
+| `GET /v1/jobs/:id` | an upload token | the job of that token only, also after the token expired |
+| `GET /v1/jobs` | the tenant token | the tenant's jobs, newest first: `?status=`, `?uploadIdPrefix=`, `?limit=` (50, at most 500) |
+
+Requests with an upload token name the tenant in the `X-Pixerver-Tenant` header:
+that is whose secret the signature is checked with. Browsers of any site may
+call these routes.
+
+## Upload tokens
+
+An upload token is a JWT signed with HS256 and one of the tenant's signing
+secrets. Its claims:
+
+| Claim | | |
+|---|---|---|
+| `jti` | required | Your own unique name for this upload, such as the id of the record it belongs to: 1 to 128 characters of `A-Z a-z 0-9 _ . -`, starting with a letter or digit. The token works **once**, every stored file's name starts with it, and you poll by it. Never use a name twice. |
+| `exp` | required | When it stops working, in seconds since 1970. At most the tenant's `maxTokenSeconds` from now (an hour unless changed). |
+| `nbf` | | Not valid before this time. |
+| `reference` | | Any JSON value of yours, up to 2 KB. It comes back unchanged in the report and the callback. |
+| `maxBytes` | | Largest upload this token allows, below the tenant's and the service's limit. |
+| `iss` | | The tenant's name. Not needed; when present it has to match the header. |
+| everything else | required | The request, described below. |
+
+The header's `kid` may name the signing secret that was used; without it, each
+of the tenant's secrets is tried. Other algorithms than HS256 are refused. A token
+is up to 15 KB.
+
+Any JWT library can make one, and so can [a few lines of Python or
+JavaScript](examples.md#from-your-own-code) or `pixerver2 token`.
+
+What the answers mean:
+
+| | |
+|---|---|
+| 202 | the upload is saved and will be processed |
+| 400 | the request in the token is wrong; the answer says what. The token can be used again |
+| 401 | no token, a wrong signature or tenant, or the token expired |
+| 409 | this token, or another one with the same `jti`, was used before; `jobId` names its job |
+| 413 | the upload is larger than allowed |
+| 503 | too many jobs are waiting, or the upload could not be saved. The token can be used again |
+
+Keep tenant tokens and signing secrets on your server. A stolen upload token is
+worth one upload, to where you said, until it expires.
+
+## The request
 
 A request:
 
@@ -39,8 +96,9 @@ A request:
 }
 ```
 
-- **Object keys** are `{jobId}/{name}/{resolution}.{ext}`. The name defaults
-  to the output type.
+- **Object keys** are `{uploadId}/{name}/{resolution}.{ext}`: the upload id is the
+  token's `jti`, so you know every name before the upload. The name defaults to the
+  output type.
 - **The original** is [kept](#originals) unless `keepOriginal` is `false`.
 - **Resolutions** take `width` and/or `height` (0 means "derive from the
   aspect ratio"), plus:
@@ -71,7 +129,7 @@ The job status, which is also the callback body, reports every write
 separately:
 
 ```json
-{"jobId": "...", "status": "partial",
+{"jobId": "...", "uploadId": "avatar-42", "reference": {"user": 7}, "status": "partial",
  "source": {"type": "jpeg", "width": 4032, "height": 3024, "orientation": 6},
  "outputs": [{"job": "avif", "resolution": "large", "width": 1600, "height": 1200,
               "destinations": [{"backend": "s3:public", "key": "...", "status": "stored",
@@ -83,7 +141,7 @@ separately:
 
 Every upload is kept, unless the request has `"keepOriginal": false` or the service
 is [configured](configuration.md#environment-variables) otherwise. Name a backend, as
-in the request above, and it is written there as `{jobId}/original.{ext}`. **Don't use
+in the request above, and it is written there as `{uploadId}/original.{ext}`. **Don't use
 a public bucket:** the address can be guessed from any output's, and photos often
 contain the place they were taken.
 
@@ -128,4 +186,4 @@ won't fix.
 
 Queued and running jobs [survive a restart](configuration.md#environment-variables).
 An interrupted job runs again and writes the same object keys; a callback can
-arrive more than once, so recognize it by `jobId`.
+arrive more than once, so recognize it by `uploadId`.

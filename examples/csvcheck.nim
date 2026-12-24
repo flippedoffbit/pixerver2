@@ -10,7 +10,7 @@
 import std/[asyncdispatch, asynchttpserver, sets, strutils, tables, times, unicode]
 import std/json except get
 import pixerver2/server
-import tokens
+import pixerver2/uploadtoken
 
 const
   MaxUpload = 20 * 1024 * 1024
@@ -113,7 +113,8 @@ proc checkCsv*(data: string; required: seq[string] = @[]): CsvReport =
   report
 
 proc newCsvServer*(port: int; secret = ""): Server =
-  if secret.len > 0: checkSecret(secret)
+  if secret.len > 0 and secret.len < 32:
+    raise newException(TokenError, "TOKEN_SECRET must be at least 32 characters")
   let auth: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
     if secret.len > 0:
       # Runs before the upload is read.
@@ -121,7 +122,10 @@ proc newCsvServer*(port: int; secret = ""): Server =
       var problem = "a token is required"
       if header.startsWith("Bearer "):
         try:
-          discard readToken(secret, header[7 .. ^1], getTime().toUnix())
+          let token = parseUploadToken(header[7 .. ^1])
+          if not token.signedBy(secret):
+            raise newException(TokenError, "wrong signature")
+          token.checkTimes(getTime().toUnix(), 24 * 3600)
           problem = ""
         except TokenError as e:
           problem = e.msg

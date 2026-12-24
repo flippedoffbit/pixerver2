@@ -19,7 +19,7 @@
 ## (with the tenant's callback bearer token) by a small pool of callback
 ## threads, retried with backoff.
 
-import std/[asyncdispatch, atomics, deques, json, os, strutils, tables, times]
+import std/[algorithm, asyncdispatch, atomics, deques, json, os, strutils, tables, times]
 
 import pixerver2/curl
 import pixerver2/httpout
@@ -51,6 +51,8 @@ type
   JobRecord* = ref object
     id*: string
     tenantId*: string
+    uploadId*: string     ## the tenant's own name for the upload, from its token
+    reference*: JsonNode  ## the tenant's value from the token, or nil
     status*: JobStatus
     createdAt*, startedAt*, finishedAt*: Time
     report*: JobReport ## while waiting for another attempt: the last one
@@ -139,6 +141,9 @@ type
     retryDelays*: seq[Duration] ## waits before each further attempt
     rebuild: RebuildProc
     waiting: Table[string, Time] ## jobs between attempts
+    uploads: Table[string, tuple[jobId: string, expiresAt: int64]]
+      ## Upload ids in use, by tenant and id: while their job is known and
+      ## until their token expires. An empty job id is an upload in progress.
     callbacksWaiting: Table[string, Time] ## finished jobs whose callback is tried again
     db*: StateDb ## when set, job records are saved for polling across restarts
 
@@ -241,11 +246,15 @@ proc toJson*(rec: JobRecord; includeCallback = true): JsonNode =
     return
   result = %*{
     "jobId": rec.id,
+    "uploadId": rec.uploadId,
+    "reference": rec.reference,
     "status": $rec.status,
     "createdAt": isoTime(rec.createdAt),
     "startedAt": isoTime(rec.startedAt),
     "finishedAt": isoTime(rec.finishedAt),
   }
+  if rec.uploadId.len == 0: result.delete("uploadId")
+  if rec.reference == nil: result.delete("reference")
   if rec.attempts > 0:
     result["retry"] = %*{"count": rec.attempts - 1, "max": rec.maxRetries,
                          "lastAttemptAt": isoTime(rec.lastAttemptAt),
@@ -378,6 +387,34 @@ proc queueCallback(m: JobManager; rec: JobRecord) =
     jobId: rec.id, url: rec.callback.url, token: rec.callback.token,
     body: $rec.toJson(includeCallback = false), delaysMs: delays,
     timeoutMs: m.callbackTimeoutMs, allowPrivate: m.allowPrivateNetworks))
+
+# ---------------------------------------------------------------------------
+# Upload ids
+
+proc uploadKey(tenantId, uploadId: string): string = tenantId & "/" & uploadId
+
+proc uploadInUse*(m: JobManager; tenantId, uploadId: string): tuple[used: bool, jobId: string] =
+  ## Whether a token with this id was used: its job is still known, or the
+  ## token could otherwise be used again.
+  let key = uploadKey(tenantId, uploadId)
+  if key in m.uploads:
+    let entry = m.uploads[key]
+    if entry.jobId.len == 0 or entry.jobId in m.jobs or entry.expiresAt > getTime().toUnix():
+      return (true, entry.jobId)
+    m.uploads.del(key)
+
+proc reserveUpload*(m: JobManager; tenantId, uploadId: string; expiresAt: int64): bool =
+  ## Takes the id for an upload that is being received. False when it is taken.
+  if m.uploadInUse(tenantId, uploadId).used:
+    return false
+  m.uploads[uploadKey(tenantId, uploadId)] = ("", expiresAt)
+  true
+
+proc releaseUpload*(m: JobManager; tenantId, uploadId: string) =
+  ## Gives back an id whose upload was refused.
+  let key = uploadKey(tenantId, uploadId)
+  if key in m.uploads and m.uploads[key].jobId.len == 0:
+    m.uploads.del(key)
 
 # ---------------------------------------------------------------------------
 # Persistence
@@ -559,6 +596,8 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
   let cutoff = (getTime() - m.retention).toUnixMs()
   m.db.pruneJobs(cutoff)
   let queue = if rebuild == nil: initTable[string, QueuedJob]() else: m.db.queuedJobs()
+  for used in m.db.usedUploadTokens(getTime().toUnix()):
+    m.uploads[uploadKey(used.tenantId, used.tokenId)] = (used.jobId, used.expiresAt)
   if queue.len > 0:
     m.db.countRestart()
   var known: seq[string]
@@ -571,6 +610,7 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
     known.add id
     if finishedAtMs == 0 and id in queue:
       let rec = JobRecord(id: id, tenantId: tenantId, status: statusQueued, queued: true,
+                          uploadId: view{"uploadId"}.getStr(), reference: view{"reference"},
                           attempts: queue[id].attempts, maxRetries: m.retryDelays.len,
                           lastAttemptAt: fromUnixMs(queue[id].lastAttemptAt))
       try: rec.createdAt = parse(view{"createdAt"}.getStr(), "yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", utc()).toTime()
@@ -606,6 +646,7 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
     try: status = parseEnum[JobStatus](view{"status"}.getStr())
     except ValueError: discard
     let rec = JobRecord(id: id, tenantId: tenantId, stored: view, status: status,
+                        uploadId: view{"uploadId"}.getStr(), reference: view{"reference"},
                         finishedAt: fromUnix(finished div 1000) +
                                     initDuration(milliseconds = finished mod 1000),
                         callback: callback, callbackStatus: callbackNone, queued: id in queue)
@@ -625,6 +666,9 @@ proc restoreJobs*(m: JobManager; rebuild: RebuildProc = nil): int =
       try: m.db.saveJob(id, tenantId, finished, $view)
       except StateDbError: discard
     inc result
+  for id, rec in m.jobs:
+    if rec.uploadId.len > 0 and uploadKey(rec.tenantId, rec.uploadId) notin m.uploads:
+      m.uploads[uploadKey(rec.tenantId, rec.uploadId)] = (id, 0'i64)
   if rebuild != nil:
     # Left by a crash between saving an upload and its job, or the reverse.
     for id in queue.keys:
@@ -685,6 +729,13 @@ proc prune(m: JobManager) =
       expired.add id
   for id in expired:
     m.jobs.del(id)
+  if expired.len > 0:
+    let now = getTime().toUnix()
+    var free: seq[string]
+    for key, entry in m.uploads:
+      if entry.jobId.len > 0 and entry.jobId notin m.jobs and entry.expiresAt <= now:
+        free.add key
+    for key in free: m.uploads.del(key)
   if m.db != nil and expired.len > 0:
     try: m.db.pruneJobs(cutoff.toUnixMs())
     except StateDbError as e: echo "pixerver2: could not prune jobs: ", e.msg
@@ -760,13 +811,15 @@ proc parseUpload*(m: JobManager; body: sink string; contentType: string): Future
   uploadQueue.send(UploadItem(id: id, contentType: contentType, data: body))
 
 proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
-                  upload: ref string; request: string): Future[JobRecord] {.async.} =
+                  upload: ref string; request, uploadId: string; tokenExpiresAt: int64;
+                  reference: JsonNode): Future[JobRecord] {.async.} =
   m.prune()
   if m.pending >= m.maxPending:
     raise newException(QueueFullError, "too many jobs are queued; retry later")
   if m.pendingBy[plan.tenantId] >= m.maxPendingPerTenant:
     raise newException(QueueFullError, "this tenant has too many jobs queued; retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
+                     uploadId: uploadId, reference: reference,
                      createdAt: getTime(), callback: callback)
   if m.db != nil and request.len > 0:
     let bytes = upload[].len
@@ -779,13 +832,16 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
       let problem = await saved
       if problem.len > 0:
         raise newException(StateDbError, problem)
-      m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, bytes)
+      m.db.enqueue(result.id, result.tenantId, $result.toJson(), request, plan.sourceHint, bytes,
+                   uploadId, tokenExpiresAt)
     except StateDbError:
       m.countPending(plan.tenantId, -1)
       raise
     result.queued = true
     result.maxRetries = m.retryDelays.len
     m.jobs[result.id] = result
+    if uploadId.len > 0:
+      m.uploads[uploadKey(result.tenantId, uploadId)] = (result.id, tokenExpiresAt)
     m.addWork(WorkItem(plan: plan, path: m.db.uploadPath(result.id),
                        mayRetry: m.rebuild != nil and m.retryDelays.len > 0))
     return
@@ -797,18 +853,21 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
     buffer = allocShared(len)
     copyMem(buffer, addr upload[][0], len)
   m.jobs[result.id] = result
+  if uploadId.len > 0:
+    m.uploads[uploadKey(result.tenantId, uploadId)] = (result.id, tokenExpiresAt)
   m.persist(result)
   m.countPending(plan.tenantId, 1)
   m.addWork(WorkItem(plan: plan, data: buffer, len: len))
 
 proc submit*(m: JobManager; plan: JobPlan; callback: CallbackPlan;
-             data: sink string; request = ""): Future[JobRecord] =
+             data: sink string; request = ""; uploadId = ""; tokenExpiresAt = 0'i64;
+             reference: JsonNode = nil): Future[JobRecord] =
   ## Queues a job. Fails with `QueueFullError` when too many jobs are waiting.
   ## With a state database and the client's `request`, the job is saved first
   ## and survives a restart; fails with `StateDbError` when that is impossible.
   let upload = new string
   upload[] = data
-  m.submitUpload(plan, callback, upload, request)
+  m.submitUpload(plan, callback, upload, request, uploadId, tokenExpiresAt, reference)
 
 proc pendingJobs*(m: JobManager): int = m.pending
 proc waitingJobs*(m: JobManager): int = m.waiting.len
@@ -817,6 +876,23 @@ proc find*(m: JobManager; tenantId, jobId: string): JobRecord =
   ## Returns the job only when it belongs to `tenantId`.
   let rec = m.jobs.getOrDefault(jobId)
   if rec != nil and rec.tenantId == tenantId: rec else: nil
+
+proc findUpload*(m: JobManager; tenantId, uploadId: string): JobRecord =
+  ## The job of the upload that the tenant named `uploadId`.
+  let entry = m.uploads.getOrDefault(uploadKey(tenantId, uploadId))
+  if entry.jobId.len > 0: m.find(tenantId, entry.jobId) else: nil
+
+proc list*(m: JobManager; tenantId: string; status = ""; uploadIdPrefix = "";
+           limit = 50): seq[JobRecord] =
+  ## A tenant's jobs, newest first.
+  var ids: seq[string]
+  for id, rec in m.jobs:
+    if rec.tenantId == tenantId and rec.uploadId.startsWith(uploadIdPrefix) and
+        (status.len == 0 or (if rec.stored != nil: rec.stored{"status"}.getStr() else: $rec.status) == status):
+      ids.add id
+  ids.sort(order = SortOrder.Descending) # ids start with the time
+  for id in ids[0 ..< min(ids.len, limit)]:
+    result.add m.jobs[id]
 
 proc noteCleanStop*(m: JobManager) =
   ## To be called right before the process ends on request. Running jobs start

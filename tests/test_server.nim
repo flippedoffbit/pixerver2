@@ -110,7 +110,7 @@ suite "http reader":
                     "Content-Length: -1\r\n", "Content-Length: +2\r\n",
                     "Content-Length: 2, 2\r\n", "Content-Length: \r\n",
                     "Content-Length : 2\r\n", "no colon\r\n",
-                    "A: b\r\n folded\r\n", "X: " & repeat('x', 9000) & "\r\n",
+                    "A: b\r\n folded\r\n", "X: " & repeat('x', 17_000) & "\r\n",
                     repeat("A: b\r\n", 200)]:
       checkpoint(headers[0 ..< min(60, headers.len)])
       check exchange(Head & headers & "\r\nhi").startsWith("HTTP/1.1 400")
