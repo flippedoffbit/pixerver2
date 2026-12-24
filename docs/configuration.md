@@ -53,7 +53,8 @@ as SHA-256 only.
   neither loses nor hurries a retry. A broken image or a
   refused address is not tried again. This needs the state database.
 - The report stays in the database for `PIXERVER_JOB_RETENTION_DAYS`, readable
-  with the tenant's token, also when its callback could not be delivered.
+  with the tenant token or the upload token of that job, also when its callback
+  could not be delivered.
 - A resumed job uses the tenant's current keys. If the service crashes three times
   while a job is running, the job is reported as failed instead of tried again.
   Stopping it with SIGTERM, as `docker stop` does, doesn't count.
@@ -69,6 +70,18 @@ volume as the state database, keeping one takes no second write.
 The in-memory copy serves requests, so run a single replica per database; a
 second service on the same database refuses to start. To use several, give each
 its own database and route each tenant to a fixed one.
+
+## Behind HTTPS
+
+Users talk to the service directly, and tokens travel in headers, so put it
+behind a reverse proxy that speaks HTTPS, such as Caddy or nginx, and let only
+the proxy reach its port (`PIXERVER_HOST=127.0.0.1`). The proxy has to:
+
+- accept request headers of 16 KB, because an upload token can be 15 KB;
+- accept bodies as large as `PIXERVER_MAX_UPLOAD_MB`, without a short timeout;
+- pass `Authorization` and `X-Pixerver-Tenant` on unchanged.
+
+You may keep `/admin/v1` away from the internet in the proxy: only you need it.
 
 ## Hardware encoding (experimental)
 

@@ -23,7 +23,7 @@
 
 - An app or website needs uploads converted to modern formats and several sizes, without a paid image service, and without the files passing through its own backend.
 - Files or folders need converting in a script or build step: use `pixerver2 convert`.
-- Several customers share one conversion server, each with its own storage and credentials.
+- Several apps or clients share one server, each as a tenant with its own tokens, signing secrets, storage and credentials.
 - A custom or rare file format has to be read or written next to the common ones.
 
 Choose something else for: resizing at request time behind a CDN, video or animation, general photo editing, or Windows.
@@ -65,9 +65,9 @@ Common mistakes: sending the request as a form field (it belongs in the token); 
 
 ## Guides
 
-- [Examples and use cases](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/examples.md): websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript clients, callbacks
-- [Jobs API](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/api.md): requests, output settings, callbacks
-- [Configuration](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/configuration.md): environment variables, tenants, keys, experimental hardware encoding
+- [Examples and use cases](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/examples.md): direct uploads with signed tokens, websites, avatars, watermarks, batch jobs, S3 and R2, Python and JavaScript clients, callbacks
+- [Jobs API](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/api.md): upload tokens, requests, output settings, callbacks
+- [Configuration](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/configuration.md): environment variables, tenants, tenant tokens, signing secrets, keys, HTTPS, experimental hardware encoding
 - [Storage](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/storage.md): S3, GCS, Azure, HTTP, FTP, SFTP, local directory
 - [Building](https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/docs/building.md): build.sh, container image, HEIC, releases, troubleshooting
 

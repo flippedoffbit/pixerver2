@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: image conversion as a service, in one small static binary" width="100%"></a>
+  <a href="https://flippedoffbit.github.io/pixerver2/"><img src="docs/assets/banner.svg" alt="pixerver2: self-hosted image upload pipeline, in one small static binary" width="100%"></a>
 </p>
 
 <h1 align="center">Self-hosted image uploads: converted to AVIF, WebP and JPEG XL, delivered to your storage</h1>

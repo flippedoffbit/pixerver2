@@ -1,7 +1,9 @@
 # Storage backends
 
 The backend kind is the part of the name before `:`. Each backend reads
-its config and credentials from the keys it names.
+its config and credentials from the keys it names. A tenant saves those with
+`PUT /v1/keys/:key` and its [tenant token](configuration.md#tenants). Every stored
+file's name starts with the upload's id, which the tenant chose.
 
 | Kind | Config | Credentials |
 |---|---|---|
