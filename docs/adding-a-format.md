@@ -90,6 +90,9 @@ compiler rejects procs that use global strings, sequences or objects.
 - **Rows:** row `y` starts at `image.rowOffset(y)`. Rows can be longer than
   `width * 4`, so never treat `data` as one block when encoding.
 - **`alphaMode`:** set `alphaNone` for opaque files, `alphaStraight` otherwise.
+  A decoder whose file stores colors multiplied by their transparency may return
+  them so with `alphaPremultiplied`: they are made plain right after `decode`, so
+  `encode` never sees that mode for 8- and 16-bit images and needs no case for it.
 - **`iccProfile`:** set it when the file has a color profile. When encoding,
   `profileToEmbed(image, settings)` returns the one to write, or "". A format
   that cannot store profiles changes the look of wide-gamut photos; say so in
@@ -102,7 +105,8 @@ compiler rejects procs that use global strings, sequences or objects.
 `decode` gets files from strangers.
 
 - **Check the length before every read.** In Nim an index out of range is a
-  `Defect`. It is not caught, and it ends the worker thread. In C, or with
+  `Defect`. The service catches it only as a last resort and fails the whole
+  job with "internal error", every other output included. In C, or with
   `copyMem`, it can read or write other memory.
 - **Call `checkDecodeDimensions(width, height, "NAME")` before allocating.**
   A 20-byte file can claim to be 60000 pixels wide.

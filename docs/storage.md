@@ -59,8 +59,14 @@ FTP and SFTP go through the vendored libcurl (with libssh2):
   prints it as `SHA256:...`).
 - On Linux a private key is passed to libssh2 through an in-memory file
   and never written to disk.
-- Every upload goes to a temporary name first and is renamed into place.
+- Every upload goes to a temporary name first and is renamed into place. A file
+  of that name is replaced, and a failed upload removes its temporary file.
 
 All outbound connections (callbacks and every network backend) go through
 libcurl and connect only to the addresses the network policy checked.
+
+An upload to S3, Azure or an HTTP endpoint gets 30 seconds and one more for every
+32 KB, so a large file on a slow line is not cut off; one that stops moving for
+30 seconds is ended and tried again. Files in a directory are flushed to the disk
+before they are reported as stored.
 Environment proxy variables are ignored.

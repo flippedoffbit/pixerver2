@@ -62,6 +62,7 @@ var
   TJPARAM_PROGRESSIVE* {.importc, header: "<turbojpeg.h>".}: cint
   TJPARAM_MAXPIXELS* {.importc, header: "<turbojpeg.h>".}: cint
   TJPARAM_SAVEMARKERS* {.importc, header: "<turbojpeg.h>".}: cint
+  TJPARAM_SCANLIMIT* {.importc, header: "<turbojpeg.h>".}: cint
 
   TJERR_WARNING* {.importc, header: "<turbojpeg.h>".}: cint
   TJERR_FATAL* {.importc, header: "<turbojpeg.h>".}: cint

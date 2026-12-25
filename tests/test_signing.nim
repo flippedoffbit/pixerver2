@@ -2,7 +2,21 @@ import std/[base64, strutils]
 import unittest
 
 import pixerver2/crypto
-import pixerver2/backends/[sigv4, azure, common]
+import pixerver2/backends/[sigv4, azure, common, s3]
+
+suite "S3 endpoints":
+  test "the signed host is what the client sends":
+    proc host(endpoint: string; pathStyle = true): string =
+      objectLocation(S3Config(bucket: "media", endpoint: endpoint, pathStyle: pathStyle), "a/b.png").host
+    check host("https://minio.example.com") == "minio.example.com"
+    check host("https://minio.example.com:443") == "minio.example.com" # left out by the client too
+    check host("http://minio.example.com:80") == "minio.example.com"
+    check host("https://minio.example.com:9000") == "minio.example.com:9000"
+    check host("http://minio.example.com:443") == "minio.example.com:443"
+    check host("https://s3.example.com", pathStyle = false) == "media.s3.example.com"
+    check host("http://[fd00::5]:9000") == "[fd00::5]:9000"
+    check objectLocation(S3Config(bucket: "media", endpoint: "http://[fd00::5]:9000", pathStyle: true),
+                         "a/b.png").url == "http://[fd00::5]:9000/media/a/b.png"
 
 suite "AWS SigV4":
   # Test vectors from the AWS S3 documentation, "Signature Calculations for

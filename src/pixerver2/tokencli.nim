@@ -23,6 +23,14 @@ Upload with:
   curl HOST/v1/jobs -H "X-Pixerver-Tenant: TENANT" -H "Authorization: Bearer TOKEN" -F file=@photo.jpg
 """
 
+proc whole(text: string; most: int): int =
+  ## A number from 1 to `most`, or 0 for anything else.
+  try:
+    let n = parseInt(text)
+    if n in 1 .. most: n else: 0
+  except ValueError:
+    0
+
 proc runToken*(args: seq[string]): int =
   ## Exit code: 0 done, 2 for bad arguments.
   if args.len == 0 or "--help" in args or "-h" in args:
@@ -48,9 +56,11 @@ proc runToken*(args: seq[string]): int =
       of "--key-id": keyId = value
       of "--secret-file": secretFile = value
       of "--minutes":
-        if parseInt(value, minutes) != value.len or minutes < 1: return bad("--minutes must be a positive number")
+        minutes = whole(value, 525_600) # a year
+        if minutes < 1: return bad("--minutes must be between 1 and 525600")
       else:
-        if parseInt(value, maxBytes) != value.len or maxBytes < 1: return bad("--max-bytes must be a positive number")
+        maxBytes = whole(value, high(int) div 2)
+        if maxBytes < 1: return bad("--max-bytes must be a positive number")
     elif arg.len > 1 and arg[0] == '-':
       return bad("unknown option " & arg)
     elif input.len > 0:

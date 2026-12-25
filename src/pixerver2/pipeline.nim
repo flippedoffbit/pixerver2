@@ -159,6 +159,8 @@ proc codecSettings(text: string): JsonNode =
     if result.hasKey(k):
       result.delete(k)
 
+const NotTried* = "not tried, an earlier write failed"
+
 proc canRetry*(report: JobReport): bool =
   ## Whether a write failed that may work later. Images that cannot be decoded
   ## or encoded, and refused destinations, stay that way.
@@ -176,7 +178,7 @@ proc writeTo(plan: JobPlan; backend, key: string; data: openArray[uint8];
       return d
   result = DestinationReport(backend: backend, key: key)
   if skipDown and backend in down:
-    result.error = "not tried, an earlier write failed: " & down[backend]
+    result.error = NotTried & ": " & down[backend]
     result.temporary = true
     return
   try:

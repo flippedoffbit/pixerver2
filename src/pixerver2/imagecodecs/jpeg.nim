@@ -1,6 +1,6 @@
 ## High-level JPEG helpers for `RawImage`, backed by TurboJPEG.
 
-import std/[json, strutils]
+import std/[json, os, strutils]
 
 import pixerver2/rawimage
 import pixerver2/codecs/jpeg
@@ -191,7 +191,23 @@ proc encodeJpeg*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
 # ---------------------------------------------------------------------------
 # Decode
 
-proc decodeJpeg*(data: openArray[uint8]): RawImage =
+const ScanLimitSetting* = "PIXERVER_MAX_JPEG_SCANS"
+
+proc jpegScanLimit*(): int =
+  ## Most scans a progressive JPEG may have; 0 means any number. A small file
+  ## can ask for the whole picture to be decoded again for each of thousands
+  ## of scans, while real ones have about ten.
+  let text = getEnv(ScanLimitSetting).strip()
+  if text.len == 0:
+    return 500
+  try:
+    result = parseInt(text)
+  except ValueError:
+    result = -1
+  if result notin 0 .. 65535:
+    raise newException(ValueError, ScanLimitSetting & " must be between 0 and 65535, not '" & text & "'")
+
+proc decodeJpegChecked(data: openArray[uint8]): RawImage =
   ## Decodes an 8-bit JPEG to opaque RGBA8 `RawImage`, keeping the embedded
   ## ICC profile and EXIF orientation. CMYK/YCCK and 12/16-bit JPEGs are
   ## rejected with `UnsupportedCodecError`.
@@ -203,6 +219,7 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
   try:
     # 4 = keep only ICC profile (APP2) markers.
     handle.tjCheck(tj3Set(handle, TJPARAM_SAVEMARKERS, 4), "JPEG marker setup")
+    handle.tjCheck(tj3Set(handle, TJPARAM_SCANLIMIT, jpegScanLimit().cint), "JPEG scan limit setup")
     handle.tjCheck(tj3DecompressHeader(handle, dataPtr(data), data.len.csize_t),
                    "JPEG header parse")
     let width = tj3Get(handle, TJPARAM_JPEGWIDTH).int
@@ -231,14 +248,36 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
 
     let rc = tj3Decompress8(handle, dataPtr(data), data.len.csize_t,
                             dataPtr(result.data), result.stride.cint, TJPF_RGBA)
-    # Warnings (e.g. a few missing bytes at the end, common in the wild) still
-    # produce a usable image; only fatal errors fail the decode.
-    if rc != 0 and tj3GetErrorCode(handle) != TJERR_WARNING:
-      handle.tjCheck(rc, "JPEG decode")
+    # A few warnings are harmless and common in files from cameras and old
+    # programs; the picture is whole. Anything else fails the decode. The
+    # library's own "only a warning" is no guide: once a file has ended early
+    # it stays set, also for the errors that follow, and the picture is gray
+    # or garbage from there on. Storing that as a success would hide a
+    # cut-off upload.
+    if rc != 0:
+      let said = $tj3GetErrorStr(handle)
+      var harmless = false
+      for known in ["extraneous bytes before marker", "Invalid SOS parameters for sequential JPEG",
+                    "unknown JFIF revision number", "Unknown Adobe color transform code"]:
+        if known.toLowerAscii() in said.toLowerAscii(): harmless = true
+      if "premature end" in said.toLowerAscii():
+        raise newException(CodecError, "the JPEG is cut off: it ends before the picture does")
+      elif not harmless or tj3GetErrorCode(handle) != TJERR_WARNING:
+        raise newException(CodecError, "JPEG decode failed: " & said)
 
     result.orientation = jpegExifOrientation(data)
   finally:
     tj3Destroy(handle)
+
+proc decodeJpeg*(data: openArray[uint8]): RawImage =
+  try:
+    result = decodeJpegChecked(data)
+  except CodecError as e:
+    # libjpeg's own words for the scan limit; say where the number comes from.
+    if "scans" in e.msg and jpegScanLimit() > 0:
+      raise newException(CodecError, e.msg & " (the limit is " & ScanLimitSetting & ", " &
+        $jpegScanLimit() & "; 0 allows any number)")
+    raise
 
 proc sniffJpeg(data: openArray[uint8]): bool =
   hasBytes(data, 0, [0xFF'u8, 0xD8, 0xFF])

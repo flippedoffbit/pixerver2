@@ -45,6 +45,7 @@ putEnv("PIXERVER_HARDWARE_ENCODER", "off")
 let builtIn = encode(codecAvif, image)
 putEnv("PIXERVER_FFMPEG", dir / "ffmpeg")
 putEnv("PIXERVER_HARDWARE_ENCODER", "nvenc")
+hardwarePauseMs = 0 # each test on its own; the pause has its test
 writeFile(dir / "frame.obu", content(builtIn, "mdat"))
 let working = "echo \"$*\" >'" & dir & "/args'; cat | wc -c >'" & dir & "/size'; cat '" & dir & "/frame.obu'"
 
@@ -109,6 +110,22 @@ suite "hardware encoding":
     discard encode(codecAvif, image, %*{"lossless": true})
     discard encode(codecAvif, image, %*{"pixelFormat": "yuv444"})
     check not fileExists(dir / "used")
+
+  test "after three failures in a row it is left alone for a while":
+    hardwareResume()
+    hardwarePauseMs = 60_000
+    fakeFfmpeg("touch '" & dir & "/ran'; exit 1")
+    for _ in 1 .. 3:
+      check encode(codecAvif, image) == builtIn
+    check fileExists(dir / "ran")
+    removeFile(dir / "ran")
+    fakeFfmpeg("touch '" & dir & "/ran'; " & working)
+    check encode(codecAvif, image) == builtIn
+    check not fileExists(dir / "ran")
+    hardwareResume()
+    check encode(codecAvif, image) != builtIn or fileExists(dir / "ran")
+    check fileExists(dir / "ran")
+    hardwarePauseMs = 0
 
   test "a wrong name is refused":
     putEnv("PIXERVER_HARDWARE_ENCODER", "warp")

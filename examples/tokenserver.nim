@@ -49,7 +49,7 @@ proc newTokenServer*(path, secret: string; base: JsonNode = newJObject()): Serve
       await ctx.badRequest("id must be 1 to 128 characters of [A-Za-z0-9_.-], starting with a letter or digit")
       return
     let minutes = request{"minutes"}.getInt(15)
-    if minutes notin 1 .. MaxMinutes:
+    if (request.hasKey("minutes") and request["minutes"].kind != JInt) or minutes notin 1 .. MaxMinutes:
       await ctx.badRequest("minutes must be between 1 and " & $MaxMinutes)
       return
     let expiresAt = getTime().toUnix() + minutes * 60

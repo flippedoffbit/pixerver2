@@ -20,6 +20,9 @@ type
     code*: int
     body*: string
 
+const MinBytesPerMs = 32
+  ## The slowest line on which an upload still gets through: 32 KB a second.
+
 proc snippet(body: string): string =
   result = body.strip()
   if result.len > 300:
@@ -35,7 +38,12 @@ proc sendOnce*(pins: seq[string]; meth: HttpMethod; url: string; headers: HttpHe
     e.setStr(CURLOPT_URL, url)
     e.setStr(CURLOPT_PROTOCOLS_STR, "http,https")
     e.setStr(CURLOPT_REDIR_PROTOCOLS_STR, "http,https")
-    e.setLong(CURLOPT_TIMEOUT_MS, timeoutMs)
+    # The time allowed grows with the body: a fixed limit would cut every large
+    # upload on a slow line, on each try again. A transfer that stops moving is
+    # still ended after `timeoutMs`.
+    e.setLong(CURLOPT_TIMEOUT_MS, timeoutMs + body.len div MinBytesPerMs)
+    e.setLong(CURLOPT_LOW_SPEED_LIMIT, 1024)
+    e.setLong(CURLOPT_LOW_SPEED_TIME, max(1, timeoutMs div 1000))
     e.setLong(CURLOPT_CONNECTTIMEOUT_MS, min(timeoutMs, 10_000))
     e.setList(CURLOPT_RESOLVE, pins)
     e.useTrustStore()

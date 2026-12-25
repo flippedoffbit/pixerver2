@@ -29,6 +29,11 @@ proc routes(srv: Server) =
                       "type": ctx.header("content-type")})
   srv.router.get("/silent") do (ctx: Context) {.async.}:
     discard
+  let small: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
+    ctx.bodyLimit = 10
+    await ctx.next()
+  srv.router.post("/small", mws(small)) do (ctx: Context) {.async.}:
+    await ctx.text(ctx.req.body)
 
 let srv = newServer(port = Port1, host = "127.0.0.1", maxBodySize = 300_000)
 srv.fastcgi = true
@@ -116,6 +121,9 @@ suite "fastcgi records":
     check requestHead({"REQUEST_URI": "/uploads/v1/jobs?x=1", "PATH_INFO": "/v1/jobs",
                        "QUERY_STRING": "x=1"}).target == "/v1/jobs?x=1"
     check requestHead({"SCRIPT_NAME": "/health", "QUERY_STRING": ""}).target == "/health"
+    # PATH_INFO is decoded: what would end the path is encoded again.
+    check requestHead({"PATH_INFO": "/v1/jobs/a?b%41 c#d", "QUERY_STRING": "x=1"}).target ==
+      "/v1/jobs/a%3Fb%2541%20c%23d?x=1"
 
 suite "fastcgi server":
 
@@ -130,6 +138,7 @@ suite "fastcgi server":
     check r.header("connection") == "" # that is the web server's business
     check ask("GET", "/nothing").code == 404
     check ask("BREW", "/hi").code == 400
+    check ask("GET", "//x/hi").code == 400 # a host and "/hi" to the parser
 
   test "a body arrives in any number of records":
     let body = repeat("0123456789", 20_000) # more than three records
@@ -186,6 +195,17 @@ suite "fastcgi server":
     check undeclared.reply().code == 413
     undeclared.close()
     check ask("POST", "/echo", Yes, repeat('x', 300_000)).code == 200
+    # A route's own, smaller limit.
+    check ask("POST", "/small", body = "hello").body == "hello"
+    let over = ask("POST", "/small", body = "hello world")
+    check over.code == 413
+    check "exceeds 10 bytes" in over.body
+    let unsaid = dial()
+    waitFor unsaid.send(record(fcgiBeginRequest, 1, beginBody(roleResponder, false)) &
+      record(fcgiParams, 1, encodePairs({"REQUEST_METHOD": "POST", "REQUEST_URI": "/small"})) &
+      record(fcgiParams, 1, "") & stream(fcgiStdin, 1, "hello world") & record(fcgiStdin, 1, ""))
+    check unsaid.reply().code == 413
+    unsaid.close()
 
   test "a kept connection takes more requests, also after an early answer":
     let sock = dial()

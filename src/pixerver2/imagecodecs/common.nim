@@ -90,12 +90,20 @@ const MaxDecodePixels* {.intdefine: "pixerverMaxDecodePixels".} = 268_435_456
 var decodePixelLimit* = MaxDecodePixels
   ## The limit in use; the service lowers it. Set before any thread starts.
 
+var decodeLimitNote* = ""
+  ## Added to errors about the limit: where the program that set it lets it be
+  ## changed. Set before any thread starts.
+
+proc limitNote*(): string =
+  {.cast(gcsafe).}: # written once, before the threads that read it exist
+    result = decodeLimitNote
+
 proc checkDecodeDimensions*(width, height: int; codec: string) =
   if width <= 0 or height <= 0:
     raise newException(CodecError, codec & " image has invalid dimensions")
   if width > decodePixelLimit div height:
     raise newException(CodecError, codec & " image exceeds the decode pixel limit (" &
-      $width & "x" & $height & ", at most " & $(decodePixelLimit div 1_000_000) & " megapixels)")
+      $width & "x" & $height & ", at most " & $(decodePixelLimit div 1_000_000) & " megapixels" & limitNote() & ")")
 
 proc clampInt*(value, low, high: int): int =
   max(low, min(value, high))

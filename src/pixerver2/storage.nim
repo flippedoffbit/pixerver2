@@ -14,6 +14,8 @@
 ## tenant can never write outside its own directory.
 
 import std/[json, os, strutils]
+when defined(posix):
+  import std/posix
 
 import pixerver2/ids
 import pixerver2/netpolicy
@@ -36,6 +38,24 @@ proc directoryPublicBase(target: BackendTarget): string =
       raise newException(StorageError, "directory backend config.publicBaseUrl must be a string")
     return baseUrl(cfg["publicBaseUrl"].getStr(), "directory backend config.publicBaseUrl")
 
+proc reason(): string =
+  ## Why a file could not be written, without the path on this server: the
+  ## message goes into the tenant's report.
+  let e = getCurrentException()
+  if e of OSError: osErrorMsg(OSErrorCode((ref OSError)(e).errorCode))
+  else: "the file could not be written"
+
+proc flush(path: string) =
+  ## Returns when the file or directory would survive a power cut. The job is
+  ## reported as stored right after, and its upload is deleted.
+  when defined(posix):
+    let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+    if fd < 0: raiseOSError(osLastError())
+    let failed = fsync(fd) != 0 and errno != EINVAL # EINVAL: not supported here
+    let error = osLastError()
+    discard posix.close(fd)
+    if failed: raiseOSError(error)
+
 proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
                     data: openArray[uint8]): StoredObject =
   let sub = directorySubPath(target)
@@ -52,9 +72,11 @@ proc storeDirectory(plan: JobPlan; target: BackendTarget; key: string;
   try:
     createDir(dir)
     writeFile(tmp, data)
+    flush(tmp)
     moveFile(tmp, path)
+    flush(dir)
   except OSError, IOError:
-    let msg = getCurrentExceptionMsg()
+    let msg = reason()
     try: removeFile(tmp)
     except OSError: discard
     raise newException(StorageError, "directory write failed: " & msg)
@@ -89,12 +111,14 @@ proc keepOriginal*(plan: JobPlan; data: openArray[uint8]; uploadPath, extension:
         let tmp = dir / (".tmp-" & randomToken(8))
         try:
           writeFile(tmp, data)
+          flush(tmp)
           moveFile(tmp, path)
         except OSError, IOError:
           discard tryRemoveFile(tmp)
           raise
+      flush(dir)
   except OSError, IOError:
-    raise newException(StorageError, "could not keep the original: " & getCurrentExceptionMsg())
+    raise newException(StorageError, "could not keep the original: " & reason())
   StoredObject(location: "originals/" & plan.tenantId & "/" & extractFilename(path))
 
 proc policyFor*(plan: JobPlan): NetPolicy =

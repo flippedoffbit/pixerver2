@@ -35,6 +35,9 @@ const
 
 var
   CURLOPT_URL* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_NOBODY* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_LOW_SPEED_LIMIT* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_LOW_SPEED_TIME* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_ERRORBUFFER* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_WRITEFUNCTION* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_WRITEDATA* {.importc, header: "<curl/curl.h>".}: CurlOption
@@ -164,6 +167,8 @@ proc close*(e: var Easy) =
 
 proc setStr*(e: var Easy; opt: CurlOption; value: string) =
   ## curl copies string options (CURLOPT_POSTFIELDS excepted).
+  if '\0' in value: # curl would see only what comes before it
+    raise newException(CurlError, "setopt: a zero byte in a text option")
   e.check(curl_easy_setopt(e.h, opt, value.cstring), "setopt")
 
 proc setLong*(e: var Easy; opt: CurlOption; value: int) =

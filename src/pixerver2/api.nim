@@ -65,10 +65,12 @@ type
     db*: StateDb ## durable copy of tenants and keys; nil keeps them in memory only
     version*: string
     waiters: int ## requests that wait for a job to finish
+    waitersBy: CountTable[string] ## the same per tenant
 
 const
   MaxWaitSeconds* = 60
   MaxWaiters = 512 ## beyond that, a request that asks to wait is answered at once
+  MaxWaitersPerTenant = 128 ## so that one tenant's users cannot take them all
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
              maxUploadBytes = 100 * 1024 * 1024; allowPrivateNetworks = false): App =
@@ -121,6 +123,21 @@ proc uploadLimit*(app: App; tenant: Tenant; token: UploadToken): int =
   if token != nil and token.maxBytes > 0 and token.maxBytes < result:
     result = token.maxBytes.int
 
+proc tooLargeMessage(app: App; tenant: Tenant; token: UploadToken): string =
+  ## Names the limit that was the smallest, and so where to raise it.
+  let limit = app.uploadLimit(tenant, token)
+  let source =
+    if token != nil and token.maxBytes > 0 and token.maxBytes.int == limit and
+        limit < app.maxUploadBytes and
+        (tenant.limits.maxUploadBytes <= 0 or limit < tenant.limits.maxUploadBytes):
+      "this upload token (its maxBytes claim)"
+    elif tenant.limits.maxUploadBytes > 0 and tenant.limits.maxUploadBytes == limit and
+        limit < app.maxUploadBytes:
+      "this tenant (limits.maxUploadBytes, set with PUT /v1/limits)"
+    else:
+      "the service (PIXERVER_MAX_UPLOAD_MB)"
+  "the upload is larger than the " & $limit & " bytes allowed by " & source
+
 proc bearerToken(ctx: Context): string =
   let value = ctx.header("authorization").strip()
   if value.len > 7 and value[0 .. 6].toLowerAscii() == "bearer ":
@@ -145,6 +162,26 @@ proc bodyObject(ctx: Context): JsonNode =
   if result.kind != JObject:
     return nil
 
+proc forUser(view: JsonNode): JsonNode =
+  ## What an upload token reads of its job: whether each file was stored and
+  ## where, without what belongs to the tenant: a query in the address of a
+  ## storage, what a storage answered, and how the callback went wrong.
+  result = view.copy()
+  proc tidy(entry: JsonNode) =
+    if entry.kind != JObject:
+      return
+    if entry.hasKey("location"):
+      entry["location"] = %entry["location"].getStr().split('?', 1)[0]
+    if entry.hasKey("error"):
+      entry["error"] = %"could not be stored"
+  for name in ["original", "passed", "failed"]:
+    for entry in result{name}.getElems(): tidy(entry)
+  for output in result{"outputs"}.getElems():
+    for entry in output{"destinations"}.getElems(): tidy(entry)
+  if result{"callback"} != nil and result["callback"].kind == JObject and
+      result["callback"].hasKey("error"):
+    result["callback"].delete("error")
+
 proc mountApi*(s: Server; app: App) =
   ## Registers the tenant and admin routes on `s`.
 
@@ -161,8 +198,10 @@ proc mountApi*(s: Server; app: App) =
     ## A tenant token, or an upload token signed with a secret of the tenant
     ## that the request names. Runs before any of the upload is read.
     let bearer = ctx.bearerToken()
-    if '.' notin bearer:
-      let tenant = app.tenants.authenticate(bearer)
+    # A tenant token first: one of the caller's choosing may contain a dot.
+    let known = app.tenants.authenticate(bearer)
+    if known != nil or '.' notin bearer:
+      let tenant = known
       if tenant == nil:
         await ctx.fail(Http401, "missing or invalid token")
         return
@@ -251,15 +290,16 @@ proc mountApi*(s: Server; app: App) =
       await ctx.json(answer, Http409)
       return
     if ctx.contentLength() > app.uploadLimit(tenant, token) + 1024 * 1024:
-      await ctx.fail(Http413, "the upload is larger than the " & $app.uploadLimit(tenant, token) &
-                     " bytes allowed")
+      await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
       return
+    # Also for a body that does not say its length.
+    ctx.bodyLimit = app.uploadLimit(tenant, token) + 1024 * 1024
     await ctx.next())) do (ctx: Context) {.async.}:
     let tenant = ctx.get("tenant", Tenant)
     let token = ctx.get("uploadToken", UploadToken)
     let limit = app.uploadLimit(tenant, token)
     if ctx.req.body.len > limit + 1024 * 1024:
-      await ctx.fail(Http413, "the upload is larger than the " & $limit & " bytes allowed")
+      await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
       return
     # From here on the id is taken, also against a second request that arrives
     # while this one is being saved.
@@ -279,7 +319,7 @@ proc mountApi*(s: Server; app: App) =
         await ctx.fail(Http400, "uploaded file is empty")
         return
       if upload.data.len > limit:
-        await ctx.fail(Http413, "the upload is larger than the " & $limit & " bytes allowed")
+        await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
         return
       let hint =
         if upload.contentType.len > 0 and upload.contentType != "application/octet-stream":
@@ -301,6 +341,9 @@ proc mountApi*(s: Server; app: App) =
       if problem.len > 0:
         await ctx.fail(Http400, problem)
         return
+      if app.tenants.getTenant(tenant.id) != tenant: # removed while this was read
+        await ctx.fail(Http401, "missing or invalid token")
+        return
       let queued = app.jobs.submit(plan, callback, move upload.data, $token.contract,
                                    token.id, token.expiresAt, token.reference)
       yield queued
@@ -310,7 +353,7 @@ proc mountApi*(s: Server; app: App) =
           await ctx.fail(Http503, e.msg)
         elif e of StateDbError:
           echo "pixerver2: could not queue a job: ", e.msg
-          await ctx.fail(Http503, "the job could not be saved; retry later")
+          await ctx.fail(Http503, "the service could not save the upload (its disk or database refused it); retry later")
         else:
           raise e
         return
@@ -360,10 +403,10 @@ proc mountApi*(s: Server; app: App) =
     if ctx.has("uploadToken"):
       # Its own job only; that it was used or has expired does not matter.
       let own = ctx.get("uploadToken", UploadToken).id
+      if rec != nil and rec.uploadId != own:
+        rec = nil # an upload id can look like the job id of another job
       if rec == nil and id == own:
         rec = app.jobs.findUpload(tenant.id, id)
-      if rec != nil and rec.uploadId != own:
-        rec = nil
     elif rec == nil:
       rec = app.jobs.findUpload(tenant.id, id)
     if rec == nil:
@@ -377,16 +420,24 @@ proc mountApi*(s: Server; app: App) =
       if seconds notin 0 .. MaxWaitSeconds:
         await ctx.fail(Http400, "wait must be between 0 and " & $MaxWaitSeconds & " seconds")
         return
-      if app.waiters < MaxWaiters:
+      if app.waiters < MaxWaiters and app.waitersBy[tenant.id] < MaxWaitersPerTenant:
         # Answers as soon as the result is final, else with what there is.
         let until = getMonoTime() + initDuration(seconds = seconds)
         inc app.waiters
+        app.waitersBy.inc(tenant.id)
         try:
           while not rec.finished and getMonoTime() < until:
             await sleepAsync(50)
         finally:
           dec app.waiters
-    await ctx.json(rec.toJson())
+          app.waitersBy.inc(tenant.id, -1)
+          if app.waitersBy[tenant.id] <= 0: app.waitersBy.del(tenant.id)
+      elif not rec.finished and seconds > 0:
+        # Too many are waiting: answered at once, with a hint not to ask again
+        # right away.
+        if ctx.responseHeaders == nil: ctx.responseHeaders = newHttpHeaders()
+        ctx.responseHeaders["Retry-After"] = "1"
+    await ctx.json(if ctx.has("uploadToken"): rec.toJson().forUser() else: rec.toJson())
 
   proc ownJob(ctx: Context): Future[JobRecord] {.async.} =
     ## The job that a tenant token names, by job id or upload id. Answers
@@ -562,6 +613,7 @@ proc mountApi*(s: Server; app: App) =
         hosts.add h.getStr()
     var problem = ""
     var created, wasSuspended = false
+    let earlierHosts = if existing != nil: existing.allowedHosts else: @[]
     var tenant: Tenant
     var answer: JsonNode
     try:
@@ -587,6 +639,7 @@ proc mountApi*(s: Server; app: App) =
     if not persisted(ctx, app.persistTenant(tenant)):
       tenant.suspended = wasSuspended
       if created: discard app.tenants.removeTenant(id)
+      else: tenant.setAllowedHosts(earlierHosts) # they were valid before
       return
     await ctx.json(answer, if created: Http201 else: Http200)
 
@@ -634,6 +687,7 @@ proc mountApi*(s: Server; app: App) =
     if not persisted(ctx, db.deleteTenant(id)):
       return
     if app.tenants.removeTenant(id):
+      app.jobs.dropTenant(id)
       await ctx.send(Http204, "")
     else:
       await ctx.fail(Http404, "tenant not found")
@@ -652,12 +706,16 @@ proc mountApi*(s: Server; app: App) =
     let name = ctx.params.getOrDefault("key")
     let text = if value.kind == JString: value.getStr() else: $value
     var problem = ""
+    let before = tenant.getKey(name)
     try: tenant.setKey(name, text)
     except TenantError as e: problem.note e
     if problem.len > 0:
       await ctx.fail(Http400, problem)
       return
     if not persisted(ctx, db.saveKey(tenant.id, name, text)):
+      # Not saved: jobs must not use a value that a restart would take back.
+      if before.isSome: tenant.setKey(name, before.get())
+      else: discard tenant.deleteKey(name)
       return
     await ctx.send(Http204, "")
 
@@ -707,7 +765,8 @@ proc mountApi*(s: Server; app: App) =
     if uploadId.len == 0:
       uploadId = "{uploadId}"
     elif not isUploadId(uploadId):
-      await ctx.fail(Http400, "uploadId is not a name that an upload token can have")
+      await ctx.fail(Http400, "uploadId is not a name that an upload token can have: 1 to 128 characters of " &
+                     "A-Z a-z 0-9 _ . -, starting with a letter or digit")
       return
     var plan: JobPlan
     var callback: CallbackPlan
@@ -734,9 +793,14 @@ proc mountApi*(s: Server; app: App) =
     if plan.keepOriginal:
       original["backends"] = if plan.originalBackends.len > 0: %plan.originalBackends
                              else: %[PrivateFolder]
-      original["key"] = %(uploadId & "/original.{ext}")
-    await ctx.json(%*{"ok": true, "writes": writes, "original": original,
-                      "callback": callback.url.len > 0})
+      if plan.originalBackends.len > 0: # the private folder has names of its own
+        original["key"] = %(uploadId & "/original.{ext}")
+    var answer = %*{"ok": true, "writes": writes, "original": original,
+                    "callback": callback.url.len > 0}
+    let ignored = unknownMembers(spec)
+    if ignored.len > 0: # a misspelled member would otherwise go unnoticed
+      answer["ignored"] = %ignored
+    await ctx.json(answer)
 
   own.get("/keys", mine(listKeys))
   own.put("/keys/:key", mine(putKey))

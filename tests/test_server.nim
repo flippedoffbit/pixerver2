@@ -13,6 +13,7 @@ var handled = 0
 let srv = newServer(port = Port1, host = "127.0.0.1", maxBodySize = 1000)
 srv.headerTimeoutMs = 600
 srv.bodyTimeoutMs = 600
+srv.idleTimeoutMs = 3000
 let auth: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
   if ctx.header("authorization") != "yes":
     await ctx.json(%*{"error": "no"}, Http401)
@@ -23,6 +24,11 @@ srv.router.post("/echo", mws(auth)) do (ctx: Context) {.async.}:
   await ctx.text(ctx.req.body)
 srv.router.get("/hi") do (ctx: Context) {.async.}:
   await ctx.text("hi")
+let small: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
+  ctx.bodyLimit = 10
+  await ctx.next()
+srv.router.post("/small", mws(small)) do (ctx: Context) {.async.}:
+  await ctx.text(ctx.req.body)
 asyncCheck srv.start()
 
 proc connect(): AsyncSocket =
@@ -116,6 +122,32 @@ suite "http reader":
       check exchange(Head & headers & "\r\nhi").startsWith("HTTP/1.1 400")
     check exchange("NONSENSE\r\n\r\n").startsWith("HTTP/1.1 400")
 
+  test "a route's own body limit holds, declared or chunked":
+    const Small = "POST /small HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+    check exchange(Small & "Content-Length: 5\r\n\r\nhello").endsWith("hello")
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").endsWith("hello")
+    let declared = exchange(Small & "Content-Length: 11\r\n\r\nhello world")
+    check declared.startsWith("HTTP/1.1 413")
+    check "exceeds 10 bytes" in declared
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n").startsWith("HTTP/1.1 413")
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n").startsWith("HTTP/1.1 413")
+
+  test "a path that starts with two slashes is refused":
+    # It would be read as a host and "/hi", past what a web server in front checked.
+    check exchange("GET //x/hi HTTP/1.1\r\nHost: x\r\n\r\n").startsWith("HTTP/1.1 400")
+    check exchange("GET //hi HTTP/1.1\r\nHost: x\r\n\r\n").startsWith("HTTP/1.1 400")
+
+  test "HEAD is answered without a body, and the connection stays usable":
+    let sock = connect()
+    waitFor sock.send("HEAD /nothing HTTP/1.1\r\nHost: x\r\n\r\nGET /hi HTTP/1.1\r\nConnection: close\r\n\r\n")
+    let both = sock.readAll()
+    sock.close()
+    check both.startsWith("HTTP/1.1 404")
+    check both.count("HTTP/1.1 ") == 2
+    check "content-length: 9" in both.toLowerAscii()
+    check "\r\n\r\nHTTP/1.1 200" in both # nothing between the two answers
+    check both.endsWith("hi")
+
   test "connections are reused, also after a body":
     let sock = connect()
     for body in ["one", "three"]:
@@ -123,6 +155,25 @@ suite "http reader":
       check sock.readUntil(body).startsWith("HTTP/1.1 200")
     waitFor sock.send("GET /hi HTTP/1.1\r\nConnection: close\r\n\r\n")
     check sock.readAll().endsWith("hi")
+    sock.close()
+
+  test "a chunk size is hexadecimal digits and nothing else":
+    for size in ["0x5", "#5", "0_5", "+5", ""]:
+      checkpoint(size)
+      check exchange(Head & "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n" & size &
+                     "\r\nhello\r\n0\r\n\r\n").startsWith("HTTP/1.1 400")
+
+  test "a kept connection may wait for its next request, which then has to arrive":
+    let sock = connect()
+    waitFor sock.send("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+    check sock.readUntil("hi").startsWith("HTTP/1.1 200")
+    waitFor sleepAsync(1300) # longer than a request head may take
+    waitFor sock.send("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+    check sock.readUntil("hi").startsWith("HTTP/1.1 200")
+    let started = getMonoTime()
+    waitFor sock.send("GET /hi HTTP/1.1\r\n") # begun, never finished
+    check sock.readAll() == ""
+    check (getMonoTime() - started).inMilliseconds < 2400
     sock.close()
 
   test "stalled requests are disconnected":

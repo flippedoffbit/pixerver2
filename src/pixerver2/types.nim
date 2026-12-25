@@ -45,6 +45,7 @@ type
     responded*:    bool
     responseHeaders*: HttpHeaders ## added to whatever is sent; nil for none
     bodyReader*:   BodyReader               # set while the body is still unread
+    bodyLimit*:    int ## a middleware's own limit for this body, below the server's; 0 for none
     responder*:    Responder                # nil: HTTP on the request's socket
     # internal middleware chain
     chain*:        seq[MiddlewareFn]

@@ -51,10 +51,15 @@ proc isPublicAddress*(ip: IpAddress): bool =
       return isPublicV4(b.toOpenArray(12, 15))
     if leadingZero and b[10] == 0 and b[11] == 0:        # ::, ::1, ::a.b.c.d
       return false
-    if b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B: # 64:ff9b::/96
-      return isPublicV4(b.toOpenArray(12, 15))
+    if b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B:
+      for i in 4 .. 11:
+        if b[i] != 0: return false # 64:ff9b:1::/48, translation inside one network
+      return isPublicV4(b.toOpenArray(12, 15)) # 64:ff9b::/96
+    if b[0] == 0x20 and b[1] == 0x02:                           # 2002::/16, 6to4
+      return isPublicV4(b.toOpenArray(2, 5))
+    if b[0] == 0x20 and b[1] == 0x01 and b[2] == 0 and b[3] == 0: return false # 2001::/32 Teredo
     if (b[0] and 0xFE) == 0xFC: return false                    # fc00::/7 ULA
-    if b[0] == 0xFE and (b[1] and 0xC0) == 0x80: return false   # fe80::/10
+    if b[0] == 0xFE and (b[1] and 0x80) == 0x80: return false   # fe80::/10 and fec0::/10
     if b[0] == 0xFF: return false                               # multicast
     if b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0D and b[3] == 0xB8: return false
     true
@@ -84,6 +89,11 @@ proc urlHost*(url: string): string =
 proc checkUrlShape*(policy: NetPolicy; url, what: string;
                     schemes: openArray[string] = ["http", "https"]) =
   ## Static checks (scheme, host, allowlist) that need no DNS.
+  for ch in url:
+    # A zero byte ends the text for the C library that connects, so the host
+    # checked here would not be the host it reaches.
+    if ch <= ' ' or ch == '\x7f':
+      raise newException(NetPolicyError, what & " must not contain spaces or control characters")
   let parsed = parseUri(url)
   if parsed.scheme.toLowerAscii() notin schemes:
     raise newException(NetPolicyError, what & " must be a " & schemes.join("/") & " URL")
@@ -100,7 +110,8 @@ proc checkUrlShape*(policy: NetPolicy; url, what: string;
         break
     if not ok:
       raise newException(NetPolicyError, what & " host '" & host &
-        "' is not in this tenant's allowed hosts")
+        "' is not in this tenant's allowed hosts (allowedHosts, which the operator sets with " &
+        "PUT /admin/v1/tenants/:id)")
 
 proc resolveAll(host: string): seq[IpAddress] =
   if isIpAddress(host):
@@ -137,7 +148,8 @@ proc resolveDestination*(policy: NetPolicy; url, what: string;
   for ip in addrs:
     if not isPublicAddress(ip):
       raise newException(NetPolicyError, what & " host '" & host &
-        "' resolves to a non-public address (" & $ip & ")")
+        "' resolves to a non-public address (" & $ip & "); the operator can allow private " &
+        "networks with PIXERVER_ALLOW_PRIVATE_NETWORKS=true")
   addrs
 
 proc checkDestination*(policy: NetPolicy; url, what: string;

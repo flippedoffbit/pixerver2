@@ -306,6 +306,29 @@ proc encodeOnHardware*(encoder: HardwareEncoder; yuv: openArray[uint8];
   result = newSeq[uint8](data.len)
   copyMem(addr result[0], unsafeAddr data[0], data.len)
 
+var hardwarePauseMs* = 300_000
+  ## How long the encoder is left alone after `FailuresBeforePause` failures in
+  ## a row. A device that hangs costs the whole timeout for every image.
+const FailuresBeforePause = 3
+var failures: Atomic[int]
+var pausedUntil: Atomic[int64] # milliseconds of the monotonic clock
+
+proc nowMs(): int64 = getMonoTime().ticks div 1_000_000
+
+proc hardwareUsable*(): bool =
+  nowMs() >= pausedUntil.load
+
+proc hardwareResume*() =
+  failures.store(0)
+  pausedUntil.store(0)
+
+proc hardwareWorked*(worked: bool) =
+  if worked:
+    failures.store(0)
+  elif failures.fetchAdd(1) + 1 >= FailuresBeforePause:
+    failures.store(0)
+    pausedUntil.store(nowMs() + hardwarePauseMs)
+
 var reported: Atomic[bool]
 
 proc reportFallback*(encoder: HardwareEncoder; problem: string) =

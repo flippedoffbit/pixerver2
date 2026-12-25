@@ -1,4 +1,4 @@
-import unittest, tables, strutils, json, base64
+import unittest, tables, strutils, json, base64, os
 import asyncdispatch, asynchttpserver, httpclient
 import ../src/pixerver2/types
 import ../src/pixerver2/multipart
@@ -15,6 +15,19 @@ suite "multipart parser":
     check getBoundary("multipart/form-data; boundary=abc123") == "abc123"
     check getBoundary("multipart/form-data; boundary=\"quoted\"") == "quoted"
     check getBoundary("text/plain") == ""
+
+  test "quoted values keep their semicolons, and the first name counts":
+    check getBoundary("multipart/form-data; charset=utf-8; Boundary=\"a;b\"") == "a;b"
+    let body =
+      "--B\r\n" &
+      "content-disposition: form-data; name=\"photo\"; filename=\"x; name=other.png\"; name=\"second\"\r\n" &
+      "\r\n" &
+      "data\r\n" &
+      "--B--"
+    let (fields, files) = parseMultipart(body, "multipart/form-data; boundary=B")
+    check fields.len == 0
+    check files["photo"][0].filename == "x; name=other.png"
+    check files["photo"][0].data == "data"
 
   test "field parsing":
     let body =
@@ -443,6 +456,26 @@ suite "image codec raw round trips":
     check decoded.orientation == orientRotate90Cw
     check jpegExifOrientation(tagged) == orientRotate90Cw
 
+  test "a JPEG that ends early is refused":
+    let whole = encode(codecJpeg, makePhotoPaddedRgba8(), nil)
+    for keep in countup(whole.len div 4, whole.len - 2, 7):
+      checkpoint($keep & " of " & $whole.len)
+      expect CodecError:
+        discard decode(codecJpeg, whole[0 ..< keep])
+
+  test "a JPEG with more scans than allowed is refused, and the number can be set":
+    let progressive = encode(codecJpeg, makePhotoPaddedRgba8(), %*{"progressive": true})
+    discard decode(codecJpeg, progressive)
+    putEnv("PIXERVER_MAX_JPEG_SCANS", "2")
+    var message = ""
+    try: discard decode(codecJpeg, progressive)
+    except CodecError as e: message = e.msg
+    check "scans" in message
+    check "PIXERVER_MAX_JPEG_SCANS, 2" in message
+    putEnv("PIXERVER_MAX_JPEG_SCANS", "0") # any number
+    discard decode(codecJpeg, progressive)
+    delEnv("PIXERVER_MAX_JPEG_SCANS")
+
   test "corrupt JPEG and PNG input raises CodecError":
     let junk = @[0xFF'u8, 0xD8, 0xFF, 0x00, 0x01, 0x02, 0x03]
     expect CodecError:
@@ -498,6 +531,17 @@ suite "router":
     r.head("/f",    h)
     r.options("/g", h)
     check r.routes.len == 7
+
+  test "a parameter needs a value, and a pattern is not its own path":
+    var params = initTable[string, string]()
+    check not matchPath("/jobs/:id", "/jobs/", params)
+    check not matchPath("/jobs/:id", "/jobs", params)
+    check not matchPath("/jobs/:id/cancel", "/jobs//cancel", params)
+    check matchPath("/jobs/:id", "/jobs/:id", params)
+    check params["id"] == ":id"
+    check matchPath("/jobs", "/jobs", params)
+    check matchPath("/jobs/:id", "/jobs/7", params)
+    check params["id"] == "7"
 
   test "route group prefixes routes":
     let r   = newRouter()

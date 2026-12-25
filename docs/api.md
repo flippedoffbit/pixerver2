@@ -32,6 +32,11 @@ any site may call these:
 | `POST /v1/jobs` | multipart form with the upload in `file`; 202 once it is saved |
 | `GET /v1/jobs/:id` | the job of that token only, also after the token expired. `?wait=30` [answers when it is finished](#wait-instead-of-polling) |
 
+What the user reads of the job is shorter than what you read: whether each file was
+stored and where, but a failed write only says "could not be stored", an address
+loses its query, and the callback's error is left out. What a storage answered is
+yours.
+
 **The tenant's backend**, with its tenant token:
 
 | Route | |
@@ -59,7 +64,7 @@ secrets. Its claims:
 
 | Claim | | |
 |---|---|---|
-| `jti` | required | Your own unique name for this upload, such as the id of the record it belongs to: 1 to 128 characters of `A-Z a-z 0-9 _ . -`, starting with a letter or digit. The token works **once**, every stored file's name starts with it, and you poll by it. Never use a name twice. |
+| `jti` | required | Your own unique name for this upload, such as the id of the record it belongs to: 1 to 128 characters of `A-Z a-z 0-9 _ . -`, starting with a letter or digit. The token works **once**, every stored file's name starts with it, and you poll by it. Never use a name twice; names that differ only in upper and lower case count as the same, since many storages cannot tell them apart. |
 | `exp` | required | When it stops working, in seconds since 1970. At most the tenant's `maxTokenSeconds` from now (an hour unless changed). |
 | `nbf` | | Not valid before this time. |
 | `reference` | | Any JSON value of yours, up to 2 KB. It comes back unchanged in the report and the callback. |
@@ -85,6 +90,11 @@ What the answers mean:
 | 409 | this token, or another one with the same `jti`, was used before; `jobId` names its job |
 | 413 | the upload is larger than allowed |
 | 503 | too many jobs are waiting, or the upload could not be saved. The token can be used again |
+
+An error that comes from a limit says whose limit it is and where it is set: the
+token's `maxBytes`, the tenant's `limits`, or the name of the operator's
+[setting](configuration.md#environment-variables), as in `the upload is larger than the
+104857600 bytes allowed by the service (PIXERVER_MAX_UPLOAD_MB)`.
 
 Keep tenant tokens and signing secrets on your server. A stolen upload token is
 worth one upload, to where you said, until it expires.
@@ -138,9 +148,13 @@ A request:
 - **The original** is [kept](#originals) unless `keepOriginal` is `false`.
 - **Resolutions** take `width` and/or `height` (0 means "derive from the
   aspect ratio"), plus:
-  - `fit`: `inside` (default), `cover` or `fill`.
+  - `fit`: `inside` (default), `cover` or `fill`. `cover` fills the box and crops
+    what sticks out. A picture too small to fill it is not enlarged: the largest
+    piece with the box's shape is kept, so 100x50 for a 200x200 box becomes 50x50.
   - `filter`: `lanczos3` (default) or `linear`.
-  - `enlarge`: default false.
+  - `enlarge`: default false. With only `width` or only `height`, the other side
+    follows the picture's shape, and enlarging stops when either side reaches
+    16384 pixels.
 - **Output settings**, per type:
   - jpeg: `quality`, `subsampling` (444/422/420/gray), `progressive`,
     `optimize`, `background`, `strip`.
@@ -191,7 +205,10 @@ report. Without `?uploadId=`, keys start with `{uploadId}`. A request that is wr
 gets 400 with `{"ok": false, "error": "..."}`, for example
 `backends.directory.configKey: key 'flies' is not set for this tenant`. It checks
 the request and the settings in your keys, not whether a bucket accepts your
-credentials: that shows with the first upload.
+credentials: that shows with the first upload. Members that the service does not know,
+such as a misspelled `resolutons`, are named in `"ignored"` of the answer. A name that
+is listed twice in `resolutions` or `destinationBackends` of one output is refused,
+here and in an upload: both would write the same file.
 
 ### Originals
 
@@ -208,7 +225,8 @@ originals or outputs. Files that cannot be read as an image are not kept.
 ### Status and callbacks
 
 `status` is `queued`, `running`, `succeeded`, `partial` or `failed`.
-A callback is a POST with the tenant's `callbackCredentialsKey` value as a
+Callbacks of one tenant are sent two at a time, so a slow endpoint delays its own
+tenant's callbacks only. A callback is a POST with the tenant's `callbackCredentialsKey` value as a
 bearer token and an `X-Pixerver-Job` header. When it cannot be
 delivered, it is tried 3 times within seconds and then again after 1, 5 and 30 minutes, the
 same [delays](configuration.md#environment-variables) as for failed writes. Its delivery
@@ -225,7 +243,8 @@ curl "localhost:8080/v1/jobs/avatar-43?wait=30" -H "X-Pixerver-Tenant: acme" -H 
 ```
 
 A job that waits for another attempt is not finished, so look at `status` in the
-answer. Behind a web server, keep `wait` below its timeout for answers; the nginx
+answer. When more than 128 requests of one tenant wait at once, the next one is
+answered at once with what there is and `Retry-After: 1`. Behind a web server, keep `wait` below its timeout for answers; the nginx
 files in [`deploy/`](deploying.md) allow 120 seconds.
 
 #### What passed, what failed, and retries
@@ -267,6 +286,9 @@ With the tenant token, by `jobId` or `uploadId`:
 Deleting a job removes the report only. The stored files stay where they are: the
 service never reads or deletes what it delivered. The upload id stays taken until its
 token has expired.
+
+A JPEG that ends before its picture does, as after an interrupted upload, fails
+with "the JPEG is cut off" and nothing is stored for it.
 
 ### Pages
 

@@ -131,6 +131,22 @@ proc stringList(node: JsonNode; path: string): seq[string] =
   else:
     fail(path & " must be a string or an array of strings")
 
+proc noDuplicates(names: seq[string]; path: string) =
+  ## The same file would be planned, counted and reported twice.
+  for i, name in names:
+    if name in names[0 ..< i]:
+      fail(path & ": '" & name & "' is listed twice")
+
+const KnownMembers = ["callbackUrl", "callbackCredentialsKey", "backends", "transformers",
+                      "resolutions", "keepOriginal", "keepOrginal", "conversionJobs"]
+
+proc unknownMembers*(spec: JsonNode): seq[string] =
+  ## Members of a request that nothing reads. A token may carry claims of the
+  ## tenant's own, so they are not an error; the request check lists them.
+  if spec != nil and spec.kind == JObject:
+    for name in spec.keys:
+      if name notin KnownMembers: result.add name
+
 proc resolveKey(tenant: Tenant; keyNode: JsonNode; path: string): string =
   let key = stringValue(keyNode, path)
   let value = tenant.getKey(key)
@@ -249,8 +265,8 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
   if keep == nil:
     keep = spec.field("keepOrginal") # accepted spelling from early configs
   plan.keepOriginal = keepOriginals
-  if keep != nil and keep.kind == JBool:
-    plan.keepOriginal = keep.getBool()
+  if keep != nil and keep.kind in {JBool, JString}:
+    plan.keepOriginal = boolValue(keep, "keepOriginal", true)
   elif keep != nil and keep.kind != JNull:
     if keep.kind != JObject:
       fail("keepOriginal must be true, false or an object")
@@ -260,6 +276,7 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
       if dest == nil:
         dest = keep.field("destinationBackend")
       plan.originalBackends = stringList(dest, "keepOriginal.destinationBackend")
+      noDuplicates(plan.originalBackends, "keepOriginal.destinationBackend")
       for name in plan.originalBackends:
         if name notin backendNames:
           fail("keepOriginal.destinationBackend: '" & name & "' is not in backends")
@@ -298,6 +315,7 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
     let resNames = stringList(job.field("resolutions"), path & ".resolutions")
     if resNames.len == 0:
       fail(path & ".resolutions must list at least one resolution")
+    noDuplicates(resNames, path & ".resolutions")
     for name in resNames:
       if name notin resolutions:
         fail(path & ".resolutions: '" & name & "' is not defined in resolutions")
@@ -312,6 +330,7 @@ proc buildPlan*(tenant: Tenant; spec: JsonNode; jobId, dataDir, sourceHint: stri
                                      path & ".destinationBackends")
     if output.destinations.len == 0:
       fail(path & ".destinationBackends must list at least one backend")
+    noDuplicates(output.destinations, path & ".destinationBackends")
     for name in output.destinations:
       if name notin backendNames:
         fail(path & ".destinationBackends: '" & name & "' is not in backends")

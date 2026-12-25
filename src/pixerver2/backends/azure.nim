@@ -98,7 +98,8 @@ proc putAzure*(policy: NetPolicy; target: BackendTarget; key: string;
   let fullKey = objectKey(cfg.prefix, key)
   let endpoint = parseUri(cfg.endpoint)
   let path = blobPath(cfg, fullKey)
-  let base = endpoint.scheme & "://" & endpoint.hostname &
+  let base = endpoint.scheme & "://" &
+             (if ':' in endpoint.hostname: "[" & endpoint.hostname & "]" else: endpoint.hostname) &
              (if endpoint.port.len > 0: ":" & endpoint.port else: "") & path
   var msHeaders: seq[(string, string)] = @[
     ("x-ms-blob-type", "BlockBlob"),
@@ -119,9 +120,10 @@ proc putAzure*(policy: NetPolicy; target: BackendTarget; key: string;
   try:
     discard send(policy, HttpPut, url, headers, toStr(data), "backend '" & target.name & "'")
   except OutboundError as e:
-    # Archived blobs cannot be overwritten. Keys contain the job's id, so this
-    # one was stored by an attempt that was interrupted before it was recorded.
-    if "BlobArchived" notin e.msg:
+    # Archived blobs cannot be overwritten. Keys start with the id of the
+    # upload, which is used once, so this one was stored by an attempt that
+    # was interrupted before it was recorded.
+    if not ("returned HTTP 409" in e.msg and "<Code>BlobArchived</Code>" in e.msg):
       raise
   StoredObject(location:
     if cfg.publicBaseUrl.len > 0: cfg.publicBaseUrl & "/" & uriEncode(fullKey, keepSlash = true)

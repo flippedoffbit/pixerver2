@@ -361,6 +361,23 @@ suite "daemon end to end":
     check "another pixerver2" in second.outputStream.readAll()
     second.close()
 
+  test "settings out of range are refused at the start":
+    for (name, value) in [("PIXERVER_PORT", "70000"), ("PIXERVER_PORT", "0"),
+                          ("PIXERVER_MAX_UPLOAD_MB", "0"), ("PIXERVER_MAX_PENDING_JOBS", "-1"),
+                          ("PIXERVER_JOB_RETENTION_DAYS", "-1"), ("PIXERVER_WORKERS", "0"),
+                          ("PIXERVER_MAX_JPEG_SCANS", "-1"), ("PIXERVER_MAX_JPEG_SCANS", "many"),
+                          ("PIXERVER_MAX_PENDING_PER_TENANT", "0")]:
+      checkpoint(name & "=" & value)
+      let env = daemonEnv(false)
+      env["PIXERVER_PORT"] = $(StorePort + 50)
+      env[name] = value
+      let p = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+      let code = p.waitForExit(20_000)
+      if code != 2: p.kill()
+      check code == 2
+      check name in p.outputStream.readAll()
+      p.close()
+
   test "a stop with SIGTERM is not held against a running job, and images have a limit":
     discard stopDaemon(daemon)
     putEnv("PIXERVER_MAX_IMAGE_MEGAPIXELS", "1")
@@ -374,6 +391,7 @@ suite "daemon end to end":
     checkpoint($large)
     check large["status"].getStr() == "failed"
     check "at most 1 megapixels" in large["error"].getStr()
+    check "PIXERVER_MAX_IMAGE_MEGAPIXELS" in large["error"].getStr()
 
     let slow = submit(gradientJpeg(1000, 900), spec)[1]
     let id = slow["uploadId"].getStr()
@@ -434,7 +452,7 @@ suite "daemon end to end":
     let (code, body) = submit(gradientJpeg(20, 20), fullSpec())
     checkpoint($body)
     check code == 503
-    check "could not be saved" in $body
+    check "could not save the upload" in $body
     removeFile(uploads)
     check submit(gradientJpeg(20, 20), fullSpec())[0] == 202
 
@@ -446,6 +464,19 @@ suite "command line conversion":
     check output.splitLines().len == 8 # seven formats and the final newline
     for mime in ["image/jpeg", "image/heif", "image/qoi"]:
       check mime in output
+
+  test "token refuses numbers out of range":
+    for args in [@["--minutes", "99999999999999999999"], @["--minutes", "400000000000000000"],
+                 @["--minutes", "0"], @["--max-bytes", "99999999999999999999"]]:
+      checkpoint($args)
+      let p = startProcess(binary, args = @["token"] & args & @["-"],
+                           env = {"PIXERVER_SIGNING_SECRET": "a-secret-of-my-own-0123456789abcdef"}.newStringTable,
+                           options = {poStdErrToStdOut})
+      p.inputStream.write("{}")
+      p.inputStream.close()
+      check p.waitForExit(20_000) == 2
+      check "must be" in p.outputStream.readAll()
+      p.close()
 
   proc convertFrom(input: string; args: seq[string]): tuple[code: int, output: string] =
     ## Runs in an empty environment: the CLI needs no service settings.
@@ -481,6 +512,22 @@ suite "command line conversion":
       let image = load("a." & ext)
       check (image.width, image.height) == (24, 32)
     check not dirExists(work / "cli" / "data") # no service state is created
+
+  test "an output that is a link stays one, and a long name works":
+    let cli = work / "cli"
+    createDir(cli / "real")
+    writeFile(cli / "real" / "target.png", "old")
+    createSymlink(cli / "real" / "target.png", cli / "link.png")
+    check convert("in.jpg", "link.png", "--width", "8").code == 0
+    check symlinkExists(cli / "link.png")
+    check load("real/target.png").width == 8
+    let long = repeat('n', 246) & ".png" # 250 bytes: a longer temporary name would not fit
+    let (code, output) = convert("in.jpg", long, "--width", "8")
+    checkpoint(output)
+    check code == 0
+    check load(long).width == 8
+    for f in walkDir(cli / "real"):
+      check ".tmp-" notin f.path
 
   test "crop, rotate, fit and watermark options":
     check convert("in.jpg", "b.png", "--crop", "1:1", "--rotate", "90", "--width", "20",

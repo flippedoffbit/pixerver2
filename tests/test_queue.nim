@@ -1,7 +1,7 @@
 ## The job queue across restarts. The state a crash leaves behind is written
 ## directly; tests/test_daemon.nim kills the real program.
 
-import std/[asyncdispatch, asynchttpserver, json, os, strutils, tables, times]
+import std/[asyncdispatch, asynchttpserver, asyncnet, json, os, strutils, tables, times]
 import unittest
 
 import pixerver2/[api, ids, imagecodecs, jobs, pipeline, rawimage, spec, statedb, tenants]
@@ -520,6 +520,113 @@ suite "job queue":
       check report.canRetry()
       check ("not tried" in report.outputs[1].destinations[1].error) == skip
     app.jobs.shutdown()
+
+  test "writes that were only put off are tried before the job is final":
+    # No retry can follow (no room in the retry queue), so nothing may be
+    # reported as "not tried".
+    let id = newJobId()
+    saveUpload(db.uploadPath(id), upload)
+    var spec = request(store = true)
+    spec["resolutions"]["tiny"] = %*{"width": 10}
+    spec["conversionJobs"][0]["resolutions"].add %"tiny"
+    db.enqueue(id, "acme", $(%*{"jobId": id, "status": "queued",
+      "createdAt": "2026-01-02T03:04:05.678Z"}), $spec, "image/png", upload.len)
+    let app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(hours = 1)]
+    app.jobs.maxPendingPerTenant = 0
+    discard app.restoreJobs()
+    let done = app.settled(id)
+    checkpoint($done)
+    check done["status"].getStr() == "partial"
+    check done["failed"].len == 2
+    check "not tried" notin $done
+    check done["retry"]["count"].getInt() == 1 # the second run was the one for what was put off
+    check db.files() == 0
+    app.jobs.shutdown()
+
+  test "a result that could not be saved keeps its queue entry until it is":
+    db.exec("""CREATE TRIGGER refuse_results BEFORE UPDATE ON jobs WHEN NEW.finished_at IS NOT NULL
+               BEGIN SELECT RAISE(ABORT, 'the disk is full'); END""")
+    let id = db.save()
+    let app = start(db)
+    discard app.restoreJobs()
+    check app.settled(id)["status"].getStr() == "succeeded"
+    # In memory it is done; on the disk it still is a job to run again.
+    check id in db.queuedJobs()
+    check db.files() == 1
+    for j in db.jobs():
+      if j.id == id: check j.finishedAtMs == 0
+    db.exec("DROP TRIGGER refuse_results")
+    for _ in 0 ..< 300:
+      if id notin db.queuedJobs(): break
+      waitFor sleepAsync(10)
+    check id notin db.queuedJobs()
+    check db.files() == 0
+    for j in db.jobs():
+      if j.id == id: check j.finishedAtMs > 0
+    app.jobs.shutdown()
+
+  test "a job that waits across a restart still sends its callback when cancelled":
+    let id = db.save(callback = true, store = true)
+    var app = start(db)
+    app.tenants.getTenant("acme").setKey("store", """{"url": "http://127.0.0.1:9/"}""")
+    app.jobs.retryDelays = @[initDuration(hours = 1)]
+    discard app.restoreJobs()
+    while app.jobs.waitingJobs == 0: waitFor sleepAsync(10)
+    app.jobs.shutdown()
+
+    app = start(db)
+    app.jobs.retryDelays = @[initDuration(hours = 1)]
+    discard app.restoreJobs()
+    let rec = app.jobs.find("acme", id)
+    check rec.toJson().hasKey("callback")
+    check app.jobs.cancel(rec)
+    let done = app.settled(id)
+    check done["error"].getStr() == "cancelled"
+    check done["callback"]["status"].getStr() == "delivered"
+    check deliveries(id) == 1
+    app.jobs.shutdown()
+
+  test "one tenant's callback address that never answers does not hold up another's":
+    let silent = newAsyncSocket()
+    silent.setSockOpt(OptReuseAddr, true)
+    silent.bindAddr(Port(HookPort + 4), "127.0.0.1")
+    silent.listen()
+    var held: seq[AsyncSocket]
+    proc hold() {.async.} =
+      while true:
+        held.add await silent.accept()
+    let holding = hold()
+    let app = start(db)
+    discard app.tenants.upsertTenant("slow", "slow-token-0123456789abcdefghi")
+    app.tenants.getTenant("slow").setKey("dir", """{"path": "out"}""")
+    app.tenants.getTenant("slow").setKey("cb", "hook-secret")
+    app.jobs.callbackTimeoutMs = 4000
+    app.jobs.callbackDelaysMs = @[]
+    app.jobs.retryDelays = @[]
+    var slow: seq[string]
+    for _ in 0 ..< 6:
+      slow.add db.save(callback = true, tenant = "slow",
+                       hook = "http://127.0.0.1:" & $(HookPort + 4) & "/never")
+    discard app.restoreJobs()
+    while app.jobs.find("slow", slow[^1]).toJson()["status"].getStr() != "succeeded":
+      waitFor sleepAsync(10)
+    let (plan, callback) = buildPlan(app.tenants.getTenant("acme"), request(callback = true), newJobId(),
+                                     app.dataDir, "", allowPrivateNetworks = true)
+    let mine = plan.jobId
+    discard waitFor app.jobs.submit(plan, callback, upload, $request(callback = true))
+    let started = epochTime()
+    check app.settled(mine)["callback"]["status"].getStr() == "delivered"
+    check epochTime() - started < 3.0 # the others each take 4 seconds to give up
+    check app.jobs.find("slow", slow[^1]).toJson()["callback"]["status"].getStr() == "pending"
+    for id in slow:
+      while app.jobs.find("slow", id).toJson()["callback"]["status"].getStr() == "pending":
+        waitFor sleepAsync(20)
+    app.jobs.shutdown()
+    silent.close()
+    for s in held: s.close()
+    discard holding
 
   test "files without a job are deleted, others are left alone":
     writeFile(db.uploadPath(newJobId()), "orphan")

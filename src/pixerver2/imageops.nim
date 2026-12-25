@@ -96,6 +96,11 @@ proc flipVertical*(image: RawImage): RawImage =
 
 proc crop*(image: RawImage; x, y, width, height: int): RawImage =
   ## Crops to the rectangle, clipped to the image bounds.
+  # The numbers come from a tenant's settings: bounded first, so that the sums
+  # below cannot overflow.
+  const Far = 1 shl 40
+  let (x, y) = (clamp(x, -Far, Far), clamp(y, -Far, Far))
+  let (width, height) = (clamp(width, -Far, Far), clamp(height, -Far, Far))
   let x0 = clamp(x, 0, image.width)
   let y0 = clamp(y, 0, image.height)
   let x1 = clamp(x + width, 0, image.width)
@@ -112,9 +117,10 @@ proc crop*(image: RawImage; x, y, width, height: int): RawImage =
 
 proc cropToAspect*(image: RawImage; aspectWidth, aspectHeight: float): RawImage =
   ## Center-crops the largest rectangle with the given aspect ratio.
-  if aspectWidth <= 0 or aspectHeight <= 0:
-    raise newException(ValueError, "aspect ratio must be positive")
   let target = aspectWidth / aspectHeight
+  # Written so that "not a number" and infinity are refused too.
+  if not (aspectWidth > 0 and aspectHeight > 0 and target > 0 and target < Inf):
+    raise newException(ValueError, "aspect ratio must be positive")
   let current = image.width / image.height
   if current > target:
     let w = max(1, int(round(image.height.float * target)))
@@ -193,7 +199,12 @@ proc resize*(image: RawImage; width, height: int;
   let hc = contributions(srcW, width, filter)
   let vc = contributions(srcH, height, filter)
 
-  # Horizontal pass into a float buffer of width x srcH (premultiplied).
+  # Horizontal pass into a float buffer of width x srcH (premultiplied). A tall
+  # source that is made much wider would need many times what decoding did.
+  if width > (decodePixelLimit * 2) div srcH:
+    raise newException(ValueError, "resizing " & $srcW & "x" & $srcH & " to " & $width & "x" &
+      $height & " needs more memory than twice the largest image allowed (" &
+      $(decodePixelLimit div 1_000_000) & " megapixels" & limitNote() & ")")
   var tmp = newSeq[float32](width * srcH * 4)
   var rowBuf = newSeq[float32](srcW * 4)
   for y in 0 ..< srcH:
@@ -244,6 +255,9 @@ proc resize*(image: RawImage; width, height: int;
       else:
         for c in 0 .. 3: result.data[drow + x * 4 + c] = uint8(px[c] * 255'f32 + 0.5'f32)
 
+const MaxEnlargedSide* = 16384
+  ## Longest side that enlarging produces; the largest box a request may name.
+
 proc fitDimensions*(srcW, srcH, boxW, boxH: int; fit: FitMode;
                     enlarge: bool): tuple[width, height: int] =
   ## Output size `resizeToFit` produces, without touching pixels.
@@ -257,13 +271,21 @@ proc fitDimensions*(srcW, srcH, boxW, boxH: int; fit: FitMode;
       elif boxH <= 0: boxW.float / sw
       else: min(boxW.float / sw, boxH.float / sh)
     if not enlarge: scale = min(scale, 1.0)
+    if scale > 1:
+      # A side that the box leaves open follows the shape of the picture, which
+      # the uploader chooses: a thin one must not become a huge output.
+      scale = max(1.0, min(scale, min(MaxEnlargedSide.float / sw, MaxEnlargedSide.float / sh)))
     return (max(1, int(round(sw * scale))), max(1, int(round(sh * scale))))
   case fit
   of fitFill:
     if enlarge: (boxW, boxH) else: (min(boxW, srcW), min(boxH, srcH))
   of fitCover:
     var scale = max(boxW.float / sw, boxH.float / sh)
-    if not enlarge: scale = min(scale, 1.0)
+    if not enlarge and scale > 1:
+      # Too small to fill the box: the largest piece with the box's shape, so
+      # that a row of thumbnails stays a row of squares.
+      let part = min(sw / boxW.float, sh / boxH.float)
+      return (clamp(int(round(boxW.float * part)), 1, srcW), clamp(int(round(boxH.float * part)), 1, srcH))
     (min(boxW, max(1, int(round(sw * scale)))), min(boxH, max(1, int(round(sh * scale)))))
   of fitInside:
     (srcW, srcH) # handled above
