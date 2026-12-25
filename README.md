@@ -5,7 +5,7 @@
 <h1 align="center">Self-hosted image uploads: converted to AVIF, WebP and JPEG XL, delivered to your storage</h1>
 
 <p align="center">
-  <a href="https://github.com/flippedoffbit/pixerver2/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/flippedoffbit/pixerver2/test.yml?branch=main&style=flat-square&label=tests" alt="Test status"></a>
+  <a href="https://github.com/flippedoffbit/pixerver2/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/flippedoffbit/pixerver2/release.yml?style=flat-square&label=release%20build" alt="Status of the last release build, which runs the tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f97316?style=flat-square" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Nim-2.2.10%2B-fbbf24?style=flat-square" alt="Nim 2.2.10 or newer">
   <img src="https://img.shields.io/badge/container-under%2030%20MB-34d399?style=flat-square" alt="Container image under 30 MB">

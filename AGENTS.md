@@ -141,9 +141,10 @@ the tenant's backend.
 - Service behavior: `tests/test_service.nim` (in-process) and
   `tests/test_daemon.nim` (the real binary). Shared fakes are in
   `tests/fakes.nim` and `tests/ftpfake.nim`.
-- GitHub runners are for releases. `.github/workflows/test.yml` only runs when code
-  lands on `main`, for the badge. Do not add triggers for pull requests; run the
-  tests locally.
+- GitHub runners are for releases only: a `v*` tag builds, tests and publishes.
+  Nothing else starts a workflow. `.github/workflows/test.yml` runs only when
+  someone starts it by hand; do not add triggers for pushes or pull requests to
+  any workflow. Run the tests locally or on the dev host.
 - Run the closest suite first, then everything. Report failures as they are.
 
 ## Repository hygiene

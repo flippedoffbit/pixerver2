@@ -1,20 +1,9 @@
 name: Tests
 
-# Only for the badge in the README, so it runs when code lands on main and not
-# for pull requests. Run ./build.sh test on your own computer before that.
+# Never starts by itself: GitHub runners are for releases. Run ./build.sh test
+# on your own computer or server. This is here to be started by hand, for
+# someone without a Linux machine.
 on:
-  push:
-    branches: [main]
-    paths:
-      - src/**
-      - tests/**
-      - examples/**
-      - extensions/**
-      - vendor/**
-      - scripts/**
-      - build.sh
-      - config.nims
-      - pixerver2.nimble
   workflow_dispatch:
 
 permissions:
