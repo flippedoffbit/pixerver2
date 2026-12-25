@@ -1064,6 +1064,22 @@ suite "service end to end":
     check unnamed["writes"][2]["key"].getStr() == "{uploadId}/png/thumbnail.png"
     check unnamed["original"]["backends"] == %["private"]
     check not unnamed["callback"].getBool()
+    check not unnamed["original"].hasKey("key") # the private folder names it by job
+    check not unnamed.hasKey("ignored")
+    # Members that nothing reads are named, and a list with the same name twice is refused.
+    var odd = plain.copy()
+    odd["callbackURL"] = %"http://example.com/"
+    odd["keepOriginl"] = %false
+    check call(HttpPost, "/v1/requests/check", AcmeToken, $odd)[1]["ignored"] == %["callbackURL", "keepOriginl"]
+    for member in ["resolutions", "destinationBackends"]:
+      var twice = plain.copy()
+      twice["conversionJobs"][0][member] = %[twice["conversionJobs"][0][member][0], twice["conversionJobs"][0][member][0]]
+      let (dup, dupWhy) = call(HttpPost, "/v1/requests/check", AcmeToken, $twice)
+      check dup == 400
+      check "listed twice" in dupWhy["error"].getStr()
+    var text = plain.copy()
+    text["keepOriginal"] = %"false"
+    check call(HttpPost, "/v1/requests/check", AcmeToken, $text)[1]["original"] == %*{"kept": false}
     # The same answers as an upload would get.
     var wrong = baseSpec()
     wrong["backends"]["directory"]["configKey"] = %"no-such-key"
@@ -1253,6 +1269,31 @@ suite "service end to end":
     check answer.startsWith("HTTP/1.1 413")
     # Refused by the reader while the body arrived, at the limit plus the form around the file.
     check "exceeds " & $(200 + 1024 * 1024) & " bytes" in answer
+
+  test "a tenant token with a dot, upload ids in another case, and one that looks like a job id":
+    check app.tenants.upsertTenant("dotted", "dotted.token.0123456789abcdefgh")
+    check call(HttpGet, "/v1/jobs", "dotted.token.0123456789abcdefgh")[0] == 200
+    check call(HttpGet, "/v1/jobs", "dotted.token.0123456789abcdefgX")[0] == 401
+    discard app.tenants.removeTenant("dotted")
+
+    let spec = %*{"backends": {"directory": {"configKey": "dir-config"}}, "keepOriginal": false,
+                  "resolutions": {"small": {"width": 8}},
+                  "conversionJobs": [{"type": "webp", "resolutions": ["small"],
+                                      "destinationBackends": ["directory"]}]}
+    # "Case-1" and "case-1" would share a folder on many file systems.
+    check upload("acme", mint(AcmeToken, spec, id = "Case-1"), gradientJpeg(8, 8))[0] == 202
+    check upload("acme", mint(AcmeToken, spec, id = "case-1"), gradientJpeg(8, 8))[0] == 409
+    let first = waitForJob("Case-1", AcmeToken)
+    check call(HttpGet, "/v1/jobs/case-1", AcmeToken)[1]["jobId"] == first["jobId"]
+
+    # A token named like the job id of another job still reads its own job.
+    let other = first["jobId"].getStr()
+    let token = mint(AcmeToken, spec, id = other)
+    check upload("acme", token, gradientJpeg(8, 8))[0] == 202
+    let (code, mine) = ask("acme", token, "/v1/jobs/" & other)
+    check code == 200
+    check mine["uploadId"].getStr() == other
+    check mine["jobId"].getStr() != other
 
   test "the operator lists and suspends tenants, and sees the state of the service":
     let token = onboard("paused")

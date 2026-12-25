@@ -65,10 +65,12 @@ type
     db*: StateDb ## durable copy of tenants and keys; nil keeps them in memory only
     version*: string
     waiters: int ## requests that wait for a job to finish
+    waitersBy: CountTable[string] ## the same per tenant
 
 const
   MaxWaitSeconds* = 60
   MaxWaiters = 512 ## beyond that, a request that asks to wait is answered at once
+  MaxWaitersPerTenant = 128 ## so that one tenant's users cannot take them all
 
 proc newApp*(jobs: JobManager; dataDir, adminToken: string;
              maxUploadBytes = 100 * 1024 * 1024; allowPrivateNetworks = false): App =
@@ -161,8 +163,10 @@ proc mountApi*(s: Server; app: App) =
     ## A tenant token, or an upload token signed with a secret of the tenant
     ## that the request names. Runs before any of the upload is read.
     let bearer = ctx.bearerToken()
-    if '.' notin bearer:
-      let tenant = app.tenants.authenticate(bearer)
+    # A tenant token first: one of the caller's choosing may contain a dot.
+    let known = app.tenants.authenticate(bearer)
+    if known != nil or '.' notin bearer:
+      let tenant = known
       if tenant == nil:
         await ctx.fail(Http401, "missing or invalid token")
         return
@@ -365,10 +369,10 @@ proc mountApi*(s: Server; app: App) =
     if ctx.has("uploadToken"):
       # Its own job only; that it was used or has expired does not matter.
       let own = ctx.get("uploadToken", UploadToken).id
+      if rec != nil and rec.uploadId != own:
+        rec = nil # an upload id can look like the job id of another job
       if rec == nil and id == own:
         rec = app.jobs.findUpload(tenant.id, id)
-      if rec != nil and rec.uploadId != own:
-        rec = nil
     elif rec == nil:
       rec = app.jobs.findUpload(tenant.id, id)
     if rec == nil:
@@ -382,15 +386,23 @@ proc mountApi*(s: Server; app: App) =
       if seconds notin 0 .. MaxWaitSeconds:
         await ctx.fail(Http400, "wait must be between 0 and " & $MaxWaitSeconds & " seconds")
         return
-      if app.waiters < MaxWaiters:
+      if app.waiters < MaxWaiters and app.waitersBy[tenant.id] < MaxWaitersPerTenant:
         # Answers as soon as the result is final, else with what there is.
         let until = getMonoTime() + initDuration(seconds = seconds)
         inc app.waiters
+        app.waitersBy.inc(tenant.id)
         try:
           while not rec.finished and getMonoTime() < until:
             await sleepAsync(50)
         finally:
           dec app.waiters
+          app.waitersBy.inc(tenant.id, -1)
+          if app.waitersBy[tenant.id] <= 0: app.waitersBy.del(tenant.id)
+      elif not rec.finished and seconds > 0:
+        # Too many are waiting: answered at once, with a hint not to ask again
+        # right away.
+        if ctx.responseHeaders == nil: ctx.responseHeaders = newHttpHeaders()
+        ctx.responseHeaders["Retry-After"] = "1"
     await ctx.json(rec.toJson())
 
   proc ownJob(ctx: Context): Future[JobRecord] {.async.} =
@@ -567,6 +579,7 @@ proc mountApi*(s: Server; app: App) =
         hosts.add h.getStr()
     var problem = ""
     var created, wasSuspended = false
+    let earlierHosts = if existing != nil: existing.allowedHosts else: @[]
     var tenant: Tenant
     var answer: JsonNode
     try:
@@ -592,6 +605,7 @@ proc mountApi*(s: Server; app: App) =
     if not persisted(ctx, app.persistTenant(tenant)):
       tenant.suspended = wasSuspended
       if created: discard app.tenants.removeTenant(id)
+      else: tenant.setAllowedHosts(earlierHosts) # they were valid before
       return
     await ctx.json(answer, if created: Http201 else: Http200)
 
@@ -658,12 +672,16 @@ proc mountApi*(s: Server; app: App) =
     let name = ctx.params.getOrDefault("key")
     let text = if value.kind == JString: value.getStr() else: $value
     var problem = ""
+    let before = tenant.getKey(name)
     try: tenant.setKey(name, text)
     except TenantError as e: problem.note e
     if problem.len > 0:
       await ctx.fail(Http400, problem)
       return
     if not persisted(ctx, db.saveKey(tenant.id, name, text)):
+      # Not saved: jobs must not use a value that a restart would take back.
+      if before.isSome: tenant.setKey(name, before.get())
+      else: discard tenant.deleteKey(name)
       return
     await ctx.send(Http204, "")
 
@@ -740,9 +758,14 @@ proc mountApi*(s: Server; app: App) =
     if plan.keepOriginal:
       original["backends"] = if plan.originalBackends.len > 0: %plan.originalBackends
                              else: %[PrivateFolder]
-      original["key"] = %(uploadId & "/original.{ext}")
-    await ctx.json(%*{"ok": true, "writes": writes, "original": original,
-                      "callback": callback.url.len > 0})
+      if plan.originalBackends.len > 0: # the private folder has names of its own
+        original["key"] = %(uploadId & "/original.{ext}")
+    var answer = %*{"ok": true, "writes": writes, "original": original,
+                    "callback": callback.url.len > 0}
+    let ignored = unknownMembers(spec)
+    if ignored.len > 0: # a misspelled member would otherwise go unnoticed
+      answer["ignored"] = %ignored
+    await ctx.json(answer)
 
   own.get("/keys", mine(listKeys))
   own.put("/keys/:key", mine(putKey))

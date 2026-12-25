@@ -462,6 +462,19 @@ suite "command line conversion":
     for mime in ["image/jpeg", "image/heif", "image/qoi"]:
       check mime in output
 
+  test "token refuses numbers out of range":
+    for args in [@["--minutes", "99999999999999999999"], @["--minutes", "400000000000000000"],
+                 @["--minutes", "0"], @["--max-bytes", "99999999999999999999"]]:
+      checkpoint($args)
+      let p = startProcess(binary, args = @["token"] & args & @["-"],
+                           env = {"PIXERVER_SIGNING_SECRET": "a-secret-of-my-own-0123456789abcdef"}.newStringTable,
+                           options = {poStdErrToStdOut})
+      p.inputStream.write("{}")
+      p.inputStream.close()
+      check p.waitForExit(20_000) == 2
+      check "must be" in p.outputStream.readAll()
+      p.close()
+
   proc convertFrom(input: string; args: seq[string]): tuple[code: int, output: string] =
     ## Runs in an empty environment: the CLI needs no service settings.
     let cwd = work / "cli"

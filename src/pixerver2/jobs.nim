@@ -397,7 +397,10 @@ proc queueCallback(m: JobManager; rec: JobRecord) =
 # ---------------------------------------------------------------------------
 # Upload ids
 
-proc uploadKey(tenantId, uploadId: string): string = tenantId & "/" & uploadId
+proc uploadKey(tenantId, uploadId: string): string =
+  ## Without regard to case: the id starts the names of the stored files, and
+  ## many file systems take "Photo" and "photo" for the same folder.
+  tenantId & "/" & uploadId.toLowerAscii()
 
 proc uploadInUse*(m: JobManager; tenantId, uploadId: string): tuple[used: bool, jobId: string] =
   ## Whether a token with this id was used: its job is still known, or the
