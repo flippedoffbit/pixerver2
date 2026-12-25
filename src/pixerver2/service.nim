@@ -62,6 +62,7 @@ from pixerver2/imagecodecs import checkCodecSettings
 import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
+import pixerver2/logging
 import pixerver2/server
 import pixerver2/setup
 import pixerver2/statedb
@@ -80,6 +81,8 @@ Running
   serve                 run the service (the default); settings are PIXERVER_* variables,
                         from the environment or a settings file
   healthcheck           exit 0 when the service of this machine is healthy
+  doctor                look at this setup and say what is wrong, in words
+  backup FILE           copy the state database while the service runs
   status                version, queue and limits of the running service
   tenant, key           the operator's: onboard tenants, set their storage keys
   secret, jobs, check   a tenant's: signing secrets, its jobs, check a request
@@ -198,6 +201,10 @@ proc runService*() =
       quit(if tryHardware(): 0 else: 1)
     of "status", "tenant", "key", "secret", "jobs", "check":
       quit(runControl(command, rest))
+    of "doctor":
+      quit(runDoctor(rest, settings))
+    of "backup":
+      quit(runBackup(rest))
     of "serve", "dev":
       if command == "serve" and rest.len > 0:
         quit("pixerver2 serve takes no arguments; settings are PIXERVER_* variables\n" & Usage, 2)
@@ -205,8 +212,12 @@ proc runService*() =
       quit("unknown command: " & command & "\n" & Usage, 2)
   except SetupError as e:
     quit("pixerver2: " & e.msg, 2)
+  try:
+    setLogFormat(getEnv("PIXERVER_LOG_FORMAT"))
+  except ValueError as e:
+    quit(e.msg, 2)
   if settings.len > 0:
-    echo "pixerver2: settings from ", settings
+    logInfo("settings from ", settings)
 
   when defined(posix):
     discard signal(SIGTERM, onTerminate)
@@ -237,14 +248,14 @@ proc runService*() =
     ["1", "true", "yes"]
 
   if adminToken.len == 0:
-    echo "warning: PIXERVER_ADMIN_TOKEN is not set; the admin API is disabled"
+    logWarning("PIXERVER_ADMIN_TOKEN is not set; the admin API is disabled")
   elif adminToken.len < 24:
     quit("PIXERVER_ADMIN_TOKEN must be at least 24 characters", 2)
 
   try:
     checkCodecSettings()
     if hardwareEncoder() != hwNone:
-      echo "pixerver2: hardware encoder ", hardwareEncoder(), " (experimental, untested)"
+      logInfo("hardware encoder ", hardwareEncoder(), " (experimental, untested)")
   except ValueError as e:
     quit(e.msg, 2)
 
@@ -264,7 +275,7 @@ proc runService*() =
   app.keepOriginals = getEnv("PIXERVER_KEEP_ORIGINALS").strip().toLowerAscii() notin
     ["0", "false", "no", "off"]
   if allowPrivate:
-    echo "warning: outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)"
+    logWarning("outbound requests may reach private networks (PIXERVER_ALLOW_PRIVATE_NETWORKS)")
   let tenantsFile = getEnv("PIXERVER_TENANTS_FILE").strip()
   let dbSetting = getEnv("PIXERVER_STATE_DB").strip()
   if dbSetting.toLowerAscii() notin ["off", "none", "memory"]:
@@ -276,22 +287,22 @@ proc runService*() =
       manager.db = app.db
       if app.db.tenantCount() > 0:
         let count = app.tenants.loadTenants(app.db.loadTenantDocument())
-        echo "pixerver2: restored ", count, " tenants from ", path
+        logInfo("restored ", count, " tenants from ", path)
       elif tenantsFile.len > 0:
         let doc = parseFile(tenantsFile)
         let count = app.tenants.loadTenants(doc)
         for id in app.tenants.tenantIds():
           app.persistTenant(app.tenants.getTenant(id))
-        echo "pixerver2: seeded ", count, " tenants from ", tenantsFile, " into ", path
+        logInfo("seeded ", count, " tenants from ", tenantsFile, " into ", path)
       let jobs = app.restoreJobs()
       if jobs > 0:
-        echo "pixerver2: restored ", jobs, " job records, ", manager.pendingJobs, " to run now, ", manager.waitingJobs, " waiting for a retry"
+        logInfo("restored ", jobs, " job records, ", manager.pendingJobs, " to run now, ", manager.waitingJobs, " waiting for a retry")
     except CatchableError as e:
       quit("could not use the state database " & path & ": " & e.msg, 2)
   elif tenantsFile.len > 0:
     try:
       let count = app.tenants.loadTenants(parseFile(tenantsFile))
-      echo "pixerver2: loaded ", count, " tenants from ", tenantsFile
+      logInfo("loaded ", count, " tenants from ", tenantsFile)
     except CatchableError as e:
       quit("could not load PIXERVER_TENANTS_FILE: " & e.msg, 2)
   # Leave room for multipart framing and the JSON spec on top of the file.
@@ -316,8 +327,8 @@ proc runService*() =
       if address.strip().len > 0:
         s.allowedPeers.add address.strip()
   mountApi(s, app)
-  echo "pixerver2: ", workers, " workers, data in ", dataDir,
-    (if HeicSupported: "" else: ", built without HEIC input")
+  logInfo(workers, " workers, data in ", dataDir,
+    (if HeicSupported: "" else: ", built without HEIC input"))
   if afterStart.len > 0:
     echo afterStart
   when defined(posix):

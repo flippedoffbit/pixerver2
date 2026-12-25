@@ -1416,6 +1416,40 @@ suite "service end to end":
     check status["stateDatabase"].getBool()
     check call(HttpGet, "/admin/v1/status", token)[0] == 401
 
+  test "metrics are the operator's, in the format Prometheus reads":
+    proc metrics(bearer: string; tenant = ""): (int, string) =
+      let client = newAsyncHttpClient()
+      try:
+        client.headers = newHttpHeaders({"Authorization": "Bearer " & bearer})
+        if tenant.len > 0: client.headers["X-Pixerver-Tenant"] = tenant
+        let resp = waitFor client.get(Base & "/admin/v1/metrics")
+        (resp.code.int, waitFor resp.body)
+      finally:
+        client.close()
+    let before = metrics(AdminToken)
+    check before[0] == 200
+    proc value(text, name: string): int =
+      for line in text.splitLines():
+        if line.startsWith(name & " "): return parseInt(line.split(' ')[^1])
+      -1
+    check "# TYPE pixerver2_jobs_total counter" in before[1]
+    check value(before[1], "pixerver2_workers") == 2
+    check value(before[1], "pixerver2_uploads_total") > 0
+    check value(before[1], "pixerver2_jobs_total{status=\"succeeded\"}") > 0
+    check value(before[1], "pixerver2_writes_total{result=\"failed\"}") > 0
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(16, 16), baseSpec())
+    check code == 202
+    discard waitForCallback(accepted["uploadId"].getStr(), AcmeToken)
+    let after = metrics(AdminToken)[1]
+    for name in ["pixerver2_uploads_total", "pixerver2_jobs_total{status=\"succeeded\"}",
+                 "pixerver2_callbacks_total{result=\"delivered\"}"]:
+      checkpoint(name)
+      check value(after, name) > value(before[1], name) # at least this one; an earlier job may end too
+    check value(after, "pixerver2_upload_bytes_total") > value(before[1], "pixerver2_upload_bytes_total")
+    # The other two credentials are refused.
+    check metrics(AcmeToken)[0] == 401
+    check metrics(mint(AcmeToken, baseSpec()), tenant = "acme")[0] == 401
+
   test "keys and jobs are isolated per tenant":
     # beta has no keys, so acme's key names do not resolve for it
     let (code, body) = submit(BetaToken, gradientJpeg(8, 8), baseSpec())

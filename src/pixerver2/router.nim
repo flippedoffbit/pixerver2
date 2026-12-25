@@ -1,4 +1,5 @@
 import std/[asynchttpserver, asyncdispatch, tables, strutils, macros]
+import logging
 import types
 import context
 
@@ -207,7 +208,7 @@ proc dispatch*(r: Router, req: Request; reader: BodyReader = nil;
     let done = ctx.next()
     yield done
     if done.failed:
-      echo "handler error on ", req.reqMethod, " ", req.url.path, ": ", done.error.msg
+      logError("handler error on ", req.reqMethod, " ", req.url.path, ": ", done.error.msg)
       if not ctx.responded:
         await ctx.internalError()
     return

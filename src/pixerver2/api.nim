@@ -3,6 +3,7 @@
 ## The operator's admin token (`PIXERVER_ADMIN_TOKEN`) onboards tenants:
 ##
 ##   GET    /admin/v1/status                       version, output types, queue, limits
+##   GET    /admin/v1/metrics                      the same and counters, for Prometheus
 ##   GET    /admin/v1/tenants                      every tenant, with its numbers
 ##   PUT    /admin/v1/tenants/:tenant              {"allowedHosts"?, "suspended"?} -> its first tenant token
 ##   GET    /admin/v1/tenants/:tenant
@@ -43,6 +44,7 @@ import std/[asyncdispatch, asynchttpserver, json, monotimes, os, strutils, table
 import pixerver2/context
 import pixerver2/imagecodecs
 import pixerver2/ids
+import pixerver2/logging
 import pixerver2/jobs
 import pixerver2/router
 import pixerver2/server
@@ -374,7 +376,7 @@ proc mountApi*(s: Server; app: App) =
         if e of QueueFullError:
           await ctx.fail(Http503, e.msg)
         elif e of StateDbError:
-          echo "pixerver2: could not queue a job: ", e.msg
+          logError("could not queue a job: ", e.msg)
           await ctx.fail(Http503, "the service could not save the upload (its disk or database refused it); retry later")
         else:
           raise e
@@ -512,7 +514,7 @@ proc mountApi*(s: Server; app: App) =
     try: removed = app.jobs.remove(rec)
     except StateDbError as e: problem.note e
     if problem.len > 0:
-      echo "pixerver2: could not delete job ", rec.id, ": ", problem
+      logError("could not delete job ", rec.id, ": ", problem)
       await ctx.fail(Http500, "the change could not be saved; retry it")
       return
     if not removed:
@@ -575,7 +577,7 @@ proc mountApi*(s: Server; app: App) =
         let db {.inject.} = app.db
         op
       except StateDbError as e:
-        echo "pixerver2: could not save tenant state: ", e.msg
+        logError("could not save tenant state: ", e.msg)
         saved = false
     if not saved:
       await ctx.fail(Http500, "the change could not be saved; retry it")
@@ -595,6 +597,38 @@ proc mountApi*(s: Server; app: App) =
                  "maxPendingPerTenant": app.jobs.maxPendingPerTenant,
                  "jobRetentionSeconds": app.jobs.retention.inSeconds},
       "stateDatabase": app.db != nil})
+
+  admin.get("/metrics") do (ctx: Context) {.async.}:
+    ## The numbers of the status and the counters since the start, in the text
+    ## format that Prometheus reads.
+    var text = ""
+    proc metric(name, kind, help: string; values: openArray[(string, int)]) =
+      text.add "# HELP pixerver2_" & name & " " & help & "\n# TYPE pixerver2_" & name & " " & kind & "\n"
+      for (labels, value) in values:
+        text.add "pixerver2_" & name & labels & " " & $value & "\n"
+    let c = app.jobs.counts
+    metric("build_info", "gauge", "The version that runs.",
+           [("{version=\"" & app.version.multiReplace(("\\", ""), ("\"", "")) & "\"}", 1)])
+    metric("start_time_seconds", "gauge", "When the service started, in seconds since 1970.",
+           [("", app.jobs.startedAt.toUnix().int)])
+    metric("workers", "gauge", "Threads that convert images.", [("", app.jobs.workerCount)])
+    metric("tenants", "gauge", "Tenants that are set up.", [("", app.tenants.tenantIds().len)])
+    metric("jobs_pending", "gauge", "Jobs that wait for a worker or run.", [("", app.jobs.pendingJobs)])
+    metric("jobs_waiting_for_retry", "gauge", "Jobs between two attempts.", [("", app.jobs.waitingJobs)])
+    metric("jobs_pending_limit", "gauge", "PIXERVER_MAX_PENDING_JOBS: beyond it, uploads get 503.",
+           [("", app.jobs.maxPending)])
+    metric("uploads_total", "counter", "Uploads that were accepted.", [("", c["uploads"])])
+    metric("upload_bytes_total", "counter", "Bytes of the accepted uploads.", [("", c["upload_bytes"])])
+    metric("jobs_total", "counter", "Jobs that ended, by result.",
+           [("{status=\"succeeded\"}", c["jobs_succeeded"]), ("{status=\"partial\"}", c["jobs_partial"]),
+            ("{status=\"failed\"}", c["jobs_failed"])])
+    metric("job_retries_total", "counter", "Further attempts that were scheduled after a failed write.",
+           [("", c["attempts_retried"])])
+    metric("writes_total", "counter", "Files of ended jobs, by whether they were stored.",
+           [("{result=\"stored\"}", c["writes_stored"]), ("{result=\"failed\"}", c["writes_failed"])])
+    metric("callbacks_total", "counter", "Callbacks that were delivered or given up.",
+           [("{result=\"delivered\"}", c["callbacks_delivered"]), ("{result=\"failed\"}", c["callbacks_failed"])])
+    await ctx.send(Http200, text, newHttpHeaders({"Content-Type": "text/plain; version=0.0.4; charset=utf-8"}))
 
   admin.get("/tenants") do (ctx: Context) {.async.}:
     var list = newJArray()
@@ -858,7 +892,7 @@ proc mountApi*(s: Server; app: App) =
       if e of QueueFullError:
         await ctx.fail(Http503, e.msg)
       elif e of StateDbError:
-        echo "pixerver2: could not queue a check: ", e.msg
+        logError("could not queue a check: ", e.msg)
         await ctx.fail(Http503, "the service could not save the check (its disk or database refused it); retry later")
       else:
         raise e

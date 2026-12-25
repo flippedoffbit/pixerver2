@@ -17,6 +17,7 @@ when defined(posix):
   from std/net import connectUnix, newSocket, close
   from std/posix import nil
 
+import logging
 import router
 import types
 import context
@@ -616,8 +617,8 @@ proc start*(s: Server) {.async.} =
     if s.inheritedFd >= 0: "the socket on descriptor " & $s.inheritedFd
     elif s.unixPath.len > 0: "unix:" & s.unixPath
     else: (if s.fastcgi: "fastcgi://" else: "http://") & s.host & ":" & $s.port.int
-  echo "pixerver2 listening on ", where,
-    (if s.fastcgi and not where.startsWith("fastcgi"): " (FastCGI)" else: "")
+  logInfo("listening on ", where,
+    (if s.fastcgi and not where.startsWith("fastcgi"): " (FastCGI)" else: ""))
   asyncCheck s.enforceDeadlines()
   while not s.closed:
     if s.connections.len >= s.maxConnections:
@@ -631,7 +632,7 @@ proc start*(s: Server) {.async.} =
       if s.closed:
         break
       # Out of file descriptors, or the client left already: keep serving.
-      echo "pixerver2: accept failed: ", accepted.error.msg
+      logError("accept failed: ", accepted.error.msg)
       await sleepAsync(100)
       continue
     let sock = accepted.read()

@@ -24,6 +24,7 @@ import std/[algorithm, asyncdispatch, atomics, deques, json, os, strutils, table
 import pixerver2/curl
 import pixerver2/httpout
 import pixerver2/ids
+import pixerver2/logging
 import pixerver2/multipart
 import pixerver2/netpolicy
 import pixerver2/pipeline
@@ -155,6 +156,11 @@ type
     dropped: Table[string, string]
       ## Jobs of a removed tenant that a worker still has, with that tenant.
     db*: StateDb ## when set, job records are saved for polling across restarts
+    counts*: CountTable[string]
+      ## Since the start, for the metrics: uploads, upload_bytes, jobs_succeeded,
+      ## jobs_partial, jobs_failed, attempts_retried, writes_stored,
+      ## writes_failed, callbacks_delivered, callbacks_failed.
+    startedAt*: Time
 
 const
   CallbackThreads = 4
@@ -474,7 +480,7 @@ proc persist(m: JobManager; rec: JobRecord): bool {.discardable.} =
     m.db.saveJob(rec.id, rec.tenantId, rec.finishedAt.toUnixMs(), $rec.toJson())
     true
   except StateDbError as e:
-    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+    logError("could not save job ", rec.id, ": ", e.msg)
     false
 
 proc dequeue(m: JobManager; rec: JobRecord) =
@@ -484,7 +490,7 @@ proc dequeue(m: JobManager; rec: JobRecord) =
       rec.queued = false
       m.db.deleteUpload(rec.id)
     except StateDbError as e:
-      echo "pixerver2: could not remove job ", rec.id, " from the queue: ", e.msg
+      logError("could not remove job ", rec.id, " from the queue: ", e.msg)
 
 proc release(m: JobManager; rec: JobRecord) =
   ## Saves a job that needs nothing more, and only then gives up its queue
@@ -505,6 +511,15 @@ proc settle(m: JobManager; rec: JobRecord; report: JobReport) =
     of outcomeSucceeded: statusSucceeded
     of outcomePartial: statusPartial
     of outcomeFailed: statusFailed
+  m.counts.inc(case report.outcome
+               of outcomeSucceeded: "jobs_succeeded"
+               of outcomePartial: "jobs_partial"
+               of outcomeFailed: "jobs_failed")
+  for d in report.original:
+    m.counts.inc(if d.ok: "writes_stored" else: "writes_failed")
+  for o in report.outputs:
+    for d in o.destinations:
+      m.counts.inc(if d.ok: "writes_stored" else: "writes_failed")
   if rec.callback.url.len > 0:
     m.queueCallback(rec)
     if not m.persist(rec) and rec.id notin m.unsaved:
@@ -512,7 +527,7 @@ proc settle(m: JobManager; rec: JobRecord; report: JobReport) =
     if rec.queued:
       # From here on, the entry counts the rounds of callbacks.
       try: m.db.scheduleRetry(rec.id, 0, 0, 0)
-      except StateDbError as e: echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+      except StateDbError as e: logError("could not save job ", rec.id, ": ", e.msg)
   else:
     m.release(rec)
 
@@ -594,11 +609,12 @@ proc retryLater(m: JobManager; rec: JobRecord; report: JobReport): bool =
   rec.status = statusQueued
   rec.nextAttemptAt = getTime() + m.retryDelays[rec.attempts - 1]
   m.waiting[rec.id] = rec.nextAttemptAt
+  m.counts.inc("attempts_retried")
   try:
     m.db.scheduleRetry(rec.id, rec.attempts, rec.lastAttemptAt.toUnixMs(),
                        rec.nextAttemptAt.toUnixMs())
   except StateDbError as e:
-    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+    logError("could not save job ", rec.id, ": ", e.msg)
   m.persist(rec)
   true
 
@@ -613,7 +629,7 @@ proc callbackLater(m: JobManager; rec: JobRecord): bool =
   try:
     m.db.scheduleRetry(rec.id, rec.callbackRounds, now.toUnixMs(), rec.callbackNextAt.toUnixMs())
   except StateDbError as e:
-    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+    logError("could not save job ", rec.id, ": ", e.msg)
   true
 
 proc putOff(report: JobReport): bool =
@@ -639,7 +655,7 @@ proc oneMoreTry(m: JobManager; rec: JobRecord; report: JobReport): bool =
     m.db.scheduleRetry(rec.id, rec.attempts, rec.lastAttemptAt.toUnixMs(),
                        rec.nextAttemptAt.toUnixMs())
   except StateDbError as e:
-    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+    logError("could not save job ", rec.id, ": ", e.msg)
   m.persist(rec)
   true
 
@@ -800,7 +816,7 @@ proc handle(m: JobManager; event: WorkEvent) =
     rec.startedAt = getTime()
     if rec.queued:
       try: m.db.countStart(rec.id)
-      except StateDbError as e: echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+      except StateDbError as e: logError("could not save job ", rec.id, ": ", e.msg)
   of eventFinished:
     m.countPending(rec.tenantId, -1)
     dec m.dispatched
@@ -817,6 +833,7 @@ proc handle(m: JobManager; event: WorkEvent) =
     let again = not event.delivered and event.temporary and m.callbackLater(rec)
     if not again:
       rec.callbackStatus = if event.delivered: callbackDelivered else: callbackFailed
+      m.counts.inc(if event.delivered: "callbacks_delivered" else: "callbacks_failed")
     if rec.stored != nil: # finished before a restart
       rec.stored["callback"] = rec.callbackJson()
     if again:
@@ -842,7 +859,7 @@ proc prune(m: JobManager) =
     for key in free: m.uploads.del(key)
   if m.db != nil and expired.len > 0:
     try: m.db.pruneJobs(cutoff.toUnixMs())
-    except StateDbError as e: echo "pixerver2: could not prune jobs: ", e.msg
+    except StateDbError as e: logError("could not prune jobs: ", e.msg)
 
 proc pump(m: JobManager) {.async.} =
   var ticks = 0
@@ -889,7 +906,7 @@ proc newJobManager*(workers: int; retention = initDuration(hours = 24);
   workEvents.open()
   uploadQueue.open()
   parsedForms.open()
-  result = JobManager(jobs: initTable[string, JobRecord](), retention: retention,
+  result = JobManager(jobs: initTable[string, JobRecord](), retention: retention, startedAt: getTime(),
                       maxPending: maxPending, maxPendingPerTenant: max(1, maxPending div 2),
                       running: true,
                       callbackDelaysMs: @[1_000, 5_000, 30_000],
@@ -927,6 +944,8 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      uploadId: uploadId, reference: reference,
                      createdAt: getTime(), callback: callback)
+  m.counts.inc("uploads")
+  m.counts.inc("upload_bytes", upload[].len)
   if m.db != nil and request.len > 0:
     let bytes = upload[].len
     m.countPending(plan.tenantId, 1) # also while it is being saved
@@ -1063,7 +1082,7 @@ proc retryNow*(m: JobManager; rec: JobRecord): bool =
     m.db.scheduleRetry(rec.id, rec.attempts, rec.lastAttemptAt.toUnixMs(),
                        rec.nextAttemptAt.toUnixMs())
   except StateDbError as e:
-    echo "pixerver2: could not save job ", rec.id, ": ", e.msg
+    logError("could not save job ", rec.id, ": ", e.msg)
   m.persist(rec)
   true
 
@@ -1136,7 +1155,7 @@ proc noteCleanStop*(m: JobManager) =
   for id, rec in m.jobs:
     if rec.queued and rec.status == statusRunning: running.add id
   try: m.db.noteCleanStop(running)
-  except StateDbError as e: echo "pixerver2: could not note the stop: ", e.msg
+  except StateDbError as e: logError("could not note the stop: ", e.msg)
 
 proc shutdown*(m: JobManager) =
   ## Stops accepting work, lets workers finish what they were given and joins

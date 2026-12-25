@@ -5,8 +5,13 @@
 ## API cannot.
 
 import std/[json, nativesockets, net, os, strutils, uri]
+when defined(posix):
+  import std/posix
 
+import pixerver2/curl
 import pixerver2/fastcgi
+import pixerver2/httpout
+import pixerver2/netpolicy
 
 const ControlUsage* = """
 usage: pixerver2 status                          the service: version, queue, limits
@@ -307,6 +312,144 @@ proc checkCommand(args: seq[string]): int =
       stderr.writeLine "pixerver2: not every write worked: see \"failed\" above" &
         (if status notin ["partial", "failed"]: " (the job is still being tried: pixerver2 jobs show " & jobId & ")" else: "")
       result = 1
+
+# ---------------------------------------------------------------------------
+# doctor
+
+const DoctorUsage* = """
+usage: pixerver2 doctor [--url https://uploads.example.com]
+
+Looks at the setup of this machine and says what is wrong in words: the
+settings, the data folder and its free space, the state database, whether the
+service answers, and the certificates for outbound HTTPS.
+
+  --url URL   also ask through the public address, as a user would: that
+              /health answers, that a header as long as an upload token gets
+              through the web server, and that /admin/ is closed
+"""
+
+proc publicChecks(url: string; note: proc(level, text: string)) =
+  let base = url.strip(chars = {'/'}, leading = false)
+  proc ask(path: string; headers: HttpHeaders = nil): tuple[code: int, problem: string] =
+    try:
+      let policy = NetPolicy(allowPrivate: true) # the operator's own address, wherever it is
+      let target = base & path
+      let pins = resolvePins(target, resolveDestination(policy, target, "--url"))
+      result.code = sendOnce(pins, HttpGet, target, headers, "", 10_000).code
+    except CatchableError:
+      result.problem = getCurrentExceptionMsg()
+  let health = ask("/health")
+  if health.problem.len > 0:
+    note("FAIL", base & "/health could not be asked: " & health.problem)
+    return
+  if health.code == 200: note("ok", base & "/health answers")
+  else: note("FAIL", base & "/health answers " & $health.code & ": the web server does not pass requests on to the service")
+  # An upload token is one header of up to 15 KB.
+  let long = ask("/v1/upload-token", newHttpHeaders({"Authorization": "Bearer " & repeat('x', 12_000),
+                                                     "X-Pixerver-Tenant": "doctor"}))
+  if long.problem.len > 0: note("FAIL", "a request with a long header failed: " & long.problem)
+  elif long.code == 401: note("ok", "a header of 12 KB gets through, as upload tokens need")
+  else: note("FAIL", "a header of 12 KB is answered with " & $long.code &
+    ": the web server refuses large upload tokens. nginx: large_client_header_buffers 4 32k;")
+  let admin = ask("/admin/v1/status")
+  if admin.problem.len > 0: note("warn", "/admin/ could not be asked: " & admin.problem)
+  elif admin.code in [403, 404]: note("ok", "/admin/ is closed from here (" & $admin.code & ")")
+  else: note("warn", "/admin/v1/status answers " & $admin.code & " through " & base &
+    ": if this machine is not one you allowed, keep /admin/ away from the internet (see deploy/)")
+
+proc runDoctor*(args: seq[string]; settings: string): int =
+  var o: Options
+  try:
+    o = parse(args, ["--url"], ["--help"])
+  except ControlError as e:
+    stderr.writeLine "pixerver2: " & e.msg & "\n" & DoctorUsage
+    return 2
+  if o.get("--help") == "true" or o.words.len > 0:
+    stdout.write DoctorUsage
+    return if o.words.len > 0: 2 else: 0
+  var failures = 0
+  let note = proc(level, text: string) =
+    if level == "FAIL": inc failures
+    echo alignLeft(level, 5), text
+
+  note("ok", if settings.len > 0: "settings from " & settings
+             else: "no settings file; settings come from the environment and the defaults")
+  let dataDir = absolutePath(getEnv("PIXERVER_DATA_DIR", "data"))
+  if not dirExists(dataDir):
+    note("warn", "the data folder " & dataDir & " does not exist yet; the service creates it (PIXERVER_DATA_DIR)")
+  else:
+    let probe = dataDir / (".doctor-" & $getCurrentProcessId())
+    try:
+      writeFile(probe, "x")
+      removeFile(probe)
+      note("ok", "the data folder " & dataDir & " can be written to")
+    except IOError, OSError:
+      note("FAIL", "this user cannot write to the data folder " & dataDir &
+        ": run doctor as the service's user, or fix its owner (PIXERVER_DATA_DIR)")
+    when defined(posix):
+      var info: Statvfs
+      if statvfs(dataDir.cstring, info) == 0:
+        let free = info.f_bavail.int64 * info.f_frsize.int64
+        let text = formatSize(free) & " free in the data folder"
+        if free < 1024 * 1024 * 1024:
+          note("warn", "only " & text & ": waiting uploads, kept originals and stored files all go there")
+        else:
+          note("ok", text)
+  let admin = getEnv("PIXERVER_ADMIN_TOKEN").strip()
+  if admin.len == 0:
+    note("warn", "PIXERVER_ADMIN_TOKEN is not set: no tenant can be onboarded over the API")
+  elif admin.len < 24:
+    note("FAIL", "PIXERVER_ADMIN_TOKEN has " & $admin.len & " characters; the service wants 24 or more")
+  else:
+    note("ok", "PIXERVER_ADMIN_TOKEN is set")
+  let dbSetting = getEnv("PIXERVER_STATE_DB").strip()
+  if dbSetting.toLowerAscii() in ["off", "none", "memory"]:
+    note("warn", "PIXERVER_STATE_DB is off: tenants and waiting jobs are lost with every restart")
+  else:
+    let db = if dbSetting.len > 0: dbSetting else: dataDir / "pixerver.db"
+    if fileExists(db):
+      if getFilePermissions(db) * {fpGroupRead, fpGroupWrite, fpOthersRead, fpOthersWrite} != {}:
+        note("FAIL", "the state database " & db & " can be read by other users; it holds signing " &
+          "secrets and storage credentials: chmod 600 it")
+      else:
+        note("ok", "the state database " & db & " is there, readable by its owner only")
+    else:
+      note("warn", "no state database at " & db & " yet; the first start creates it")
+  let (trustFile, trustDir) = trustStoreLocation()
+  if trustFile.len > 0 or trustDir.len > 0:
+    note("ok", "certificates for outbound HTTPS: " & (if trustFile.len > 0: trustFile else: trustDir))
+  else:
+    note("FAIL", "no certificate authorities were found: S3, Azure and https callbacks will fail. " &
+      "Set SSL_CERT_FILE to a CA bundle")
+
+  var running = false
+  try:
+    let health = call("GET", "/health", "", timeoutMs = 3000)
+    running = health.code == 200
+    if running: note("ok", "the service answers on " & where())
+    else: note("FAIL", "what listens on " & where() & " answers /health with " & $health.code)
+  except ControlError as e:
+    note("FAIL", e.msg)
+  if running and admin.len > 0:
+    try:
+      let status = call("GET", "/admin/v1/status", admin)
+      if status.code == 200:
+        let s = parseJson(status.body)
+        note("ok", "version " & s{"version"}.getStr() & ", " & $s{"tenants"}.getInt() & " tenants, " &
+          $s{"jobs", "pending"}.getInt() & " jobs pending of " & $s{"limits", "maxPendingJobs"}.getInt() &
+          ", " & $s{"jobs", "waitingForRetry"}.getInt() & " waiting for a retry")
+        if s{"tenants"}.getInt() == 0:
+          note("warn", "no tenant yet: 'pixerver2 tenant add NAME' onboards one")
+      elif status.code == 401:
+        note("FAIL", "the running service has another PIXERVER_ADMIN_TOKEN than this terminal")
+      else:
+        note("warn", "/admin/v1/status answers " & $status.code)
+    except ControlError, JsonParsingError, ValueError:
+      note("warn", "the status could not be read: " & getCurrentExceptionMsg())
+  if o.get("--url").len > 0:
+    publicChecks(o.get("--url"), note)
+  echo (if failures == 0: "\nNothing is wrong that doctor can see." else: "\n" & $failures & " to fix.")
+  if failures == 0: 0 else: 1
 
 proc runControl*(command: string; args: seq[string]): int =
   if "--help" in args or "-h" in args:

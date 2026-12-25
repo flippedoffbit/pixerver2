@@ -271,6 +271,53 @@ proc prepareDev*(): string =
   "Another token: cd " & quoteShell(dir) & " && pixerver2 token request.json\n"
 
 # ---------------------------------------------------------------------------
+# backup
+
+const BackupUsage* = """
+usage: pixerver2 backup FILE
+
+Writes a copy of the state database to FILE while the service runs: tenants,
+their tokens, signing secrets and storage keys, job reports and the queue. The
+copy is one consistent moment. Uploads that wait for their job are not in it.
+
+To restore, stop the service and put the file in place of the state database
+(pixerver.db in the data folder, or PIXERVER_STATE_DB).
+"""
+
+proc runBackup*(args: seq[string]): int =
+  if args.len != 1 or args[0].startsWith("-"):
+    stdout.write BackupUsage
+    return if args == @["--help"] or args == @["-h"]: 0 else: 2
+  let target = absolutePath(args[0])
+  let setting = getEnv("PIXERVER_STATE_DB").strip()
+  if setting.toLowerAscii() in ["off", "none", "memory"]:
+    stderr.writeLine "pixerver2 backup: PIXERVER_STATE_DB is off, so there is no database to copy"
+    return 2
+  let source = if setting.len > 0: setting
+               else: absolutePath(getEnv("PIXERVER_DATA_DIR", "data")) / "pixerver.db"
+  if not fileExists(source):
+    stderr.writeLine "pixerver2 backup: there is no state database at " & source &
+      "; set PIXERVER_DATA_DIR or PIXERVER_STATE_DB as the service has them, or use --config"
+    return 2
+  if fileExists(target) or dirExists(target):
+    stderr.writeLine "pixerver2 backup: " & target & " is there already; name a new file"
+    return 2
+  try:
+    let db = openStateDb(source)
+    try:
+      db.exec("VACUUM INTO '" & target.replace("'", "''") & "'")
+    finally:
+      db.close()
+    setFilePermissions(target, {fpUserRead, fpUserWrite})
+    echo "Copied ", source, " to ", target, " (", formatSize(getFileSize(target)),
+      ", readable by you only: it holds signing secrets and storage credentials)."
+    0
+  except StateDbError, IOError, OSError:
+    discard tryRemoveFile(target)
+    stderr.writeLine "pixerver2 backup: " & getCurrentExceptionMsg()
+    1
+
+# ---------------------------------------------------------------------------
 # systemd
 
 const SystemdUsage* = """

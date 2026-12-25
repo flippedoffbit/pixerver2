@@ -226,6 +226,12 @@ proc findTrustStore(): tuple[done: bool, file, dir: string] =
   if dirExists("/etc/ssl/certs"):
     result.dir = "/etc/ssl/certs"
 
+proc trustStoreLocation*(): tuple[file, dir: string] =
+  ## Where the certificate authorities for outbound TLS come from; both empty
+  ## when none were found.
+  let found = findTrustStore()
+  (found.file, found.dir)
+
 proc useTrustStore*(e: var Easy) =
   if not trustStore.done:
     trustStore = findTrustStore()

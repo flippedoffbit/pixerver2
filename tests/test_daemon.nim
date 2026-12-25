@@ -777,6 +777,25 @@ suite "plug and play":
     checkpoint(written.output)
     check written.code == 0 and "every write worked" in written.output
     check fileExists(plug / "data" / "tenants" / "main" / "images" / "stored-check" / "webp" / "large.webp")
+    # Looking at it, and copying its state, while it runs.
+    let doctor = run(plug, "doctor")
+    checkpoint(doctor.output)
+    check doctor.code == 0
+    for line in ["the service answers on 127.0.0.1:" & $PlugPort, "version e2e-test, 1 tenants",
+                 "can be written to", "readable by its owner only", "Nothing is wrong"]:
+      check line in doctor.output
+    let outside = run(plug, "doctor", "--url", "http://127.0.0.1:" & $PlugPort & "/")
+    checkpoint(outside.output)
+    check "/health answers" in outside.output
+    check "a header of 12 KB gets through" in outside.output
+    let copy = run(plug, "backup", work / "copy.db")
+    checkpoint(copy.output)
+    check copy.code == 0
+    check getFilePermissions(work / "copy.db") == {fpUserRead, fpUserWrite}
+    let restored = openStateDb(work / "copy.db")
+    check restored.loadTenantDocument()["tenants"].hasKey("main")
+    restored.close()
+    check run(plug, "backup", work / "copy.db").code == 2 # never over a file that is there
     check run(plug, "secret", "set", "second").code == 0
     check run(plug, "jobs", "forget", "first-upload").code == 0
 
@@ -785,6 +804,9 @@ suite "plug and play":
     service.close()
 
   test "commands say what they need":
+    let sick = run(plug, "doctor")
+    check sick.code == 1
+    check "no service answers" in sick.output and "1 to fix" in sick.output
     let down = run(plug, "status")
     check down.code == 2
     check "no service answers on 127.0.0.1:" & $PlugPort in down.output
@@ -797,6 +819,32 @@ suite "plug and play":
     let missing = run(work / "bare", "--config", "nothing.env", "status")
     check missing.code == 2 and "nothing.env" in missing.output
     check run(work / "bare", "serve", "now").code == 2
+
+  test "logs as JSON lines when asked":
+    var env = cleanEnv()
+    env["PIXERVER_LOG_FORMAT"] = "json"
+    let p = startProcess(binary, workingDir = plug, env = env, options = {poStdErrToStdOut})
+    for _ in 0 ..< 200:
+      if run(plug, "healthcheck").code == 0: break
+      waitFor sleepAsync(50)
+    p.terminate()
+    let lines = p.outputStream.readAll().strip().splitLines()
+    check p.waitForExit(5000) == 0
+    p.close()
+    check lines.len >= 3
+    var listening = false
+    for line in lines:
+      checkpoint(line)
+      let entry = parseJson(line)
+      check entry["level"].getStr() in ["info", "warning", "error"]
+      check entry["time"].getStr().endsWith("Z")
+      if entry["message"].getStr().startsWith("listening on http://127.0.0.1:"): listening = true
+    check listening
+    env["PIXERVER_LOG_FORMAT"] = "xml"
+    let wrong = startProcess(binary, workingDir = plug, env = env, options = {poStdErrToStdOut})
+    check "PIXERVER_LOG_FORMAT must be text or json" in wrong.outputStream.readAll()
+    check wrong.waitForExit(5000) == 2
+    wrong.close()
 
   test "the environment wins over the settings file":
     let p = startProcess(binary, workingDir = plug, args = @["status"],
