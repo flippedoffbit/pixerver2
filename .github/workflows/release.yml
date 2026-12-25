@@ -41,9 +41,6 @@ jobs:
           - { arch: arm64, deb: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,15 +64,16 @@ jobs:
           version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
           scripts/deb.sh "$RUNNER_TEMP/pixerver2" "$version" ${{ matrix.deb }}
           dpkg-deb -c build/dist/*.deb
-      - name: Push the image for this processor
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          image=ghcr.io/$GITHUB_REPOSITORY:${GITHUB_REF_NAME#v}-${{ matrix.arch }}
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag pixerver2:latest "$image"
-          docker push "$image"
+      # Pushed by the publish job, so that no image is out for a version whose
+      # release did not happen.
+      - name: Keep the image for the publish job
+        run: docker save pixerver2:latest | gzip > "$RUNNER_TEMP/image-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pixerver2-linux-${{ matrix.arch }}
@@ -133,8 +131,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: pixerver2-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+      # The images first and the release last: the release is what the installer
+      # and "pixerver2 update" read, so it appears when everything else is out.
+      # Pushing again is harmless, so this job can be run again after a failure.
+      - name: Push the images, under one name for both processors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/$GITHUB_REPOSITORY
+          version=${GITHUB_REF_NAME#v}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in x64 arm64; do
+            docker load -i "images/image-$arch.tar.gz"
+            docker tag pixerver2:latest "$image:$version-$arch"
+            docker push "$image:$version-$arch"
+            docker rmi pixerver2:latest >/dev/null
+          done
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
+            "$image:$version-x64" "$image:$version-arm64"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -157,12 +179,3 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "pixerver2 ${GITHUB_REF_NAME#v}" --notes-file ../notes.md --generate-notes \
             *.tar.gz *.deb SHA256SUMS
-      - name: One image name for both processors
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          image=ghcr.io/$GITHUB_REPOSITORY
-          version=${GITHUB_REF_NAME#v}
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
-            "$image:$version-x64" "$image:$version-arm64"

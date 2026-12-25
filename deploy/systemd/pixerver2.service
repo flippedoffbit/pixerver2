@@ -3,7 +3,10 @@
 #
 #   install -m 755 pixerver2 /usr/local/bin/pixerver2
 #   useradd --system --user-group --shell /usr/sbin/nologin pixerver
-#   install -m 600 /dev/null /etc/pixerver2.env     # then: PIXERVER_ADMIN_TOKEN=...
+#   install -m 600 /dev/null /etc/pixerver2.env     # and put into it:
+#     PIXERVER_ADMIN_TOKEN=...     24 characters or more: openssl rand -hex 24
+#     PIXERVER_DATA_DIR=/var/lib/pixerver2
+#     PIXERVER_HOST=127.0.0.1
 #   /usr/local/bin/pixerver2 systemd > /etc/systemd/system/pixerver2.service
 #   systemctl daemon-reload && systemctl enable --now pixerver2
 #

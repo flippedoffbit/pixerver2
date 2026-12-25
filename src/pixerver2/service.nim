@@ -39,7 +39,7 @@
 ## Subcommands:
 ##
 ##   pixerver2 [serve]       run the service
-##   pixerver2 init|dev|systemd|backup   set it up (setup.nim)
+##   pixerver2 init|dev|systemd|backup|update   set it up (setup.nim)
 ##   pixerver2 status|tenant|key|secret|jobs|check|doctor
 ##                           manage the running service (control.nim)
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
@@ -192,6 +192,10 @@ proc runService*() =
       if rest.len > 0: quit("usage: pixerver2 dev", 2)
       afterStart = prepareDev()
       settings = getEnv("PIXERVER_CONFIG")
+    of "convert", "formats", "hardware", "update":
+      # They neither run nor talk to a service. A settings file that happens to
+      # lie in the folder where someone converts a picture has no say in them.
+      settings = ""
     else:
       if settings.len > 0:
         discard loadSettings(settings)
@@ -319,6 +323,9 @@ proc runService*() =
   let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024,
                     unixPath = getEnv("PIXERVER_SOCKET").strip())
   s.bodyLimitNote = " (PIXERVER_MAX_UPLOAD_MB)"
+  # Only an upload is large, and its route sets its own limit once the token is
+  # checked. Every other request, with or without a credential, is small.
+  s.defaultBodyLimit = 1024 * 1024
   let protocol = protocolSetting()
   s.fastcgi = protocol == "fastcgi"
   if listeningSocket(0):

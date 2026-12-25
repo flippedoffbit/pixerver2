@@ -44,6 +44,7 @@ if [ "$1" = configure ]; then
   id pixerver >/dev/null 2>&1 || useradd --system --user-group --shell /usr/sbin/nologin pixerver
   if [ ! -e /etc/pixerver2.env ]; then
     token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#token}" -eq 48 ] || { echo "could not make a token from /dev/urandom" >&2; exit 1; }
     ( umask 077
       cat > /etc/pixerver2.env <<ENV
 # Settings of pixerver2; each is explained in
@@ -58,9 +59,14 @@ ENV
   fi
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
-    systemctl enable pixerver2 >/dev/null 2>&1 || true
-    systemctl restart pixerver2 || echo "pixerver2 did not start: journalctl -u pixerver2 says why"
-    echo "pixerver2 listens on 127.0.0.1:8080. Next, as root: pixerver2 tenant add NAME"
+    if [ -n "$2" ]; then
+      # An upgrade: whether it is enabled and whether it runs stay as they are.
+      systemctl try-restart pixerver2 || echo "pixerver2 did not start again: journalctl -u pixerver2 says why"
+    else
+      systemctl enable pixerver2 >/dev/null 2>&1 || true
+      systemctl restart pixerver2 || echo "pixerver2 did not start: journalctl -u pixerver2 says why"
+      echo "pixerver2 listens on 127.0.0.1:8080. Next, as root: pixerver2 tenant add NAME"
+    fi
   else
     echo "pixerver2 is installed. Without systemd, start it yourself: pixerver2 --config /etc/pixerver2.env"
   fi

@@ -25,6 +25,9 @@ set -eu
 
 repo=https://github.com/flippedoffbit/pixerver2
 mark='# added by the pixerver2 installer'
+unit_mark='# Installed by the pixerver2 installer'
+newline='
+'
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
@@ -48,16 +51,20 @@ add_to_path() {
   fi
   changed=
   there=
+  IFS=$newline; set -f # one profile per line, also with a space in its name
   for profile in $(profiles); do
     if grep -qF "$mark" "$profile" 2>/dev/null; then
       there=yes
       continue
     fi
     # On a line of its own, also after a file that does not end with one.
-    [ ! -s "$profile" ] || [ -z "$(tail -c 1 "$profile")" ] || echo >> "$profile"
-    printf 'export PATH="%s:$PATH" %s\n' "$dir" "$mark" >> "$profile" 2>/dev/null || continue
+    if [ -s "$profile" ] && [ -n "$(tail -c 1 "$profile")" ]; then
+      echo >> "$profile" 2>/dev/null || continue
+    fi
+    printf 'export PATH="%s:$PATH" %s\n' "$dir" "$mark" 2>/dev/null >> "$profile" || continue
     changed="$changed $profile"
   done
+  set +f; unset IFS
   if [ -d "$HOME/.config/fish" ] && [ ! -e "$HOME/.config/fish/conf.d/pixerver2.fish" ]; then
     mkdir -p "$HOME/.config/fish/conf.d"
     printf 'fish_add_path -g "%s" %s\n' "$dir" "$mark" > "$HOME/.config/fish/conf.d/pixerver2.fish"
@@ -74,19 +81,31 @@ add_to_path() {
 }
 
 uninstall() {
+  IFS=$newline; set -f
   for profile in $(profiles); do
     grep -qF "$mark" "$profile" 2>/dev/null || continue
-    grep -vF "$mark" "$profile" > "$profile.pixerver2" || true
-    cat "$profile.pixerver2" > "$profile"
-    rm -f "$profile.pixerver2"
+    # The rest of the file goes to a private copy first. Only a copy that was
+    # written whole replaces the profile; grep says 1 when nothing else is left.
+    status=0
+    grep -vF "$mark" "$profile" > "$work/profile" || status=$?
+    if [ "$status" -gt 1 ] || ! cat "$work/profile" > "$profile"; then
+      say "Could not rewrite $profile: remove the line that ends in '$mark' yourself."
+      continue
+    fi
     say "Removed the PATH line from $profile"
   done
+  set +f; unset IFS
   rm -f "$HOME/.config/fish/conf.d/pixerver2.fish"
-  if [ "$root" = yes ] && [ -e /etc/systemd/system/pixerver2.service ]; then
-    systemctl disable --now pixerver2 >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/pixerver2.service
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    say "Stopped the service and removed its unit."
+  unit=/etc/systemd/system/pixerver2.service
+  if [ "$root" = yes ] && [ -e "$unit" ]; then
+    if grep -qF "$unit_mark" "$unit"; then
+      systemctl disable --now pixerver2 >/dev/null 2>&1 || true
+      rm -f "$unit"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      say "Stopped the service and removed its unit."
+    else
+      say "$unit was not written by this installer and was left, with its service."
+    fi
   fi
   if [ -e "$prefix/bin/pixerver2" ]; then
     rm -f "$prefix/bin/pixerver2"
@@ -118,14 +137,19 @@ main() {
   else prefix=$HOME/.local
   fi
 
+  # It is written into shell profiles between double quotes.
+  case $prefix in
+    *[\"\$\`\\]* | *"$newline"*) die "the folder $prefix has a quote, a dollar sign, a backtick or a backslash in its name; set PIXERVER_PREFIX to another" ;;
+  esac
+
+  work=$(umask 077 && mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+
   case ${1:-} in
     "") ;;
     --uninstall) uninstall; exit 0 ;;
     *) die "unknown option $1; the only one is --uninstall" ;;
   esac
-
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
 
   if [ -n "${PIXERVER_INSTALL_FROM:-}" ]; then
     [ -f "$PIXERVER_INSTALL_FROM" ] || die "PIXERVER_INSTALL_FROM names no file: $PIXERVER_INSTALL_FROM"
@@ -210,14 +234,21 @@ EOF
   unit=/etc/systemd/system/pixerver2.service
   if [ -e "$unit" ]; then
     say "$unit is there already and was left as it is."
+    # Whether it starts with the machine, and whether it runs now, stays as
+    # its administrator left it: only a running service gets the new program.
+    systemctl try-restart pixerver2 || die "the service did not start again: journalctl -u pixerver2 says why"
+    systemctl is-active --quiet pixerver2 || {
+      say "The service is not running and was left so: systemctl start pixerver2"
+      exit 0; }
   else
-    "$bin" systemd --bin "$bin" > "$unit.new"
+    { say "$unit_mark; its --uninstall removes this file."
+      "$bin" systemd --bin "$bin"; } > "$unit.new"
     mv "$unit.new" "$unit"
     say "Wrote $unit."
+    systemctl daemon-reload
+    systemctl enable pixerver2 >/dev/null 2>&1 || true
+    systemctl restart pixerver2 || die "the service did not start: journalctl -u pixerver2 says why"
   fi
-  systemctl daemon-reload
-  systemctl enable pixerver2 >/dev/null 2>&1 || true
-  systemctl restart pixerver2 || die "the service did not start: journalctl -u pixerver2 says why"
   sleep 1
   say ""
   "$bin" doctor || true

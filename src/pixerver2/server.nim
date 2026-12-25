@@ -53,6 +53,10 @@ type
     ## Largest request body, declared or chunked (0 = unlimited). Larger
     ## ones get 413. Use parseMultipartForm(maxMemory) for per-route limits.
     maxBodySize*: int
+    ## The limit for a request whose route set none of its own (`ctx.bodyLimit`);
+    ## 0: maxBodySize. A service whose few upload routes set theirs keeps every
+    ## other route, also those without a credential, to this.
+    defaultBodyLimit*: int
     bodyLimitNote*: string ## added to "too large" answers for that limit: where it is set
     maxConnections*: int
     headerTimeoutMs*: int ## time to receive a complete request head
@@ -124,13 +128,25 @@ proc checkTarget(target: string) =
     bad("malformed request target")
 
 proc readLine(c: Connection): Future[string] {.async.} =
-  ## One line without its terminator.
-  let line = await c.sock.recvLine(maxLength = MaxLine)
-  if line.len == 0:
-    raise newException(DisconnectedError, "disconnected")
-  if line.len > MaxLine:
-    bad("header line is too long")
-  return if line == "\r\n": "" else: line
+  ## One line without its terminator, which is CRLF or a lone LF. A carriage
+  ## return anywhere else is refused: the standard library's recvLine ends the
+  ## line there and drops the byte after it, so a web server in front that
+  ## passes one on would see other headers than this server.
+  var line = ""
+  while true:
+    let ch = await c.sock.recv(1) # from the socket's buffer
+    if ch.len == 0:
+      raise newException(DisconnectedError, "disconnected")
+    if ch[0] == '\n':
+      break
+    if line.len > MaxLine:
+      bad("header line is too long")
+    line.add ch[0]
+  if line.len > 0 and line[^1] == '\r':
+    line.setLen(line.len - 1)
+  if '\r' in line:
+    bad("a carriage return inside a line")
+  return line
 
 proc parseMethod(name: string): HttpMethod =
   case name
@@ -175,7 +191,9 @@ proc readHead(c: Connection; headMs: int): Future[Request] {.async.} =
     if colon <= 0 or line[0] in {' ', '\t'} or line[colon - 1] in {' ', '\t'}:
       bad("malformed header")
     let key = line[0 ..< colon]
-    let value = line[colon + 1 .. ^1].strip()
+    # Only spaces and tabs surround a value. Other blanks stay, so that a framing
+    # header a web server in front did not recognise is not recognised here either.
+    let value = line[colon + 1 .. ^1].strip(chars = {' ', '\t'})
     # Two answers to "how long is the body" is a request smuggling vector.
     if key.toLowerAscii() in ["content-length", "transfer-encoding"] and
         req.headers.hasKey(key):
@@ -193,13 +211,13 @@ proc bodyFraming(req: Request): BodyFraming =
     let coding = seq[string](req.headers["Transfer-Encoding"])
     if length.len > 0 and req.headers.hasKey("Content-Length"):
       bad("both Content-Length and Transfer-Encoding")
-    if coding.len != 1 or coding[0].strip().toLowerAscii() != "chunked":
+    if coding.len != 1 or coding[0].toLowerAscii() != "chunked":
       bad("unsupported Transfer-Encoding")
     result.chunked = true
   elif req.headers.hasKey("Content-Length"):
     if length.len != 1:
       bad("invalid Content-Length")
-    let text = length[0].strip()
+    let text = length[0]
     if text.len notin 1 .. 18 or not text.allCharsInSet(Digits):
       bad("invalid Content-Length")
     result.length = parseInt(text)
@@ -215,14 +233,27 @@ proc framingOf(req: Request; framing: var BodyFraming): string =
 # expected, and catch only in code that does not wait.
 # tests/test_asyncleak.nim checks both.
 
-proc fill(s: Server; c: Connection; body: ref string; count: int) {.async.} =
+const
+  MinBodyBytesPerMs = 8 ## a body slower than 8 KB a second overall is given up
+  ReserveBytes = 4 * 1024 * 1024 ## most that is set aside before the bytes are there
+
+proc bodyDeadline(s: Server; bytes: int): MonoTime =
+  ## When a body of up to `bytes` has to be complete. The pause between two
+  ## reads has its own limit; this one stops a body that arrives a byte at a time.
+  getMonoTime() + initDuration(milliseconds = s.bodyTimeoutMs + min(bytes, high(int32).int) div MinBodyBytesPerMs)
+
+proc expectBody(s: Server; c: Connection; deadline: MonoTime) =
+  let left = (deadline - getMonoTime()).inMilliseconds.int
+  c.expect(max(1, min(s.bodyTimeoutMs, left)))
+
+proc fill(s: Server; c: Connection; body: ref string; count: int; deadline: MonoTime) {.async.} =
   ## Appends exactly `count` bytes, growing only as data arrives.
   var left = count
   while left > 0:
     let want = min(left, SliceBytes)
     let at = body[].len
     body[].setLen(at + want)
-    c.expect(s.bodyTimeoutMs)
+    s.expectBody(c, deadline)
     let got = await c.sock.recvInto(addr body[][at], want)
     if got <= 0:
       raise newException(DisconnectedError, "disconnected")
@@ -234,6 +265,8 @@ proc bodyLimit(s: Server; ctx: Context): int =
   result = if s.maxBodySize > 0: s.maxBodySize else: high(int)
   if ctx.bodyLimit > 0:
     result = min(result, ctx.bodyLimit)
+  elif s.defaultBodyLimit > 0:
+    result = min(result, s.defaultBodyLimit)
 
 proc readBody(s: Server; c: Connection; framing: BodyFraming;
               limit: int): Future[ref string] {.async.} =
@@ -244,13 +277,14 @@ proc readBody(s: Server; c: Connection; framing: BodyFraming;
   if not framing.chunked:
     if framing.length > limit:
       tooLarge()
-    body[] = newStringOfCap(framing.length)
-    await s.fill(c, body, framing.length)
+    body[] = newStringOfCap(min(framing.length, ReserveBytes))
+    await s.fill(c, body, framing.length, s.bodyDeadline(framing.length))
     return body
+  let deadline = s.bodyDeadline(limit)
   while true:
-    c.expect(s.bodyTimeoutMs)
+    s.expectBody(c, deadline)
     let line = await c.readLine()
-    let digits = line.split(';', maxsplit = 1)[0].strip()
+    let digits = line.split(';', maxsplit = 1)[0].strip(chars = {' ', '\t'})
     var size = 0
     if digits.len notin 1 .. 15 or not digits.allCharsInSet(HexDigits) or
         parseHex(digits, size) != digits.len:
@@ -259,7 +293,7 @@ proc readBody(s: Server; c: Connection; framing: BodyFraming;
       break
     if size > limit - body[].len:
       tooLarge()
-    await s.fill(c, body, size)
+    await s.fill(c, body, size, deadline)
     if (await c.readLine()).len != 0:
       bad("malformed chunk")
   for _ in 0 .. MaxHeaders: # trailers are ignored
@@ -476,9 +510,10 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
     var tooLarge = framing.length > limit
     if not tooLarge:
       let body = new(string)
-      body[] = newStringOfCap(framing.length)
+      body[] = newStringOfCap(min(framing.length, ReserveBytes))
+      let deadline = s.bodyDeadline(if framing.length > 0: framing.length else: limit)
       while true:
-        c.expect(s.bodyTimeoutMs)
+        s.expectBody(c, deadline)
         let next = c.readRecord()
         yield next
         if next.failed: # gone, timed out or not FastCGI any more
