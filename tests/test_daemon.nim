@@ -840,6 +840,23 @@ suite "plug and play":
       check entry["time"].getStr().endsWith("Z")
       if entry["message"].getStr().startsWith("listening on http://127.0.0.1:"): listening = true
     check listening
+    # A port that is taken is said in one line that names the setting.
+    let holder = startProcess(binary, workingDir = plug, env = cleanEnv(), options = {poStdErrToStdOut})
+    for _ in 0 ..< 200:
+      if run(plug, "healthcheck").code == 0: break
+      waitFor sleepAsync(50)
+    var other = cleanEnv()
+    other["PIXERVER_DATA_DIR"] = work / "other-data" # its own database, the same port
+    let second = startProcess(binary, workingDir = plug, env = other, options = {poStdErrToStdOut})
+    let said = second.outputStream.readAll()
+    check second.waitForExit(5000) == 1
+    second.close()
+    holder.terminate()
+    discard holder.waitForExit(5000)
+    holder.close()
+    checkpoint(said)
+    check "could not listen on 127.0.0.1:" & $PlugPort in said and "PIXERVER_PORT" in said
+    check "Traceback" notin said and "unhandled" notin said
     env["PIXERVER_LOG_FORMAT"] = "xml"
     let wrong = startProcess(binary, workingDir = plug, env = env, options = {poStdErrToStdOut})
     check "PIXERVER_LOG_FORMAT must be text or json" in wrong.outputStream.readAll()

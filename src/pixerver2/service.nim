@@ -31,10 +31,17 @@
 ##                                 tenants file only seeds an empty database.
 ##   PIXERVER_ALLOW_PRIVATE_NETWORKS  "true" lets callbacks and network backends
 ##                                 reach loopback/private addresses (default false)
+##   PIXERVER_LOG_FORMAT           "json": one JSON object per log line
+##
+## All of them can stand in a settings file (see setup.findSettings); the
+## environment wins.
 ##
 ## Subcommands:
 ##
 ##   pixerver2 [serve]       run the service
+##   pixerver2 init|dev|systemd|backup   set it up (setup.nim)
+##   pixerver2 status|tenant|key|secret|jobs|check|doctor
+##                           manage the running service (control.nim)
 ##   pixerver2 convert ...   convert files without a server (see cli.nim)
 ##   pixerver2 token ...     sign an upload token, as a tenant's backend does
 ##   pixerver2 formats       list the image formats of this build
@@ -333,4 +340,7 @@ proc runService*() =
     echo afterStart
   when defined(posix):
     asyncCheck stopOnRequest(manager)
-  waitFor s.start()
+  try:
+    waitFor s.start()
+  except OSError as e:
+    quit("pixerver2: " & e.msg, 1)

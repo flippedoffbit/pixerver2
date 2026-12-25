@@ -30,6 +30,8 @@
 |---|---|
 | `src/pixerver2/server`, `router`, `context`, `multipart` | HTTP layer |
 | `src/pixerver2/service`, `api`, `tenants`, `uploadtoken`, `spec`, `jobs`, `statedb` | the service |
+| `src/pixerver2/setup`, `control`, `logging` | the settings file, `init`, `dev`, `systemd` and `backup`; the commands that talk to a running service, and `doctor`; log lines as text or JSON |
+| `scripts/install.sh`, `scripts/deb.sh` | the installer, and the Debian package of a release |
 | `src/pixerver2/fastcgi` | the FastCGI records that `server` speaks instead of HTTP when asked to |
 | `deploy/` | files for nginx, Caddy, Docker Compose and systemd, run by `scripts/deploy-test.sh` |
 | `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |

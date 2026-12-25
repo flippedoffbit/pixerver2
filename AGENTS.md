@@ -129,6 +129,13 @@ the tenant's backend.
 - The files in `deploy/` are what people copy. After changing one, or how the
   service listens, run `scripts/deploy-test.sh IMAGE` on a Linux machine with Docker.
   Don't describe a web server setup in the docs that was not run.
+- The commands of the program (`setup.nim`, `control.nim`) are a second way to the
+  same API, not another one: a command calls a route with one of the three
+  credentials. A new command goes into `Usage` in `service.nim`, the table in
+  `docs/configuration.md` and `docs/llms.txt`. `deploy/systemd/pixerver2.service` is
+  the output of `pixerver2 systemd`; change the generator, and a test compares them.
+- Log with `logInfo`, `logWarning` and `logError` of `logging.nim`, not `echo`, so
+  that `PIXERVER_LOG_FORMAT=json` holds for every line.
 - HTTP and FastCGI end in the same router (`server.nim`). A route or check must
   not depend on which one a request came by.
 - Hardware encoding (`imagecodecs/hardware.nim`) is experimental. Do not describe

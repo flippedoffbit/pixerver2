@@ -58,10 +58,22 @@ curl -X PUT http://127.0.0.1:8080/admin/v1/tenants/acme -H "Authorization: Beare
 
 ## nginx
 
-1. Install the service. [`pixerver2.service`](https://github.com/flippedoffbit/pixerver2/blob/main/deploy/systemd/pixerver2.service)
-   has the commands in its first lines: a user of its own, the admin token in
+1. Install the service: a user of its own, the admin token in
    `/etc/pixerver2.env`, data in `/var/lib/pixerver2`, listening on
-   `127.0.0.1:8080`.
+   `127.0.0.1:8080`. Three ways lead there:
+   - [`scripts/install.sh`](https://github.com/flippedoffbit/pixerver2/blob/main/scripts/install.sh),
+     run as root, downloads the release, checks it and does all of it;
+   - the Debian package of a release, `dpkg -i pixerver2_*.deb`, does the same;
+   - by hand: `pixerver2 systemd > /etc/systemd/system/pixerver2.service` prints
+     the unit, with the remaining commands in its first lines. `--socket` and
+     `--fastcgi` print it for a Unix socket or FastCGI, `--user` and `--env` change
+     the user and the settings file.
+     [`pixerver2.service`](https://github.com/flippedoffbit/pixerver2/blob/main/deploy/systemd/pixerver2.service)
+     is that output.
+
+   Then `pixerver2 tenant add NAME` as root onboards a tenant, and
+   `pixerver2 doctor --url https://uploads.example.com` checks the whole path once
+   the web server is up.
 2. Copy [`nginx/pixerver2.conf`](https://github.com/flippedoffbit/pixerver2/blob/main/deploy/nginx/pixerver2.conf) to
    `/etc/nginx/conf.d/` and change the two names, the certificates and the
    tenant's folder.

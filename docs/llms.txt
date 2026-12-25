@@ -10,7 +10,7 @@
 - Changes images by: resize (inside, cover, fill), crop, rotate, flip, watermark. EXIF orientation is applied and ICC color profiles are kept (except in QOI).
 - Needs nothing else at run time: no database server, queue, ImageMagick or system libraries. State is one SQLite file, plus waiting uploads beside it.
 - Survives restarts: a 202 means that the upload and the request are on the disk (503 if that fails). After a crash, queued and running jobs run again under the same id and undelivered callbacks are sent again, so callbacks can arrive twice.
-- Retries: writes that failed are tried again up to 3 times, after 1, 5 and 30 minutes (`PIXERVER_JOB_RETRY_MIN`); the callback waits for the final result, and an undelivered one is tried again with the same delays. Reports list every write in `passed` or `failed`, and `retry` has the count and the last and next time. Reports are kept for `PIXERVER_JOB_RETENTION_DAYS` (1).
+- Retries: writes that failed are tried again up to 3 times, after 1, 5 and 30 minutes (`PIXERVER_JOB_RETRY_MIN`), also writes that the storage refused (403, 404), because each attempt uses the tenant's current keys, so a corrected key completes the job; the callback waits for the final result, and an undelivered one is tried again with the same delays. Reports list every write in `passed` or `failed`, and `retry` has the count and the last and next time. Reports are kept for `PIXERVER_JOB_RETENTION_DAYS` (1).
 - Limits: images up to 128 megapixels (`PIXERVER_MAX_IMAGE_MEGAPIXELS`); 1000 waiting jobs, half of them for one tenant (`PIXERVER_MAX_PENDING_JOBS`, `PIXERVER_MAX_PENDING_PER_TENANT`), then 503. Tenants take turns. Enlarging with only a width or only a height stops when either side reaches 16384 pixels. A JPEG that is cut off fails; it is not stored half gray. Removing a tenant removes its job reports and upload ids too, so a later tenant of the same name starts empty. A progressive JPEG with more than 500 scans is refused (`PIXERVER_MAX_JPEG_SCANS`, 0 for any number). WebP output holds at most 16383 pixels a side, and animated WebP input is refused. `cover` never enlarges unless `enlarge` is set: a picture too small for the box keeps the box's shape (100x50 for 200x200 becomes 50x50). Upload ids that differ only in case count as the same.
 - Originals: every readable upload is kept: in the backend named in `keepOriginal`, or else in a private folder on the server. `"keepOriginal": false` turns it off for a request, `PIXERVER_KEEP_ORIGINALS=false` for the service.
 - Write-only: it receives, processes, delivers and reports. It never serves or reads back stored files; the storage, a CDN or the web server in front does that.
@@ -18,6 +18,9 @@
 - Upload tokens: the claims are `jti` (the tenant's own unique name for the upload: usable once, the start of every stored file's name, and what it polls by), `exp`, optionally `reference`, `maxBytes`, `nbf`, and the request itself. Requests with one need the header `X-Pixerver-Tenant`. There is no other way to upload.
 - Deployment: it speaks plain HTTP, or FastCGI with `PIXERVER_PROTOCOL=fastcgi`, on a port or a Unix socket (`PIXERVER_SOCKET`), and has to run behind a web server with HTTPS. The repository has tested files for nginx, Caddy, Docker Compose and systemd in `deploy/`. One process per state database: no per-request CGI and no process managers that start several copies.
 - Security: tokens are checked before an upload is read, credentials are never part of a request, tenant tokens are stored as SHA-256 only, and outbound requests to private networks are refused by default. Run it behind HTTPS.
+- Settings: environment variables, or `NAME=value` lines in a settings file: `--config FILE`, `PIXERVER_CONFIG`, `./pixerver2.env`, then `/etc/pixerver2.env`. The environment wins over the file.
+- Setup without the API: `pixerver2 init` writes `pixerver2.env` (new admin token), a first tenant with token, signing secret and a `files` key, and `request.json`; `pixerver2 dev` does that in `./pixerver2-dev`, starts and prints a working upload command; `pixerver2 systemd` prints the systemd unit; `scripts/install.sh` downloads, verifies and, as root on Linux with systemd, installs the service.
+- Operating: `GET /admin/v1/metrics` (Prometheus text, admin token), `PIXERVER_LOG_FORMAT=json` (one JSON object per log line: `time`, `level`, `message`), `pixerver2 doctor [--url https://public.address]` (says what is wrong; exit 1 if anything is), `pixerver2 backup FILE` (consistent copy of the state database while running; not the waiting uploads or stored files).
 - Experimental and untested: AV1 encoding on NVIDIA, Intel and AMD graphics cards.
 
 ## When to use it
@@ -42,6 +45,18 @@ pixerver2/pixerver2 convert --help   # every option
 
 Exit codes: 0 all outputs written, 1 a conversion failed, 2 wrong usage.
 
+Managing a running service of the same machine (credentials from the settings file or the environment; output is the API's JSON; exit 0 worked, 1 refused, 2 wrong usage):
+
+```sh
+pixerver2 status                                  # admin token
+pixerver2 tenant add NAME [--host H]              # prints the tenant token once; also list, show, suspend, resume, remove, token, revoke
+pixerver2 key set NAME '{"bucket": "..."}' --tenant NAME    # also list, remove; --tenant defaults to PIXERVER_TENANT
+pixerver2 secret set ID                           # tenant token (PIXERVER_TENANT_TOKEN); prints the signing secret once
+pixerver2 token --id UPLOAD_ID request.json       # signs an upload token with PIXERVER_SIGNING_SECRET
+pixerver2 jobs list --status failed               # also show ID --wait 30, retry, cancel, callback, forget
+pixerver2 check request.json [--write]            # --write stores a test picture through every backend and waits
+```
+
 ## HTTP API
 
 Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on port 8080.
@@ -63,8 +78,8 @@ Start with `PIXERVER_ADMIN_TOKEN` (24 characters or more) set; it listens on por
 All routes, by credential:
 
 - Upload token (with `X-Pixerver-Tenant`; callable from browsers): `GET /v1/upload-token` (what it allows: `maxBytes`, `expiresAt`, `used`; uses nothing up), `POST /v1/jobs`, `GET /v1/jobs/{id}` for its own job (a shorter report: failed writes only say "could not be stored", addresses lose their query, no callback error). It cannot change anything.
-- Tenant token: `POST /v1/requests/check[?uploadId=]` (body: a request; answers every file it would write, or 400 with what is wrong; unknown members are named in `ignored`; nothing is uploaded), `GET /v1/jobs` (`?status=&uploadIdPrefix=&limit=&before=`; `next` in the answer is the `before` of the next page), `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` (only a job that waits for a worker or for a retry), `POST /v1/jobs/{id}/retry` (only a job that waits for a retry), `POST /v1/jobs/{id}/callback` (send it again), `DELETE /v1/jobs/{id}` (forget a finished job's report; stored files stay), and its settings: `GET /v1/tenant`, `PUT`/`DELETE /v1/secrets/{id}`, `PUT /v1/limits`, `GET /v1/keys`, `PUT`/`DELETE /v1/keys/{name}`.
-- Admin token: `GET /admin/v1/status`, `GET /admin/v1/tenants`, `PUT`/`GET`/`DELETE /admin/v1/tenants/{name}` (`{"allowedHosts", "suspended"}`; suspended means uploads get 403 and all else goes on), `POST /admin/v1/tenants/{name}/tokens`, `DELETE /admin/v1/tenants/{name}/tokens/{id}`, and the tenant's keys under `/admin/v1/tenants/{name}/keys`.
+- Tenant token: `POST /v1/requests/check[?uploadId=]` (body: a request; answers every file it would write, or 400 with what is wrong; unknown members are named in `ignored`; nothing is uploaded. With `?write=true` it runs the request as a real job on a generated test picture and answers 202 with a job to poll: proof that the storage accepts the files, which stay there under `pixerver-check-...`), `GET /v1/jobs` (`?status=&uploadIdPrefix=&limit=&before=`; `next` in the answer is the `before` of the next page), `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` (only a job that waits for a worker or for a retry), `POST /v1/jobs/{id}/retry` (only a job that waits for a retry), `POST /v1/jobs/{id}/callback` (send it again), `DELETE /v1/jobs/{id}` (forget a finished job's report; stored files stay), and its settings: `GET /v1/tenant`, `PUT`/`DELETE /v1/secrets/{id}`, `PUT /v1/limits`, `GET /v1/keys`, `PUT`/`DELETE /v1/keys/{name}`.
+- Admin token: `GET /admin/v1/status`, `GET /admin/v1/metrics`, `GET /admin/v1/tenants`, `PUT`/`GET`/`DELETE /admin/v1/tenants/{name}` (`{"allowedHosts", "suspended"}`; suspended means uploads get 403 and all else goes on), `POST /admin/v1/tenants/{name}/tokens`, `DELETE /admin/v1/tenants/{name}/tokens/{id}`, and the tenant's keys under `/admin/v1/tenants/{name}/keys`.
 
 A 409 on cancel, retry, callback or delete says in `error` why it does not apply. A finished job cannot be run again: its upload is deleted when it ends.
 

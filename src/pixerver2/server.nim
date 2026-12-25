@@ -611,8 +611,13 @@ proc start*(s: Server) {.async.} =
   else:
     s.listener = newAsyncSocket()
     s.listener.setSockOpt(OptReuseAddr, true)
-    s.listener.bindAddr(s.port, s.host)
-    s.listener.listen()
+    try:
+      s.listener.bindAddr(s.port, s.host)
+      s.listener.listen()
+    except OSError as e:
+      s.listener.close()
+      raise newException(OSError, "could not listen on " & s.host & ":" & $s.port.int & ": " &
+        e.msg.splitLines()[0] & ". Another program may have the port; stop it or set PIXERVER_PORT")
   let where =
     if s.inheritedFd >= 0: "the socket on descriptor " & $s.inheritedFd
     elif s.unixPath.len > 0: "unix:" & s.unixPath
