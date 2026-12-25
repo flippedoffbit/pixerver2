@@ -72,7 +72,7 @@ proc v(i: int64): Value = Value(isInt: true, i: i)
 proc fail(d: StateDb; what: string) {.noreturn.} =
   raise newException(StateDbError, what & ": " & $sqlite3_errmsg(d.db))
 
-proc exec(d: StateDb; sql: string) =
+proc exec*(d: StateDb; sql: string) =
   if sqlite3_exec(d.db, sql.cstring, nil, nil, nil) != SQLITE_OK:
     d.fail("sqlite")
 
@@ -330,11 +330,11 @@ proc loadTenantDocument*(d: StateDb): JsonNode =
 
 proc saveJob*(d: StateDb; id, tenantId: string; finishedAtMs: int64; record: string) =
   ## `finishedAtMs` 0 means still queued or running.
-  d.run("""INSERT INTO jobs(id, tenant_id, finished_at, record) VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(id) DO UPDATE SET finished_at = ?3, record = ?4""",
+  # In one statement: a stop between two would leave a waiting job that looks
+  # finished long ago, and the next start would delete it as old.
+  d.run("""INSERT INTO jobs(id, tenant_id, finished_at, record) VALUES (?1, ?2, NULLIF(?3, 0), ?4)
+           ON CONFLICT(id) DO UPDATE SET finished_at = NULLIF(?3, 0), record = ?4""",
         v(id), v(tenantId), v(finishedAtMs), v(record))
-  if finishedAtMs == 0:
-    d.run("UPDATE jobs SET finished_at = NULL WHERE id = ?1", v(id))
 
 proc deleteJob*(d: StateDb; id: string) =
   d.run("DELETE FROM jobs WHERE id = ?1", v(id))
