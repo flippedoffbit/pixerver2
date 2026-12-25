@@ -1,4 +1,4 @@
-import unittest, tables, strutils, json, base64
+import unittest, tables, strutils, json, base64, os
 import asyncdispatch, asynchttpserver, httpclient
 import ../src/pixerver2/types
 import ../src/pixerver2/multipart
@@ -462,6 +462,18 @@ suite "image codec raw round trips":
       checkpoint($keep & " of " & $whole.len)
       expect CodecError:
         discard decode(codecJpeg, whole[0 ..< keep])
+
+  test "a JPEG with more scans than allowed is refused, and the number can be set":
+    let progressive = encode(codecJpeg, makePhotoPaddedRgba8(), %*{"progressive": true})
+    discard decode(codecJpeg, progressive)
+    putEnv("PIXERVER_MAX_JPEG_SCANS", "2")
+    var message = ""
+    try: discard decode(codecJpeg, progressive)
+    except CodecError as e: message = e.msg
+    check "scans" in message
+    putEnv("PIXERVER_MAX_JPEG_SCANS", "0") # any number
+    discard decode(codecJpeg, progressive)
+    delEnv("PIXERVER_MAX_JPEG_SCANS")
 
   test "corrupt JPEG and PNG input raises CodecError":
     let junk = @[0xFF'u8, 0xD8, 0xFF, 0x00, 0x01, 0x02, 0x03]

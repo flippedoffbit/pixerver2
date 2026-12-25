@@ -364,7 +364,8 @@ suite "daemon end to end":
   test "settings out of range are refused at the start":
     for (name, value) in [("PIXERVER_PORT", "70000"), ("PIXERVER_PORT", "0"),
                           ("PIXERVER_MAX_UPLOAD_MB", "0"), ("PIXERVER_MAX_PENDING_JOBS", "-1"),
-                          ("PIXERVER_JOB_RETENTION_DAYS", "-1"), ("PIXERVER_WORKERS", "0")]:
+                          ("PIXERVER_JOB_RETENTION_DAYS", "-1"), ("PIXERVER_WORKERS", "0"),
+                          ("PIXERVER_MAX_JPEG_SCANS", "-1"), ("PIXERVER_MAX_JPEG_SCANS", "many")]:
       checkpoint(name & "=" & value)
       let env = daemonEnv(false)
       env["PIXERVER_PORT"] = $(StorePort + 50)

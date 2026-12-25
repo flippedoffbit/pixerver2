@@ -120,6 +120,11 @@ proc sniffCodec*(data: openArray[uint8]): Option[ImageCodec] =
       return some(codec)
   none(ImageCodec)
 
+proc checkCodecSettings*() =
+  ## Raises `ValueError` for a setting of a format that the environment has
+  ## wrong, so that a program can say so when it starts.
+  discard jpegScanLimit()
+
 proc toStraightAlpha*(image: var RawImage) =
   ## Colors that were stored multiplied by their transparency, as some formats
   ## allow, become plain colors. Most encoders only know those, and would

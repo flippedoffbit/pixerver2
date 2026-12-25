@@ -26,6 +26,7 @@ secrets and storage settings.
 | `PIXERVER_JOB_RETENTION_DAYS` | `1` | days until the report of a finished job is deleted |
 | `PIXERVER_KEEP_ORIGINALS` | `true` | keep every upload in a private folder; `false` keeps them only when a request asks for it |
 | `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored or a callback was not delivered; `off` for none |
+| `PIXERVER_MAX_JPEG_SCANS` | `500` | most scans a progressive JPEG may have, `0` for any number. A small file can make the decoder go over the whole picture once per scan; cameras and editors write about ten |
 | `PIXERVER_HARDWARE_ENCODER` | `off` | [experimental](#hardware-encoding-experimental): `nvenc`, `qsv`, `vaapi` or `amf` |
 | `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |

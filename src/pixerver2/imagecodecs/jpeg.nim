@@ -1,6 +1,6 @@
 ## High-level JPEG helpers for `RawImage`, backed by TurboJPEG.
 
-import std/[json, strutils]
+import std/[json, os, strutils]
 
 import pixerver2/rawimage
 import pixerver2/codecs/jpeg
@@ -191,6 +191,22 @@ proc encodeJpeg*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
 # ---------------------------------------------------------------------------
 # Decode
 
+const ScanLimitSetting* = "PIXERVER_MAX_JPEG_SCANS"
+
+proc jpegScanLimit*(): int =
+  ## Most scans a progressive JPEG may have; 0 means any number. A small file
+  ## can ask for the whole picture to be decoded again for each of thousands
+  ## of scans, while real ones have about ten.
+  let text = getEnv(ScanLimitSetting).strip()
+  if text.len == 0:
+    return 500
+  try:
+    result = parseInt(text)
+  except ValueError:
+    result = -1
+  if result notin 0 .. 65535:
+    raise newException(ValueError, ScanLimitSetting & " must be between 0 and 65535, not '" & text & "'")
+
 proc decodeJpeg*(data: openArray[uint8]): RawImage =
   ## Decodes an 8-bit JPEG to opaque RGBA8 `RawImage`, keeping the embedded
   ## ICC profile and EXIF orientation. CMYK/YCCK and 12/16-bit JPEGs are
@@ -203,9 +219,7 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
   try:
     # 4 = keep only ICC profile (APP2) markers.
     handle.tjCheck(tj3Set(handle, TJPARAM_SAVEMARKERS, 4), "JPEG marker setup")
-    # A small progressive file can ask for the whole picture to be decoded
-    # again for each of thousands of scans. Real ones have about ten.
-    handle.tjCheck(tj3Set(handle, TJPARAM_SCANLIMIT, 500), "JPEG scan limit setup")
+    handle.tjCheck(tj3Set(handle, TJPARAM_SCANLIMIT, jpegScanLimit().cint), "JPEG scan limit setup")
     handle.tjCheck(tj3DecompressHeader(handle, dataPtr(data), data.len.csize_t),
                    "JPEG header parse")
     let width = tj3Get(handle, TJPARAM_JPEGWIDTH).int

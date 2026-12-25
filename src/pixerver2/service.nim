@@ -57,6 +57,7 @@ import pixerver2/cli
 import pixerver2/fastcgi
 from pixerver2/imagecodecs/avif import tryHardware
 from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit
+from pixerver2/imagecodecs import checkCodecSettings
 import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
@@ -195,6 +196,7 @@ proc runService*() =
     quit("PIXERVER_ADMIN_TOKEN must be at least 24 characters", 2)
 
   try:
+    checkCodecSettings()
     if hardwareEncoder() != hwNone:
       echo "pixerver2: hardware encoder ", hardwareEncoder(), " (experimental, untested)"
   except ValueError as e:
