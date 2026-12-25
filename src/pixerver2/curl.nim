@@ -164,6 +164,8 @@ proc close*(e: var Easy) =
 
 proc setStr*(e: var Easy; opt: CurlOption; value: string) =
   ## curl copies string options (CURLOPT_POSTFIELDS excepted).
+  if '\0' in value: # curl would see only what comes before it
+    raise newException(CurlError, "setopt: a zero byte in a text option")
   e.check(curl_easy_setopt(e.h, opt, value.cstring), "setopt")
 
 proc setLong*(e: var Easy; opt: CurlOption; value: int) =

@@ -159,7 +159,7 @@ curl -X PUT localhost:8080/v1/keys/s3-creds -H "$TENANT" \
 | `GET /admin/v1/tenants` | every tenant: whether it is suspended, how many tokens, secrets and keys it has, and its pending jobs |
 | `PUT /admin/v1/tenants/:tenant` | create the tenant and get its first tenant token, or change `{"allowedHosts", "suspended"}`. What is left out stays as it is; `"allowedHosts": []` clears the list |
 | `GET /admin/v1/tenants/:tenant` | suspended or not, allowed hosts, limits, and the names of its tokens, secrets and keys |
-| `DELETE /admin/v1/tenants/:tenant` | remove the tenant |
+| `DELETE /admin/v1/tenants/:tenant` | remove the tenant with its keys, tokens, job reports and upload ids; stored files stay. A job that is being converted still finishes, without a report or callback |
 | `POST /admin/v1/tenants/:tenant/tokens` | another tenant token, shown once. A tenant has at most two, so that the old one keeps working while the tenant switches |
 | `DELETE /admin/v1/tenants/:tenant/tokens/:id` | revoke one |
 | `GET`, `PUT`, `DELETE /admin/v1/tenants/:tenant/keys[/:key]` | the tenant's keys, as below |

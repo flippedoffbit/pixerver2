@@ -102,7 +102,8 @@ compiler rejects procs that use global strings, sequences or objects.
 `decode` gets files from strangers.
 
 - **Check the length before every read.** In Nim an index out of range is a
-  `Defect`. It is not caught, and it ends the worker thread. In C, or with
+  `Defect`. The service catches it only as a last resort and fails the whole
+  job with "internal error", every other output included. In C, or with
   `copyMem`, it can read or write other memory.
 - **Call `checkDecodeDimensions(width, height, "NAME")` before allocating.**
   A 20-byte file can claim to be 60000 pixels wide.

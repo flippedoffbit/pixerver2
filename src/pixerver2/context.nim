@@ -199,6 +199,12 @@ proc send*(
     sent["Connection"] = "close"
   if ctx.responder != nil:
     await ctx.responder(status, body, sent)
+  elif ctx.req.reqMethod == HttpHead:
+    # The length of the answer without the answer: a body here would be read
+    # as the start of the next response on a kept connection.
+    if sent == nil: sent = newHttpHeaders()
+    sent["Content-Length"] = $body.len
+    await ctx.req.respond(status, "", sent)
   else:
     await ctx.req.respond(status, body, sent)
 

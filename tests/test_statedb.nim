@@ -77,6 +77,36 @@ suite "state database":
     db.pruneJobs(2)
     db.close()
 
+  test "an upload id is free again once its token expired and its job is gone":
+    let db = openStateDb(path)
+    let later = getTime().toUnix() + 3600
+    db.enqueue("01gggggggggggggggggggggggg", "gamma", "{}", "{}", "", 0, "avatar-43", 2000)
+    expect StateDbError: # expired, but its job is still known
+      db.enqueue("01hhhhhhhhhhhhhhhhhhhhhhhh", "gamma", "{}", "{}", "", 0, "avatar-43", later)
+    db.dequeue("01gggggggggggggggggggggggg")
+    db.deleteJob("01gggggggggggggggggggggggg")
+    db.enqueue("01hhhhhhhhhhhhhhhhhhhhhhhh", "gamma", "{}", "{}", "", 0, "avatar-43", later)
+    db.dequeue("01hhhhhhhhhhhhhhhhhhhhhhhh")
+    db.deleteJob("01hhhhhhhhhhhhhhhhhhhhhhhh")
+    expect StateDbError: # its job is gone, but the token could still be used
+      db.enqueue("01jjjjjjjjjjjjjjjjjjjjjjjj", "gamma", "{}", "{}", "", 0, "avatar-43", later)
+    db.close()
+
+  test "deleting a tenant removes its jobs and upload ids":
+    let db = openStateDb(path)
+    let later = getTime().toUnix() + 3600
+    db.enqueue("01kkkkkkkkkkkkkkkkkkkkkkkk", "gamma", "{}", "{}", "", 0, "avatar-44", later)
+    db.enqueue("01mmmmmmmmmmmmmmmmmmmmmmmm", "delta", "{}", "{}", "", 0, "avatar-44", later)
+    db.deleteTenant("gamma")
+    check "01kkkkkkkkkkkkkkkkkkkkkkkk" notin db.queuedJobs()
+    check "01mmmmmmmmmmmmmmmmmmmmmmmm" in db.queuedJobs()
+    for j in db.jobs(): check j.tenantId != "gamma"
+    for used in db.usedUploadTokens(0): check used.tenantId != "gamma"
+    db.enqueue("01nnnnnnnnnnnnnnnnnnnnnnnn", "gamma", "{}", "{}", "", 0, "avatar-43", later) # free again
+    db.deleteTenant("gamma")
+    db.deleteTenant("delta")
+    db.close()
+
   test "the database file is private":
     when defined(posix):
       check getFilePermissions(path) == {fpUserRead, fpUserWrite}

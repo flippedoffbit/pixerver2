@@ -6,7 +6,7 @@
 ## connection. WAL mode with synchronous=NORMAL: each change is one small
 ## transaction that writes only the rows it touches.
 
-import std/[json, os, tables]
+import std/[json, os, tables, times]
 import pixerver2/crypto
 when defined(posix):
   import std/posix
@@ -279,7 +279,13 @@ proc deleteSecret*(d: StateDb; tenantId, id: string) =
   d.run("DELETE FROM tenant_secrets WHERE tenant_id = ?1 AND id = ?2", v(tenantId), v(id))
 
 proc deleteTenant*(d: StateDb; id: string) =
-  d.run("DELETE FROM tenants WHERE id = ?1", v(id))
+  ## With its jobs and upload ids: a later tenant of the same name must not
+  ## find them. Uploads that still wait are files; the job manager removes them.
+  d.transaction:
+    d.run("DELETE FROM queue WHERE job_id IN (SELECT id FROM jobs WHERE tenant_id = ?1)", v(id))
+    d.run("DELETE FROM jobs WHERE tenant_id = ?1", v(id))
+    d.run("DELETE FROM upload_tokens WHERE tenant_id = ?1", v(id))
+    d.run("DELETE FROM tenants WHERE id = ?1", v(id))
 
 proc saveKey*(d: StateDb; tenantId, name, value: string) =
   d.run("""INSERT INTO tenant_keys(tenant_id, name, value) VALUES (?1, ?2, ?3)
@@ -387,7 +393,11 @@ proc deleteUpload*(d: StateDb; jobId: string) =
   discard tryRemoveFile(d.uploadPath(jobId))
 
 proc useUploadToken*(d: StateDb; tenantId, tokenId, jobId: string; expiresAt: int64) =
-  ## Raises when the token was used before.
+  ## Raises when the token was used before. An id is free again once its token
+  ## has expired and its job is no longer known, as in the job manager.
+  d.run("""DELETE FROM upload_tokens WHERE tenant_id = ?1 AND token_id = ?2 AND expires_at <= ?3
+           AND job_id NOT IN (SELECT id FROM jobs)""",
+        v(tenantId), v(tokenId), v(getTime().toUnix()))
   d.run("INSERT INTO upload_tokens(tenant_id, token_id, job_id, expires_at) VALUES (?1, ?2, ?3, ?4)",
         v(tenantId), v(tokenId), v(jobId), v(expiresAt))
 

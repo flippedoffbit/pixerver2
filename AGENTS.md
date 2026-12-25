@@ -63,7 +63,8 @@ don't run builds or tests on it any other way. macOS-only work still runs locall
 3. Import only `pixerver2/codecapi` and the standard library.
 4. In `decode`, check every length before reading, call
    `checkDecodeDimensions` before allocating, and raise `CodecError`. An index
-   out of range is a `Defect` and ends a worker thread.
+   out of range is a `Defect`: in the service it fails the whole job with
+   "internal error", and in the command line converter it ends the program.
 5. In `encode`, go through `image.rowOffset(y)`; rows can be padded.
 6. C libraries: a static build described in `extensions/NAME/build.sh`, with
    `licenses` set. Never a system library.

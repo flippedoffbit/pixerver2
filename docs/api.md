@@ -140,7 +140,9 @@ A request:
   aspect ratio"), plus:
   - `fit`: `inside` (default), `cover` or `fill`.
   - `filter`: `lanczos3` (default) or `linear`.
-  - `enlarge`: default false.
+  - `enlarge`: default false. With only `width` or only `height`, the other side
+    follows the picture's shape, and enlarging stops when either side reaches
+    16384 pixels.
 - **Output settings**, per type:
   - jpeg: `quality`, `subsampling` (444/422/420/gray), `progressive`,
     `optimize`, `background`, `strip`.
@@ -267,6 +269,9 @@ With the tenant token, by `jobId` or `uploadId`:
 Deleting a job removes the report only. The stored files stay where they are: the
 service never reads or deletes what it delivered. The upload id stays taken until its
 token has expired.
+
+A JPEG that ends before its picture does, as after an interrupted upload, fails
+with "the JPEG is cut off" and nothing is stored for it.
 
 ### Pages
 

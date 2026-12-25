@@ -361,6 +361,21 @@ suite "daemon end to end":
     check "another pixerver2" in second.outputStream.readAll()
     second.close()
 
+  test "settings out of range are refused at the start":
+    for (name, value) in [("PIXERVER_PORT", "70000"), ("PIXERVER_PORT", "0"),
+                          ("PIXERVER_MAX_UPLOAD_MB", "0"), ("PIXERVER_MAX_PENDING_JOBS", "-1"),
+                          ("PIXERVER_JOB_RETENTION_DAYS", "-1"), ("PIXERVER_WORKERS", "0")]:
+      checkpoint(name & "=" & value)
+      let env = daemonEnv(false)
+      env["PIXERVER_PORT"] = $(StorePort + 50)
+      env[name] = value
+      let p = startProcess(binary, workingDir = work, env = env, options = {poStdErrToStdOut})
+      let code = p.waitForExit(20_000)
+      if code != 2: p.kill()
+      check code == 2
+      check name in p.outputStream.readAll()
+      p.close()
+
   test "a stop with SIGTERM is not held against a running job, and images have a limit":
     discard stopDaemon(daemon)
     putEnv("PIXERVER_MAX_IMAGE_MEGAPIXELS", "1")

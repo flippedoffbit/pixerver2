@@ -443,6 +443,13 @@ suite "image codec raw round trips":
     check decoded.orientation == orientRotate90Cw
     check jpegExifOrientation(tagged) == orientRotate90Cw
 
+  test "a JPEG that ends early is refused":
+    let whole = encode(codecJpeg, makePhotoPaddedRgba8(), nil)
+    for keep in countup(whole.len div 4, whole.len - 2, 7):
+      checkpoint($keep & " of " & $whole.len)
+      expect CodecError:
+        discard decode(codecJpeg, whole[0 ..< keep])
+
   test "corrupt JPEG and PNG input raises CodecError":
     let junk = @[0xFF'u8, 0xD8, 0xFF, 0x00, 0x01, 0x02, 0x03]
     expect CodecError:
@@ -498,6 +505,17 @@ suite "router":
     r.head("/f",    h)
     r.options("/g", h)
     check r.routes.len == 7
+
+  test "a parameter needs a value, and a pattern is not its own path":
+    var params = initTable[string, string]()
+    check not matchPath("/jobs/:id", "/jobs/", params)
+    check not matchPath("/jobs/:id", "/jobs", params)
+    check not matchPath("/jobs/:id/cancel", "/jobs//cancel", params)
+    check matchPath("/jobs/:id", "/jobs/:id", params)
+    check params["id"] == ":id"
+    check matchPath("/jobs", "/jobs", params)
+    check matchPath("/jobs/:id", "/jobs/7", params)
+    check params["id"] == "7"
 
   test "route group prefixes routes":
     let r   = newRouter()

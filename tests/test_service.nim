@@ -1198,6 +1198,62 @@ suite "service end to end":
     check fileExists(stored)
     check upload("acme", token, gradientJpeg(8, 8))[0] == 409 # the name stays taken while the token lives
 
+  test "a removed tenant leaves nothing for a later tenant of the same name":
+    let first = onboard("reborn")
+    check call(HttpPut, "/v1/keys/dir-config", first, $(%*{"value": {"path": "r"}}))[0] == 204
+    let spec = %*{"backends": {"directory": {"configKey": "dir-config"}},
+                  "resolutions": {"small": {"width": 8}},
+                  "conversionJobs": [{"type": "webp", "resolutions": ["small"],
+                                      "destinationBackends": ["directory"]}]}
+    let (code, accepted) = upload("reborn", mint(first, spec, id = "their-file"), gradientJpeg(16, 16))
+    check code == 202
+    check waitForJob("their-file", first)["status"].getStr() == "succeeded"
+    check call(HttpDelete, "/admin/v1/tenants/reborn", AdminToken)[0] == 204
+    for j in app.db.jobs(): check j.tenantId != "reborn"
+    for used in app.db.usedUploadTokens(0): check used.tenantId != "reborn"
+
+    let second = onboard("reborn")
+    check call(HttpGet, "/v1/jobs", second)[1]["jobs"].len == 0
+    check call(HttpGet, "/v1/jobs/their-file", second)[0] == 404
+    check call(HttpGet, "/v1/jobs/" & accepted["jobId"].getStr(), second)[0] == 404
+    check call(HttpGet, "/v1/jobs/their-file", first)[0] == 401
+    # The name of the upload is free again, in memory and in the database.
+    check call(HttpPut, "/v1/keys/dir-config", second, $(%*{"value": {"path": "r2"}}))[0] == 204
+    check upload("reborn", mint(second, spec, id = "their-file"), gradientJpeg(16, 16))[0] == 202
+    check waitForJob("their-file", second)["status"].getStr() == "succeeded"
+    check call(HttpGet, "/v1/jobs", second)[1]["jobs"].len == 1
+
+  test "crop settings of any size fail their output, not the service":
+    for (key, value) in [("crop-far", %*{"x": high(int), "y": 0, "width": 1, "height": 1}),
+                         ("crop-nan", %*{"aspectRatio": "nan:1"}),
+                         ("crop-inf", %*{"aspectRatio": "inf:inf"})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken, $(%*{"value": value}))[0] == 204
+      var spec = baseSpec()
+      spec["transformers"]["crop"] = %key
+      spec["conversionJobs"][1]["transformers"] = %*["crop"]
+      let (_, accepted) = submit(AcmeToken, gradientJpeg(40, 30), spec)
+      let done = waitForJob(accepted["uploadId"].getStr(), AcmeToken)
+      checkpoint(key & ": " & $done)
+      check done["status"].getStr() == "partial"
+      for o in done["outputs"]:
+        if o["job"].getStr() == "png":
+          check o["status"].getStr() == "failed"
+          check "crop" in o["error"].getStr()
+
+  test "a token's size limit also holds for a body that does not say its length":
+    let token = mint(AcmeToken, baseSpec(), extra = %*{"maxBytes": 200})
+    let big = repeat('x', 2 * 1024 * 1024)
+    let sock = newAsyncSocket()
+    waitFor sock.connect("127.0.0.1", Port(ApiPort))
+    asyncCheck sock.send("POST /v1/jobs HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " & token &
+      "\r\nX-Pixerver-Tenant: acme\r\nContent-Type: multipart/form-data; boundary=b\r\n" &
+      "Transfer-Encoding: chunked\r\n\r\n" & toHex(big.len, 6) & "\r\n" & big & "\r\n0\r\n\r\n")
+    let answer = waitFor sock.recv(4096)
+    sock.close()
+    check answer.startsWith("HTTP/1.1 413")
+    # Refused by the reader while the body arrived, at the limit plus the form around the file.
+    check "exceeds " & $(200 + 1024 * 1024) & " bytes" in answer
+
   test "the operator lists and suspends tenants, and sees the state of the service":
     let token = onboard("paused")
     check call(HttpPut, "/v1/keys/dir-config", token, $(%*{"value": {"path": "p"}}))[0] == 204

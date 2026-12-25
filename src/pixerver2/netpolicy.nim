@@ -84,6 +84,11 @@ proc urlHost*(url: string): string =
 proc checkUrlShape*(policy: NetPolicy; url, what: string;
                     schemes: openArray[string] = ["http", "https"]) =
   ## Static checks (scheme, host, allowlist) that need no DNS.
+  for ch in url:
+    # A zero byte ends the text for the C library that connects, so the host
+    # checked here would not be the host it reaches.
+    if ch <= ' ' or ch == '\x7f':
+      raise newException(NetPolicyError, what & " must not contain spaces or control characters")
   let parsed = parseUri(url)
   if parsed.scheme.toLowerAscii() notin schemes:
     raise newException(NetPolicyError, what & " must be a " & schemes.join("/") & " URL")

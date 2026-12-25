@@ -57,6 +57,11 @@ suite "network policy":
 
     let restricted = NetPolicy(allowPrivate: true, allowedHosts: @["*.example.com"])
     checkUrlShape(restricted, "https://hooks.example.com/x", "callbackUrl")
+    # The connecting library stops reading at a zero byte: "internal" here.
+    for url in ["http://internal\0.example.com/x", "http://hooks.example.com/x\0", "http://a b.example.com/",
+                "http://hooks.example.com/\r\nHost: other", "http://hooks.example.com/\x7f"]:
+      expect NetPolicyError:
+        checkUrlShape(restricted, url, "callbackUrl")
     expect NetPolicyError:
       checkUrlShape(restricted, "https://evil.test/x", "callbackUrl")
 

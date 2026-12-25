@@ -92,6 +92,18 @@ suite "geometry":
     expect ValueError:
       discard crop(src, 10, 10, 2, 2)
 
+  test "crop numbers of any size are an error, not a crash":
+    let src = idImage(6, 4)
+    for (x, y, w, h) in [(high(int), 0, 1, 1), (0, high(int), 1, 1), (low(int), low(int), high(int), high(int)),
+                         (1, 1, low(int), low(int)), (high(int), high(int), high(int), high(int))]:
+      expect ValueError:
+        discard crop(src, x, y, w, h)
+    let all = crop(src, 0, 0, high(int), high(int))
+    check (all.width, all.height) == (6, 4)
+    for (w, h) in [(NaN, 1.0), (1.0, NaN), (Inf, 1.0), (1.0, Inf), (Inf, Inf), (0.0, 1.0), (-1.0, 1.0)]:
+      expect ValueError:
+        discard cropToAspect(src, w, h)
+
   test "cropToAspect center-crops":
     let c = cropToAspect(idImage(16, 12), 1, 1)
     check c.width == 12
@@ -144,6 +156,15 @@ suite "resampling":
     check fitDimensions(100, 75, 800, 600, fitInside, true) == (800, 600)
     check fitDimensions(4000, 3000, 400, 0, fitInside, false) == (400, 300)
     check fitDimensions(4000, 3000, 0, 0, fitCover, false) == (4000, 3000)
+
+  test "a side that the box leaves open is not enlarged without end":
+    check fitDimensions(100, 2000, 16384, 0, fitInside, true) == (819, 16384)
+    check fitDimensions(1, 4000, 16384, 0, fitInside, true) == (4, 16384)
+    check fitDimensions(4000, 1, 0, 2000, fitInside, true) == (16384, 4)
+    check fitDimensions(100, 200, 400, 0, fitInside, true) == (400, 800)
+    # Not enlarging leaves a long source as it is.
+    check fitDimensions(20000, 100, 0, 200, fitInside, false) == (20000, 100)
+    check fitDimensions(20000, 100, 0, 200, fitInside, true) == (20000, 100)
 
   test "cover crops to the exact box":
     let out1 = resizeToFit(idImage(60, 20), 10, 10, fitCover)

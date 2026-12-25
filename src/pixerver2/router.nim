@@ -59,6 +59,8 @@ proc captureParam(
   params: var Table[string, string]
 ): bool =
   if patternSeg.startsWith(':'):
+    if pathSeg.len == 0: # "/jobs/" is not the job ""
+      return false
     params[patternSeg[1 .. ^1]] = pathSeg
     true
   else:
@@ -68,7 +70,7 @@ proc matchPath*(
   pattern, path: string;
   params: var Table[string, string]
 ): bool =
-  if pattern == path:
+  if pattern == path and ':' notin pattern and not pattern.endsWith("*"):
     return true
 
   let

@@ -84,6 +84,11 @@ proc envInt(name: string; default: int): int =
   except ValueError:
     quit("invalid integer in " & name & ": " & raw, 2)
 
+proc envIntIn(name: string; default: int; allowed: Slice[int]): int =
+  result = envInt(name, default)
+  if result notin allowed:
+    quit(name & " must be between " & $allowed.a & " and " & $allowed.b, 2)
+
 proc protocolSetting(): string =
   result = getEnv("PIXERVER_PROTOCOL").strip().toLowerAscii()
   if result notin ["", "http", "fastcgi"]:
@@ -102,7 +107,7 @@ proc healthcheck(): int =
         return 1
     else:
       sock = newSocket()
-      sock.connect("127.0.0.1", Port(envInt("PIXERVER_PORT", 8080)), timeout = 2000)
+      sock.connect("127.0.0.1", Port(envIntIn("PIXERVER_PORT", 8080, 1 .. 65535)), timeout = 2000)
     if protocolSetting() == "fastcgi":
       return if sock.fastcgiCall("GET", "/health", timeoutMs = 2000).code == 200: 0 else: 1
     sock.send("GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")
@@ -162,15 +167,15 @@ proc runService*() =
     discard signal(SIGALRM, onTerminate)
 
   let host = getEnv("PIXERVER_HOST", "0.0.0.0")
-  let port = envInt("PIXERVER_PORT", 8080)
+  let port = envIntIn("PIXERVER_PORT", 8080, 1 .. 65535)
   let dataDir = absolutePath(getEnv("PIXERVER_DATA_DIR", "data"))
   let adminToken = getEnv("PIXERVER_ADMIN_TOKEN").strip()
-  let workers = envInt("PIXERVER_WORKERS", max(1, countProcessors()))
-  let maxUpload = envInt("PIXERVER_MAX_UPLOAD_MB", 100) * 1024 * 1024
-  let maxPending = envInt("PIXERVER_MAX_PENDING_JOBS", 1000)
+  let workers = envIntIn("PIXERVER_WORKERS", max(1, countProcessors()), 1 .. 1024)
+  let maxUpload = envIntIn("PIXERVER_MAX_UPLOAD_MB", 100, 1 .. 65_536) * 1024 * 1024
+  let maxPending = envIntIn("PIXERVER_MAX_PENDING_JOBS", 1000, 1 .. 10_000_000)
   # The setting in minutes is older and still works.
-  let retention = initDuration(minutes = envInt("PIXERVER_JOB_RETENTION_MIN",
-    envInt("PIXERVER_JOB_RETENTION_DAYS", 1) * 1440))
+  let retention = initDuration(minutes = envIntIn("PIXERVER_JOB_RETENTION_MIN",
+    envIntIn("PIXERVER_JOB_RETENTION_DAYS", 1, 0 .. 36_500) * 1440, 0 .. 36_500 * 1440))
   let retries = getEnv("PIXERVER_JOB_RETRY_MIN", "1,5,30").strip()
   var retryDelays: seq[Duration]
   if retries.toLowerAscii() notin ["", "off", "none", "0"]:

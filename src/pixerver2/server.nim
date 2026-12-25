@@ -113,6 +113,12 @@ proc linger(c: Connection) {.async.} =
 proc bad(msg: string) {.noreturn.} =
   raise newException(BadRequestError, msg)
 
+proc checkTarget(target: string) =
+  ## "//host/path" would be read as a host and the path "/path", while the web
+  ## server in front matched its rules against "/host/path".
+  if target.startsWith("//"):
+    bad("malformed request target")
+
 proc readLine(c: Connection): Future[string] {.async.} =
   ## One line without its terminator.
   let line = await c.sock.recvLine(maxLength = MaxLine)
@@ -146,6 +152,7 @@ proc readHead(c: Connection): Future[Request] {.async.} =
     parseUri(parts[1], req.url)
   except ValueError:
     bad("malformed request target")
+  checkTarget(parts[1])
   req.protocol =
     case parts[2]
     of "HTTP/1.1": (parts[2], 1, 1)
@@ -217,8 +224,14 @@ proc fill(s: Server; c: Connection; body: ref string; count: int) {.async.} =
     body[].setLen(at + got)
     left -= got
 
-proc readBody(s: Server; c: Connection; framing: BodyFraming): Future[ref string] {.async.} =
-  let limit = if s.maxBodySize > 0: s.maxBodySize else: high(int)
+proc bodyLimit(s: Server; ctx: Context): int =
+  ## The server's limit, or a smaller one that a middleware set for this request.
+  result = if s.maxBodySize > 0: s.maxBodySize else: high(int)
+  if ctx.bodyLimit > 0:
+    result = min(result, ctx.bodyLimit)
+
+proc readBody(s: Server; c: Connection; framing: BodyFraming;
+              limit: int): Future[ref string] {.async.} =
   let body = new(string)
   template tooLarge() =
     raise newException(BodyTooLargeError, "request body exceeds " & $limit & " bytes")
@@ -287,13 +300,14 @@ proc serveOne(s: Server; c: Connection): Future[bool] {.async.} =
       var code = Http400
       var msg = ""
       var failure: ref Exception = nil
-      if framing.length <= s.maxBodySize or s.maxBodySize <= 0:
+      let limit = s.bodyLimit(ctx)
+      if framing.length <= limit:
         if "100-continue" in ctx.header("expect").toLowerAscii():
           let sent = c.sock.send("HTTP/1.1 100 Continue\r\n\r\n")
           yield sent
           failure = sent.error
       if failure == nil:
-        let got = s.readBody(c, framing)
+        let got = s.readBody(c, framing, limit)
         yield got
         if got.failed:
           failure = got.error
@@ -420,6 +434,7 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
         req.headers[name] = value
       req.reqMethod = parseMethod(head.meth)
       parseUri(head.target, req.url)
+      checkTarget(head.target)
       framing = bodyFraming(req)
     except BadRequestError, FastcgiError, ValueError:
       problem = getCurrentExceptionMsg()
@@ -447,7 +462,7 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
   # The web server always ends the body, also an empty one, so there is always
   # something left to read here.
   let reader: BodyReader = proc(ctx: Context): Future[bool] {.async, gcsafe.} =
-    let limit = if s.maxBodySize > 0: s.maxBodySize else: high(int)
+    let limit = s.bodyLimit(ctx)
     var tooLarge = framing.length > limit
     if not tooLarge:
       let body = new(string)

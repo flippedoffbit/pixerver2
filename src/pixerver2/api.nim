@@ -254,6 +254,8 @@ proc mountApi*(s: Server; app: App) =
       await ctx.fail(Http413, "the upload is larger than the " & $app.uploadLimit(tenant, token) &
                      " bytes allowed")
       return
+    # Also for a body that does not say its length.
+    ctx.bodyLimit = app.uploadLimit(tenant, token) + 1024 * 1024
     await ctx.next())) do (ctx: Context) {.async.}:
     let tenant = ctx.get("tenant", Tenant)
     let token = ctx.get("uploadToken", UploadToken)
@@ -300,6 +302,9 @@ proc mountApi*(s: Server; app: App) =
         problem.note getCurrentException()
       if problem.len > 0:
         await ctx.fail(Http400, problem)
+        return
+      if app.tenants.getTenant(tenant.id) != tenant: # removed while this was read
+        await ctx.fail(Http401, "missing or invalid token")
         return
       let queued = app.jobs.submit(plan, callback, move upload.data, $token.contract,
                                    token.id, token.expiresAt, token.reference)
@@ -634,6 +639,7 @@ proc mountApi*(s: Server; app: App) =
     if not persisted(ctx, db.deleteTenant(id)):
       return
     if app.tenants.removeTenant(id):
+      app.jobs.dropTenant(id)
       await ctx.send(Http204, "")
     else:
       await ctx.fail(Http404, "tenant not found")

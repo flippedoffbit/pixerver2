@@ -145,6 +145,8 @@ type
       ## Upload ids in use, by tenant and id: while their job is known and
       ## until their token expires. An empty job id is an upload in progress.
     callbacksWaiting: Table[string, Time] ## finished jobs whose callback is tried again
+    dropped: Table[string, string]
+      ## Jobs of a removed tenant that a worker still has, with that tenant.
     db*: StateDb ## when set, job records are saved for polling across restarts
 
 const
@@ -196,6 +198,10 @@ proc workerLoop() {.thread.} =
       else:
         report = processJob(item.plan, newSeq[uint8]())
     except CatchableError as e:
+      report = JobReport(outcome: outcomeFailed, error: "internal error: " & e.msg)
+    except Defect as e:
+      # A bug that one picture or one request sets off: without this the whole
+      # service would end, and end again when the job is resumed.
       report = JobReport(outcome: outcomeFailed, error: "internal error: " & e.msg)
     finally:
       if item.data != nil:
@@ -687,6 +693,12 @@ proc handle(m: JobManager; event: WorkEvent) =
     if m.saving.pop(event.jobId, saved):
       saved.complete(event.error)
     return
+  var owner: string
+  if event.kind == eventFinished and m.dropped.pop(event.jobId, owner):
+    m.countPending(owner, -1)
+    dec m.dispatched
+    m.dispatch()
+    return
   let rec = m.jobs.getOrDefault(event.jobId)
   if rec == nil:
     return
@@ -986,6 +998,39 @@ proc remove*(m: JobManager; rec: JobRecord): bool =
   m.dequeue(rec)
   m.jobs.del(rec.id)
   true
+
+proc dropTenant*(m: JobManager; tenantId: string) =
+  ## Forgets every job and upload id of a tenant that was removed, so that a
+  ## later tenant of the same name starts with nothing. No callbacks are sent.
+  ## A job that a worker has runs to its end and is then forgotten too. The
+  ## rows in the database go with the tenant (`deleteTenant`).
+  var waitingForWorker: seq[string]
+  if tenantId in m.backlog:
+    for item in m.backlog[tenantId]:
+      waitingForWorker.add item.plan.jobId
+      if item.data != nil: deallocShared(item.data)
+      m.countPending(tenantId, -1)
+    m.backlog.del(tenantId)
+    var turns = initDeque[string]()
+    for other in m.turns:
+      if other != tenantId: turns.addLast(other)
+    m.turns = turns
+  var gone: seq[string]
+  for id, rec in m.jobs:
+    if rec.tenantId == tenantId: gone.add id
+  for id in gone:
+    let rec = m.jobs[id]
+    if not rec.finished and id notin m.waiting and id notin waitingForWorker:
+      m.dropped[id] = tenantId # with a worker, or on its way to one
+    m.waiting.del(id)
+    m.callbacksWaiting.del(id)
+    m.jobs.del(id)
+    if m.db != nil:
+      m.db.deleteUpload(id)
+  var names: seq[string]
+  for key in m.uploads.keys:
+    if key.startsWith(tenantId & "/"): names.add key
+  for key in names: m.uploads.del(key)
 
 proc noteCleanStop*(m: JobManager) =
   ## To be called right before the process ends on request. Running jobs start

@@ -23,6 +23,11 @@ srv.router.post("/echo", mws(auth)) do (ctx: Context) {.async.}:
   await ctx.text(ctx.req.body)
 srv.router.get("/hi") do (ctx: Context) {.async.}:
   await ctx.text("hi")
+let small: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
+  ctx.bodyLimit = 10
+  await ctx.next()
+srv.router.post("/small", mws(small)) do (ctx: Context) {.async.}:
+  await ctx.text(ctx.req.body)
 asyncCheck srv.start()
 
 proc connect(): AsyncSocket =
@@ -115,6 +120,32 @@ suite "http reader":
       checkpoint(headers[0 ..< min(60, headers.len)])
       check exchange(Head & headers & "\r\nhi").startsWith("HTTP/1.1 400")
     check exchange("NONSENSE\r\n\r\n").startsWith("HTTP/1.1 400")
+
+  test "a route's own body limit holds, declared or chunked":
+    const Small = "POST /small HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+    check exchange(Small & "Content-Length: 5\r\n\r\nhello").endsWith("hello")
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").endsWith("hello")
+    let declared = exchange(Small & "Content-Length: 11\r\n\r\nhello world")
+    check declared.startsWith("HTTP/1.1 413")
+    check "exceeds 10 bytes" in declared
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n").startsWith("HTTP/1.1 413")
+    check exchange(Small & "Transfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n").startsWith("HTTP/1.1 413")
+
+  test "a path that starts with two slashes is refused":
+    # It would be read as a host and "/hi", past what a web server in front checked.
+    check exchange("GET //x/hi HTTP/1.1\r\nHost: x\r\n\r\n").startsWith("HTTP/1.1 400")
+    check exchange("GET //hi HTTP/1.1\r\nHost: x\r\n\r\n").startsWith("HTTP/1.1 400")
+
+  test "HEAD is answered without a body, and the connection stays usable":
+    let sock = connect()
+    waitFor sock.send("HEAD /nothing HTTP/1.1\r\nHost: x\r\n\r\nGET /hi HTTP/1.1\r\nConnection: close\r\n\r\n")
+    let both = sock.readAll()
+    sock.close()
+    check both.startsWith("HTTP/1.1 404")
+    check both.count("HTTP/1.1 ") == 2
+    check "content-length: 9" in both.toLowerAscii()
+    check "\r\n\r\nHTTP/1.1 200" in both # nothing between the two answers
+    check both.endsWith("hi")
 
   test "connections are reused, also after a body":
     let sock = connect()

@@ -231,10 +231,22 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
 
     let rc = tj3Decompress8(handle, dataPtr(data), data.len.csize_t,
                             dataPtr(result.data), result.stride.cint, TJPF_RGBA)
-    # Warnings (e.g. a few missing bytes at the end, common in the wild) still
-    # produce a usable image; only fatal errors fail the decode.
-    if rc != 0 and tj3GetErrorCode(handle) != TJERR_WARNING:
-      handle.tjCheck(rc, "JPEG decode")
+    # A few warnings are harmless and common in files from cameras and old
+    # programs; the picture is whole. Anything else fails the decode. The
+    # library's own "only a warning" is no guide: once a file has ended early
+    # it stays set, also for the errors that follow, and the picture is gray
+    # or garbage from there on. Storing that as a success would hide a
+    # cut-off upload.
+    if rc != 0:
+      let said = $tj3GetErrorStr(handle)
+      var harmless = false
+      for known in ["extraneous bytes before marker", "Invalid SOS parameters for sequential JPEG",
+                    "unknown JFIF revision number", "Unknown Adobe color transform code"]:
+        if known.toLowerAscii() in said.toLowerAscii(): harmless = true
+      if "premature end" in said.toLowerAscii():
+        raise newException(CodecError, "the JPEG is cut off: it ends before the picture does")
+      elif not harmless or tj3GetErrorCode(handle) != TJERR_WARNING:
+        raise newException(CodecError, "JPEG decode failed: " & said)
 
     result.orientation = jpegExifOrientation(data)
   finally:
