@@ -114,6 +114,27 @@ done
 The exit code is 0 when every output was written, 1 when a conversion failed and
 2 when the command itself was wrong.
 
+## Install it
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh
+# Downloading https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-macos-arm64.tar.gz
+# Installed pixerver2 0.1.3 as /Users/you/.local/bin/pixerver2
+# Added /Users/you/.local/bin to the PATH in: /Users/you/.profile /Users/you/.zshenv
+# It holds in new terminals. For this one:  export PATH="/Users/you/.local/bin:$PATH"
+```
+
+The download is checked against the release's checksums before anything is
+installed. Running it again updates, and so does `pixerver2 update`. To remove the
+program and the PATH line, and leave settings and data:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh -s -- --uninstall
+```
+
+`PIXERVER_PREFIX=/opt/px` puts it elsewhere, `PIXERVER_VERSION=0.1.3` picks a
+release, and `PIXERVER_NO_MODIFY_PATH=1` leaves your shell profiles alone.
+
 ## As a service
 
 Three kinds of people talk to the service, each with its own credential:
@@ -128,7 +149,33 @@ If the only client is your own app, you are the first two.
 
 ### Set up the service
 
-Start it in one terminal:
+The short way: `init` writes the settings, onboards a first tenant and prints the
+commands of a first upload. The rest of this page does the same by hand, with curl,
+to show what happens.
+
+```sh
+mkdir pixerver && cd pixerver
+pixerver2 init
+# Set up /home/you/pixerver
+#   pixerver2.env    settings, with the admin token; readable by you only
+#   data/            the state database, and what the tenant 'main' stores
+#   request.json     what to make of an upload: change it to your needs
+# ...
+pixerver2          # in one terminal; in another, in the same folder:
+TOKEN=$(pixerver2 token --id first-upload request.json)
+curl http://127.0.0.1:8080/v1/jobs -H "X-Pixerver-Tenant: main" \
+     -H "Authorization: Bearer $TOKEN" -F file=@photo.jpg
+# {"jobId":"01mantmkvaw9xyb9sg2qv7aczz","uploadId":"first-upload","status":"queued","statusUrl":"/v1/jobs/01mantmkvaw9xyb9sg2qv7aczz"}
+pixerver2 jobs show first-upload --wait 30
+# { "jobId": "01mantmkvaw9xyb9sg2qv7aczz", "uploadId": "first-upload", "status": "succeeded", ...
+ls data/tenants/main/images/first-upload/webp
+# large.webp  thumb.webp
+```
+
+`pixerver2 dev` does all of that in `./pixerver2-dev` and prints one upload command
+with a token in it, to try the service in a minute.
+
+By hand: start it in one terminal:
 
 ```
 export PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24)
@@ -217,6 +264,22 @@ sed 's/"files"/"flies"/' request.json | curl -s -X POST $API/v1/requests/check -
 # {"ok":false,"error":"backends.directory.configKey: key 'flies' is not set for this tenant"}
 ```
 
+To know that the storage really takes the files, let the check write. It stores a
+small test picture through every backend of the request and waits for the report:
+
+```sh
+pixerver2 check request.json --write
+# { ... "status": "succeeded",
+#   "passed": [ ..., {"output": "webp", "resolution": "large", "backend": "directory",
+#                     "key": "pixerver-check-3bf35853/webp/large.webp",
+#                     "location": "images/pixerver-check-3bf35853/webp/large.webp"}],
+#   "failed": [], ...}
+# pixerver2: every write worked. The test files stay in your storage; remove them yourself.
+```
+
+With curl it is `POST "$API/v1/requests/check?write=true"`, which answers 202 with a
+job to poll.
+
 ### Wait for the result
 
 The client's backend asks by its own name for the upload:
@@ -281,6 +344,50 @@ curl -s $API/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 # {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
 curl -s $API/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 # {"version":"0.1.3","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
+```
+
+The same without curl, in the folder with the settings file or with
+`PIXERVER_ADMIN_TOKEN` set:
+
+```sh
+pixerver2 tenant add shop
+# { "tenant": "shop", "created": true, "allowedHosts": [], "suspended": false, "token": "pxt_...", "tokenId": "c95eeb61" }
+pixerver2 tenant list
+pixerver2 key set cdn '{"bucket":"my-bucket","region":"eu-central-1","accessKeyId":"AKIA...","secretAccessKey":"..."}' --tenant shop
+# done
+pixerver2 status
+pixerver2 doctor
+# ok   settings from /home/you/pixerver/pixerver2.env
+# ok   the data folder /home/you/pixerver/data can be written to
+# ok   1.999GiB free in the data folder
+# ok   PIXERVER_ADMIN_TOKEN is set
+# ok   the state database /home/you/pixerver/data/pixerver.db is there, readable by its owner only
+# ok   certificates for outbound HTTPS: /etc/ssl/certs/ca-certificates.crt
+# ok   the service answers on 127.0.0.1:8080
+# ok   version 0.1.3, 2 tenants, 0 jobs pending of 1000, 0 waiting for a retry
+#
+# Nothing is wrong that doctor can see.
+pixerver2 backup /var/backups/pixerver-$(date +%F).db
+# Copied /home/you/pixerver/data/pixerver.db to /var/backups/pixerver-2026-12-25.db (52KiB, readable by you only: ...)
+```
+
+Numbers for Prometheus, or for a look:
+
+```sh
+curl -s $API/admin/v1/metrics -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" | grep -v "^#"
+# pixerver2_build_info{version="0.1.3"} 1
+# pixerver2_jobs_pending 0
+# pixerver2_jobs_waiting_for_retry 0
+# pixerver2_jobs_pending_limit 1000
+# pixerver2_uploads_total 2
+# pixerver2_upload_bytes_total 32984
+# pixerver2_jobs_total{status="succeeded"} 2
+# pixerver2_jobs_total{status="partial"} 0
+# pixerver2_jobs_total{status="failed"} 0
+# pixerver2_writes_total{result="stored"} 5
+# pixerver2_writes_total{result="failed"} 0
+# pixerver2_callbacks_total{result="delivered"} 0
+# ...
 ```
 
 To stop a client's uploads without deleting it, suspend it. Its users then get 403,
@@ -398,6 +505,35 @@ print(upload_token(os.environ["PIXERVER_SIGNING_SECRET"], "post-1001", request,
 
 Give the token to the user's browser or app, together with your tenant's name.
 
+### PHP: sign a token on your backend
+
+With PHP 8 and no library; `JWT::encode($claims, $secret, 'HS256')` of
+firebase/php-jwt gives the same:
+
+```php
+<?php
+function part(string $data): string {
+    return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+}
+
+function upload_token(string $secret, string $uploadId, array $request, int $minutes = 10, $reference = null): string {
+    $claims = $request + ['jti' => $uploadId, 'exp' => time() + $minutes * 60];
+    if ($reference !== null) {
+        $claims['reference'] = $reference;       // comes back in the report and the callback
+    }
+    $signed = part('{"alg":"HS256","typ":"JWT"}') . '.' . part(json_encode($claims, JSON_UNESCAPED_SLASHES));
+    return $signed . '.' . part(hash_hmac('sha256', $signed, $secret, true));
+}
+
+$request = [
+    'backends' => ['directory' => ['configKey' => 'files']],
+    'resolutions' => ['web' => ['width' => 1200]],
+    'conversionJobs' => [['type' => 'avif', 'resolutions' => ['web'],
+                          'destinationBackends' => ['directory']]],
+];
+echo upload_token(getenv('PIXERVER_SIGNING_SECRET'), 'post-1002', $request, 10, ['user' => 7]), "\n";
+```
+
 ### JavaScript: sign a token on your backend
 
 In Node 20 or newer:
@@ -436,6 +572,19 @@ export async function upload(api, tenant, token, file) {
 
 Keep the tenant token and the signing secret on your server; a browser gets
 upload tokens only.
+
+[`examples/browser/upload.js`](https://github.com/flippedoffbit/pixerver2/tree/main/examples/browser)
+is the same as a module to copy, with upload progress, a way to stop, and errors that
+carry the HTTP status. The page beside it uploads what you drop on it:
+
+```js
+import { upload } from "./upload.js";
+
+const job = await upload({ api: "https://uploads.example.com", tenant: "acme", token, file,
+                           onProgress: (sent, total) => bar.value = sent / total });
+// job.status: "succeeded"; job.passed: [{key: "avatar-42/webp/thumb.webp", location: ...}]
+// a token used twice: UploadError, status 409, "this upload token was already used"
+```
 
 ### Get a callback
 

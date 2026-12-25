@@ -696,5 +696,262 @@ suite "behind a web server":
     check wrong.waitForExit(5000) == 2
     wrong.close()
 
+suite "plug and play":
+  const PlugPort = 18780
+  let plug = work / "plug"
+
+  proc cleanEnv(): StringTableRef =
+    ## No setting of the service: what a new user's terminal has.
+    result = newStringTable()
+    for k, v in envPairs():
+      if not k.startsWith("PIXERVER_"): result[k] = v
+
+  proc run(dir: string; args: varargs[string]): tuple[code: int, output: string] =
+    let p = startProcess(binary, workingDir = dir, args = @args, env = cleanEnv(),
+                         options = {poStdErrToStdOut})
+    result.output = p.outputStream.readAll()
+    result.code = p.waitForExit(60_000)
+    p.close()
+
+  test "init sets up a folder, and the commands it prints work":
+    createDir(work / "elsewhere")
+    let made = run(work / "elsewhere", "init", "--dir", plug, "--port", $PlugPort)
+    checkpoint(made.output)
+    check made.code == 0
+    check "pxt_" in made.output and "pxs_" in made.output
+    check getFilePermissions(plug / "pixerver2.env") == {fpUserRead, fpUserWrite}
+    check fileExists(plug / "request.json")
+    # A second time changes nothing and says why.
+    let again = run(plug, "init")
+    check again.code == 2
+    check "was set up before" in again.output
+
+    let service = startProcess(binary, workingDir = plug, env = cleanEnv(), options = {poStdErrToStdOut})
+    var up = false
+    for _ in 0 ..< 200:
+      if run(plug, "healthcheck").code == 0:
+        up = true
+        break
+      waitFor sleepAsync(50)
+    check up
+
+    let token = run(plug, "token", "--id", "first-upload", "request.json")
+    check token.code == 0
+    let client = newAsyncHttpClient()
+    client.headers = newHttpHeaders({"Authorization": "Bearer " & token.output.strip(),
+                                     "X-Pixerver-Tenant": "main"})
+    var form = newMultipartData()
+    form.add("file", gradientJpeg(64, 48), "photo.jpg", "image/jpeg", useStream = false)
+    let resp = waitFor client.post("http://127.0.0.1:" & $PlugPort & "/v1/jobs", multipart = form)
+    check resp.code == Http202
+    client.close()
+
+    let shown = run(plug, "jobs", "show", "first-upload", "--wait", "30")
+    checkpoint(shown.output)
+    check shown.code == 0
+    check parseJson(shown.output)["status"].getStr() == "succeeded"
+    check fileExists(plug / "data" / "tenants" / "main" / "images" / "first-upload" / "webp" / "thumb.webp")
+
+    # The operator's commands.
+    check parseJson(run(plug, "status").output)["version"].getStr() == "e2e-test"
+    let added = run(plug, "tenant", "add", "shop", "--host", "*.shop.test")
+    checkpoint(added.output)
+    check added.code == 0
+    check parseJson(added.output)["token"].getStr().startsWith("pxt_")
+    check run(plug, "tenant", "add", "shop").code == 2 # no second token by accident
+    check "\"shop\"" in run(plug, "tenant", "list").output
+    check run(plug, "key", "set", "files", """{"path": "pictures"}""", "--tenant", "shop").code == 0
+    check "files" in run(plug, "key", "list", "--tenant", "shop").output
+    check run(plug, "tenant", "suspend", "shop").code == 0
+    check parseJson(run(plug, "tenant", "show", "shop").output)["suspended"].getBool()
+    check run(plug, "tenant", "remove", "shop").code == 0
+    let gone = run(plug, "tenant", "show", "shop")
+    check gone.code == 1 and "tenant not found" in gone.output
+
+    # A tenant's commands.
+    check parseJson(run(plug, "jobs", "list", "--status", "succeeded").output)["jobs"].len == 1
+    let checked = run(plug, "check", "request.json", "--upload-id", "next")
+    checkpoint(checked.output)
+    check checked.code == 0 and "next/webp/large.webp" in checked.output
+    let written = run(plug, "check", "request.json", "--write", "--upload-id", "stored-check")
+    checkpoint(written.output)
+    check written.code == 0 and "every write worked" in written.output
+    check fileExists(plug / "data" / "tenants" / "main" / "images" / "stored-check" / "webp" / "large.webp")
+    # Looking at it, and copying its state, while it runs.
+    let doctor = run(plug, "doctor")
+    checkpoint(doctor.output)
+    check doctor.code == 0
+    for line in ["the service answers on 127.0.0.1:" & $PlugPort, "version e2e-test, 1 tenants",
+                 "can be written to", "readable by its owner only", "Nothing is wrong"]:
+      check line in doctor.output
+    let outside = run(plug, "doctor", "--url", "http://127.0.0.1:" & $PlugPort & "/")
+    checkpoint(outside.output)
+    check "/health answers" in outside.output
+    check "a header of 12 KB gets through" in outside.output
+    let copy = run(plug, "backup", work / "copy.db")
+    checkpoint(copy.output)
+    check copy.code == 0
+    check getFilePermissions(work / "copy.db") == {fpUserRead, fpUserWrite}
+    let restored = openStateDb(work / "copy.db")
+    check restored.loadTenantDocument()["tenants"].hasKey("main")
+    restored.close()
+    check run(plug, "backup", work / "copy.db").code == 2 # never over a file that is there
+    check run(plug, "secret", "set", "second").code == 0
+    check run(plug, "jobs", "forget", "first-upload").code == 0
+
+    service.terminate()
+    check service.waitForExit(5000) == 0
+    service.close()
+
+  test "commands say what they need":
+    let sick = run(plug, "doctor")
+    check sick.code == 1
+    check "no service answers" in sick.output and "1 to fix" in sick.output
+    let down = run(plug, "status")
+    check down.code == 2
+    check "no service answers on 127.0.0.1:" & $PlugPort in down.output
+    createDir(work / "bare")
+    let noToken = run(work / "bare", "jobs", "list")
+    check noToken.code == 2 and "PIXERVER_TENANT_TOKEN" in noToken.output
+    writeFile(work / "bare" / "broken.env", "PIXERVER_PORT=1\nthis is not a setting\n")
+    let broken = run(work / "bare", "--config", "broken.env", "status")
+    check broken.code == 2 and "line 2" in broken.output
+    let missing = run(work / "bare", "--config", "nothing.env", "status")
+    check missing.code == 2 and "nothing.env" in missing.output
+    check run(work / "bare", "serve", "now").code == 2
+
+  test "logs as JSON lines when asked":
+    var env = cleanEnv()
+    env["PIXERVER_LOG_FORMAT"] = "json"
+    let p = startProcess(binary, workingDir = plug, env = env, options = {poStdErrToStdOut})
+    for _ in 0 ..< 200:
+      if run(plug, "healthcheck").code == 0: break
+      waitFor sleepAsync(50)
+    p.terminate()
+    let lines = p.outputStream.readAll().strip().splitLines()
+    check p.waitForExit(5000) == 0
+    p.close()
+    check lines.len >= 3
+    var listening = false
+    for line in lines:
+      checkpoint(line)
+      let entry = parseJson(line)
+      check entry["level"].getStr() in ["info", "warning", "error"]
+      check entry["time"].getStr().endsWith("Z")
+      if entry["message"].getStr().startsWith("listening on http://127.0.0.1:"): listening = true
+    check listening
+    # A port that is taken is said in one line that names the setting.
+    let holder = startProcess(binary, workingDir = plug, env = cleanEnv(), options = {poStdErrToStdOut})
+    for _ in 0 ..< 200:
+      if run(plug, "healthcheck").code == 0: break
+      waitFor sleepAsync(50)
+    var other = cleanEnv()
+    other["PIXERVER_DATA_DIR"] = work / "other-data" # its own database, the same port
+    let second = startProcess(binary, workingDir = plug, env = other, options = {poStdErrToStdOut})
+    let said = second.outputStream.readAll()
+    check second.waitForExit(5000) == 1
+    second.close()
+    holder.terminate()
+    discard holder.waitForExit(5000)
+    holder.close()
+    checkpoint(said)
+    check "could not listen on 127.0.0.1:" & $PlugPort in said and "PIXERVER_PORT" in said
+    check "Traceback" notin said and "unhandled" notin said
+    env["PIXERVER_LOG_FORMAT"] = "xml"
+    let wrong = startProcess(binary, workingDir = plug, env = env, options = {poStdErrToStdOut})
+    check "PIXERVER_LOG_FORMAT must be text or json" in wrong.outputStream.readAll()
+    check wrong.waitForExit(5000) == 2
+    wrong.close()
+
+  test "the environment wins over the settings file":
+    let p = startProcess(binary, workingDir = plug, args = @["status"],
+                         env = {"PIXERVER_PORT": "1", "PATH": getEnv("PATH")}.newStringTable,
+                         options = {poStdErrToStdOut})
+    check "127.0.0.1:1" in p.outputStream.readAll()
+    discard p.waitForExit(10_000)
+    p.close()
+
+  test "the installer installs, updates and removes, and touches only what it says":
+    # A release archive of this very program, as scripts/package.sh makes it.
+    let pack = work / "pack"
+    createDir(pack / "pixerver2")
+    copyFileWithPermissions(binary, pack / "pixerver2" / "pixerver2")
+    let archive = work / "pixerver2-test.tar.gz"
+    check execCmdEx("tar -czf " & quoteShell(archive) & " -C " & quoteShell(pack) & " pixerver2").exitCode == 0
+    removeDir(pack)
+    let home = work / "home"
+    createDir(home)
+    writeFile(home / ".bashrc", "alias ll='ls -l'\n")
+    proc installer(args: string; extra: openArray[(string, string)] = []): tuple[output: string, exitCode: int] =
+      var env = newStringTable({"HOME": home, "SHELL": "/bin/bash", "PATH": getEnv("PATH"),
+                                "PIXERVER_INSTALL_FROM": archive})
+      for (name, value) in extra: env[name] = value
+      execCmdEx("sh " & quoteShell(root / "docs" / "install.sh") & " " & args, env = env)
+    let first = installer("")
+    checkpoint(first.output)
+    check first.exitCode == 0
+    let installed = home / ".local" / "bin" / "pixerver2"
+    check "Installed pixerver2 e2e-test as " & installed in first.output
+    check fileExists(installed)
+    check "alias ll='ls -l'" in readFile(home / ".bashrc")       # what was there stays
+    check (home / ".local" / "bin") in readFile(home / ".bashrc")
+    check (home / ".local" / "bin") in readFile(home / ".profile")
+    let again = installer("")
+    check again.exitCode == 0 and "is installed again" in again.output
+    check readFile(home / ".profile").count("pixerver2 installer") == 1  # one line, however often
+    # The program updates itself with the installer it carries.
+    let p = startProcess(installed, args = ["update", "--from", archive], env = cleanEnv(),
+                         options = {poStdErrToStdOut})
+    let updated = p.outputStream.readAll()
+    check p.waitForExit(60_000) == 0
+    p.close()
+    checkpoint(updated)
+    check "is installed again as " & installed in updated
+    check run(work, "update", "--from", archive).code == 2       # not one the installer put there
+    check installer("", {"PIXERVER_INSTALL_FROM": root / "LICENSE"}).exitCode == 1
+    check installer("--frobnicate").exitCode == 1
+    let removed = installer("--uninstall")
+    checkpoint(removed.output)
+    check removed.exitCode == 0
+    check not fileExists(installed)
+    check readFile(home / ".bashrc") == "alias ll='ls -l'\n"
+
+  test "systemd prints the unit that deploy/ has":
+    let unit = run(work, "systemd", "--bin", "/usr/local/bin/pixerver2")
+    check unit.code == 0
+    check unit.output == readFile(root / "deploy" / "systemd" / "pixerver2.service")
+    let socket = run(work, "systemd", "--socket", "--fastcgi", "--user", "www-data")
+    check "Environment=PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock" in socket.output
+    check "Environment=PIXERVER_PROTOCOL=fastcgi" in socket.output
+    check "User=www-data" in socket.output
+    check "ExecStart=" & binary in socket.output
+    check run(work, "systemd", "--bin", "relative/path").code == 2
+    check run(work, "systemd", "--user", "Bad Name").code == 2
+
+  test "dev sets itself up and prints an upload that works":
+    let devDir = work / "devtry"
+    createDir(devDir)
+    let p = startProcess(binary, workingDir = devDir, args = @["dev"], env = cleanEnv(),
+                         options = {poStdErrToStdOut})
+    var text = ""
+    var token = ""
+    for _ in 0 ..< 400:
+      waitFor sleepAsync(25)
+      if fileExists(devDir / "pixerver2-dev" / "pixerver2.env") and
+          run(devDir / "pixerver2-dev", "healthcheck").code == 0:
+        break
+    p.terminate()
+    text = p.outputStream.readAll()
+    check p.waitForExit(5000) == 0
+    p.close()
+    checkpoint(text)
+    check "Authorization: Bearer ey" in text
+    check "X-Pixerver-Tenant: dev" in text
+    for line in text.splitLines():
+      if "Authorization: Bearer " in line:
+        token = line.split("Bearer ")[1].split('"')[0]
+    let parsed = parseUploadToken(token)
+    check parsed.id.startsWith("try-")
+
 hookServer.close()
 storeServer.close()

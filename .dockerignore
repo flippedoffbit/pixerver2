@@ -5,6 +5,8 @@
 build
 data
 docs
+# the installer, which the program carries for "pixerver2 update"
+!docs/install.sh
 examples
 tests
 /pixerver2

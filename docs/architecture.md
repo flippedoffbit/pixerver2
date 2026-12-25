@@ -30,6 +30,8 @@
 |---|---|
 | `src/pixerver2/server`, `router`, `context`, `multipart` | HTTP layer |
 | `src/pixerver2/service`, `api`, `tenants`, `uploadtoken`, `spec`, `jobs`, `statedb` | the service |
+| `src/pixerver2/setup`, `control`, `logging` | the settings file, `init`, `dev`, `systemd` and `backup`; the commands that talk to a running service, and `doctor`; log lines as text or JSON |
+| `docs/install.sh`, `scripts/deb.sh` | the installer, which the website serves and `pixerver2 update` carries; the Debian package of a release |
 | `src/pixerver2/fastcgi` | the FastCGI records that `server` speaks instead of HTTP when asked to |
 | `deploy/` | files for nginx, Caddy, Docker Compose and systemd, run by `scripts/deploy-test.sh` |
 | `src/pixerver2/pipeline`, `imageops`, `rawimage` | pixels |
@@ -63,6 +65,9 @@ The HTTP server, router and upload handling work without the image service.
   tokens over HTTP on a Unix socket: a base token, which is the request, plus the
   name and the expiry of one upload, signed. There is no port; only programs of
   the same user can connect.
+- `examples/browser/`: `upload.js`, which uploads from a web page with progress and
+  waits for the result, a page that uses it, and `selftest.html`, which a headless
+  browser runs.
 - `examples/csvcheck.nim` (experimental): checks uploaded CSV files and lists the
   problems by line. It can require a token from the token server.
 

@@ -41,7 +41,7 @@ yours.
 
 | Route | |
 |---|---|
-| `POST /v1/requests/check` | [check a request](#check-a-request) without an upload |
+| `POST /v1/requests/check` | [check a request](#check-a-request) without an upload; `?write=true` stores a test picture to prove the storage |
 | `GET /v1/jobs` | its jobs, newest first: `?status=`, `?uploadIdPrefix=`, `?limit=` (50, at most 500), `?before=` for [the next page](#pages) |
 | `GET /v1/jobs/:id` | any of its jobs, by `jobId` or by your `uploadId`; `?wait=` as above |
 | `POST /v1/jobs/:id/cancel` | [end a job](#cancel-try-again-forget) that waits for a worker or for its next attempt |
@@ -50,8 +50,12 @@ yours.
 | `DELETE /v1/jobs/:id` | forget a finished job |
 | `GET /v1/tenant`, `/v1/secrets`, `/v1/limits`, `/v1/keys` | [its settings](configuration.md#what-a-tenant-does-with-its-tenant-token) |
 
-**You, who run the service**, with the admin token: tenants, their tokens and the
-state of the service, under [`/admin/v1`](configuration.md#what-you-do-with-the-admin-token).
+**You, who run the service**, with the admin token: tenants, their tokens, the
+state of the service and `GET /admin/v1/metrics` for Prometheus, under
+[`/admin/v1`](configuration.md#what-you-do-with-the-admin-token).
+
+Every route also has a [command](configuration.md#commands) of the program, such as
+`pixerver2 jobs show avatar-42 --wait 30`.
 
 Requests with an upload token name the tenant in the `X-Pixerver-Tenant` header:
 that is whose secret the signature is checked with. A user can only read: changing
@@ -210,6 +214,22 @@ such as a misspelled `resolutons`, are named in `"ignored"` of the answer. A nam
 is listed twice in `resolutions` or `destinationBackends` of one output is refused,
 here and in an upload: both would write the same file.
 
+To find out whether the storage takes the files, add `?write=true`. The service then
+makes a small test picture and runs the request with it as a real job: every output
+is converted and written through every backend, with your keys.
+
+```sh
+curl -X POST "localhost:8080/v1/requests/check?write=true" -H "Authorization: Bearer pxt_..." -d @request.json
+# 202 {"jobId":"01mant...","uploadId":"pixerver-check-3bf35853","status":"queued","statusUrl":"/v1/jobs/01mant...", "note":"..."}
+```
+
+Poll the job as any other; `passed` and `failed` say what each backend did, with its
+answer. The test files stay in your storage under `pixerver-check-...`, or under the
+`?uploadId=` you gave, which is then used up: the service never deletes or reads
+stored files, so remove them yourself. No callback is sent, and the test picture is
+not kept as an original in the service's private folder. `pixerver2 check FILE
+--write` does all of it and waits for the result.
+
 ### Originals
 
 Every upload is kept, unless the request has `"keepOriginal": false` or the service
@@ -267,6 +287,11 @@ again up to 3 times, after 1, 5 and 30 minutes unless
 is written again. After a backend fails, the rest of its files wait for the retry, so
 a slow one does not hold up the others. Meanwhile, polling shows what is stored so
 far and `nextAttemptAt`. The callback is sent once, with the final result.
+
+A write that the storage refused, such as a 403 for a wrong credential or a 404 for
+a bucket that is not there, is tried again as well, and on purpose: every attempt
+uses your keys as they are at that time. Correct the key, then wait or call
+[retry](#cancel-try-again-forget), and the job completes without a new upload.
 
 When the image itself cannot be read, `error` says why, both lists are empty and there
 is no retry. Under `outputs`, `"temporary": false` marks a failure that trying again

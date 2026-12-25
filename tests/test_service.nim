@@ -1048,6 +1048,41 @@ suite "service end to end":
     check code == 403
     check "upload token" in body["error"].getStr()
 
+  test "a check that writes stores a test picture through every backend of the request":
+    for (key, value) in [("store-dead", %*{"url": "http://127.0.0.1:9/upload/"})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken, $(%*{"value": value}))[0] == 204
+    var spec = baseSpec()
+    spec["backends"]["http:down"] = %*{"configKey": "store-dead"}
+    spec["conversionJobs"][0]["destinationBackends"] = %*["directory", "http:down"]
+    let (code, answer) = call(HttpPost, "/v1/requests/check?write=true", AcmeToken, $spec)
+    checkpoint($answer)
+    check code == 202
+    let id = answer["uploadId"].getStr()
+    check id.startsWith("pixerver-check-")
+    check answer["writes"][0]["key"].getStr().startsWith(id & "/")
+    var report = call(HttpGet, "/v1/jobs/" & id & "?wait=20", AcmeToken)[1]
+    checkpoint($report)
+    # The storage that is not there is named; the others have their file.
+    var stored, refused = 0
+    for o in report["outputs"]:
+      for d in o["destinations"]:
+        if d["backend"].getStr() == "http:down": inc refused
+        elif d["status"].getStr() == "stored": inc stored
+    check stored > 0 and refused > 0
+    check report["reference"] == %*{"check": true}
+    check not report.hasKey("callback") or report["callback"].kind != JObject or
+      not report["callback"].hasKey("url")
+    # With a name of the tenant's own, which then counts as used.
+    var good = baseSpec()
+    good.delete("callbackUrl")
+    good.delete("callbackCredentialsKey")
+    check call(HttpPost, "/v1/requests/check?write=true&uploadId=probe-1", AcmeToken, $good)[0] == 202
+    check waitForJob("probe-1", AcmeToken)["status"].getStr() == "succeeded"
+    check call(HttpPost, "/v1/requests/check?write=true&uploadId=probe-1", AcmeToken, $good)[0] == 409
+    # A request that is wrong is refused before anything is written.
+    good["conversionJobs"][0]["type"] = %"nothing"
+    check call(HttpPost, "/v1/requests/check?write=true", AcmeToken, $good)[0] == 400
+
   test "a request is checked without an upload":
     let (code, answer) = call(HttpPost, "/v1/requests/check?uploadId=shoe-1", AcmeToken, $baseSpec())
     checkpoint($answer)
@@ -1380,6 +1415,40 @@ suite "service end to end":
     check status["limits"]["maxUploadBytes"].getInt() == 100 * 1024 * 1024
     check status["stateDatabase"].getBool()
     check call(HttpGet, "/admin/v1/status", token)[0] == 401
+
+  test "metrics are the operator's, in the format Prometheus reads":
+    proc metrics(bearer: string; tenant = ""): (int, string) =
+      let client = newAsyncHttpClient()
+      try:
+        client.headers = newHttpHeaders({"Authorization": "Bearer " & bearer})
+        if tenant.len > 0: client.headers["X-Pixerver-Tenant"] = tenant
+        let resp = waitFor client.get(Base & "/admin/v1/metrics")
+        (resp.code.int, waitFor resp.body)
+      finally:
+        client.close()
+    let before = metrics(AdminToken)
+    check before[0] == 200
+    proc value(text, name: string): int =
+      for line in text.splitLines():
+        if line.startsWith(name & " "): return parseInt(line.split(' ')[^1])
+      -1
+    check "# TYPE pixerver2_jobs_total counter" in before[1]
+    check value(before[1], "pixerver2_workers") == 2
+    check value(before[1], "pixerver2_uploads_total") > 0
+    check value(before[1], "pixerver2_jobs_total{status=\"succeeded\"}") > 0
+    check value(before[1], "pixerver2_writes_total{result=\"failed\"}") > 0
+    let (code, accepted) = submit(AcmeToken, gradientJpeg(16, 16), baseSpec())
+    check code == 202
+    discard waitForCallback(accepted["uploadId"].getStr(), AcmeToken)
+    let after = metrics(AdminToken)[1]
+    for name in ["pixerver2_uploads_total", "pixerver2_jobs_total{status=\"succeeded\"}",
+                 "pixerver2_callbacks_total{result=\"delivered\"}"]:
+      checkpoint(name)
+      check value(after, name) > value(before[1], name) # at least this one; an earlier job may end too
+    check value(after, "pixerver2_upload_bytes_total") > value(before[1], "pixerver2_upload_bytes_total")
+    # The other two credentials are refused.
+    check metrics(AcmeToken)[0] == 401
+    check metrics(mint(AcmeToken, baseSpec()), tenant = "acme")[0] == 401
 
   test "keys and jobs are isolated per tenant":
     # beta has no keys, so acme's key names do not resolve for it

@@ -1,9 +1,10 @@
 # pixerver2 as a systemd service, for a web server on the same machine.
+# Written by 'pixerver2 systemd'; run that again in place of editing this.
 #
 #   install -m 755 pixerver2 /usr/local/bin/pixerver2
 #   useradd --system --user-group --shell /usr/sbin/nologin pixerver
 #   install -m 600 /dev/null /etc/pixerver2.env     # then: PIXERVER_ADMIN_TOKEN=...
-#   cp deploy/systemd/pixerver2.service /etc/systemd/system/
+#   /usr/local/bin/pixerver2 systemd > /etc/systemd/system/pixerver2.service
 #   systemctl daemon-reload && systemctl enable --now pixerver2
 #
 # Checked with systemd-analyze verify; see docs/deploying.md for what was run.
@@ -21,10 +22,8 @@ Group=pixerver
 EnvironmentFile=/etc/pixerver2.env
 Environment=PIXERVER_DATA_DIR=/var/lib/pixerver2
 Environment=PIXERVER_HOST=127.0.0.1
-# For a Unix socket in place of the port, and FastCGI in place of HTTP:
-#Environment=PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock
-#Environment=PIXERVER_SOCKET_MODE=660
-#Environment=PIXERVER_PROTOCOL=fastcgi
+# For a Unix socket in place of the port: pixerver2 systemd --socket
+# For FastCGI in place of HTTP: pixerver2 systemd --fastcgi
 ExecStart=/usr/local/bin/pixerver2
 Restart=on-failure
 RestartSec=2

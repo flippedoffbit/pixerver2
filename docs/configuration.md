@@ -1,8 +1,34 @@
 # Configuration
 
-The service is configured with environment variables. You onboard
-[tenants](#tenants) through the admin API, and each tenant manages its own signing
-secrets and storage settings.
+The service is configured with environment variables, which can come from a
+[settings file](#the-settings-file). You onboard [tenants](#tenants) through the
+admin API or with [the program itself](#commands), and each tenant manages its own
+signing secrets and storage settings.
+
+## The settings file
+
+A file of `NAME=value` lines, the form that systemd's `EnvironmentFile` and Docker's
+`--env-file` also read. The service and every command look for it in this order and
+read the first that is there:
+
+1. `pixerver2 --config FILE ...`
+2. the file named in `PIXERVER_CONFIG`
+3. `pixerver2.env` in the current folder
+4. `/etc/pixerver2.env`, when this user may read it
+
+```sh
+# pixerver2.env
+PIXERVER_HOST=127.0.0.1
+PIXERVER_PORT=8080
+PIXERVER_DATA_DIR=/var/lib/pixerver2
+PIXERVER_ADMIN_TOKEN=...
+```
+
+A variable that is set in the environment wins over the file, so one setting can be
+changed for one start. Lines that start with `#` are comments, quotes around a value
+are dropped, and a line that is not `NAME=value` stops the start with its line
+number. `pixerver2 init` writes such a file, readable by you only, since it holds
+the admin token. At its start the service says which file it read.
 
 ## Environment variables
 
@@ -52,6 +78,24 @@ with a message that names the variable, instead of being replaced silently.
 | `PIXERVER_MAX_PENDING_PER_TENANT` | half of the above | the same for one tenant, 1 to 10000000 | stops one tenant from filling the queue for all. With a single tenant, set it to the same number |
 | `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored or a callback was not delivered, each 0 to 10080; `off` for none | more or longer waits when your storage has long outages; `off` when your backend would rather hear of a failure at once and send the upload again |
 
+### What it tells you
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_LOG_FORMAT` | `text` | `json` prints every log line as one JSON object with `time`, `level` (`info`, `warning`, `error`) and `message` | a log collector such as Loki, CloudWatch or Datadog that parses JSON and filters by level |
+
+The numbers are in [`GET /admin/v1/metrics`](#metrics-logs-and-backups).
+
+### For the commands
+
+Read by the [commands](#commands) of the program, not by the service.
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_CONFIG` | unset | the [settings file](#the-settings-file) to read | the file is neither in the current folder nor `/etc/pixerver2.env`, and you don't want to pass `--config` each time |
+| `PIXERVER_TENANT` | unset | the tenant that `key`, `token` and `check` mean when `--tenant` is left out | you manage one tenant from this terminal; `init` writes it for the first tenant |
+| `PIXERVER_TENANT_TOKEN` | unset | the tenant token that `secret`, `jobs` and `check` use | the same; keep it out of files that others can read |
+
 ### Hardware encoding and the token command
 
 | Variable | Default | What it does | Why you would change it |
@@ -93,7 +137,11 @@ as SHA-256 only.
   neither loses nor hurries a retry. When no further attempt can follow, writes
   that were only put off because an earlier one failed are tried once before the
   job is final. A broken image or a
-  refused address is not tried again. This needs the state database.
+  refused address is not tried again. A write that the storage refused, such as a
+  403 for a wrong key or a bucket that does not exist, is tried again on purpose:
+  each attempt uses the tenant's keys as they are then, so correcting the key
+  completes the job without a new upload. `pixerver2 check --write` finds such a
+  mistake before any user does. This needs the state database.
 - The report stays in the database for `PIXERVER_JOB_RETENTION_DAYS`, readable
   with the tenant token or the upload token of that job, also when its callback
   could not be delivered.
@@ -112,6 +160,66 @@ volume as the state database, keeping one takes no second write.
 The in-memory copy serves requests, so run a single replica per database; a
 second service on the same database refuses to start. To use several, give each
 its own database and route each tenant to a fixed one.
+
+## Commands
+
+The program that runs the service also sets it up and manages it. Each command
+talks to the service of this machine, on `PIXERVER_SOCKET` or
+`127.0.0.1:PIXERVER_PORT`, with the credential from the settings file or the
+environment, and prints what the API answered. The exit code is 0 when it worked,
+1 when the service refused, 2 for wrong usage. `pixerver2 COMMAND --help` explains
+each.
+
+| Command | Credential | What it does |
+|---|---|---|
+| `init [--dir DIR] [--tenant NAME] [--port N]` | none | sets a folder up: `pixerver2.env` with a new admin token, a first tenant with its token, signing secret and a `files` key, and a sample `request.json`. Refuses a folder that is set up already |
+| `dev` | none | sets up `./pixerver2-dev`, starts, and prints an upload command with a token that works |
+| `systemd [--user] [--env] [--socket] [--fastcgi]` | none | prints a systemd unit for this program; `deploy/systemd/pixerver2.service` is its output |
+| `status` | admin token | what `GET /admin/v1/status` says |
+| `tenant list`, `add NAME [--host H]`, `show`, `suspend`, `resume`, `remove`, `token`, `revoke` | admin token | onboard and manage tenants; `add` and `token` print a tenant token once |
+| `key list`, `set NAME JSON`, `remove NAME` (`--tenant`) | admin token | a tenant's storage settings |
+| `secret set ID [SECRET]`, `remove ID` | tenant token | signing secrets |
+| `jobs list`, `show ID [--wait N]`, `retry`, `cancel`, `callback`, `forget` | tenant token | the tenant's jobs |
+| `check FILE [--upload-id ID] [--write]` | tenant token | what a request would do; with `--write` it [stores a test picture](api.md#check-a-request) and waits for the report |
+| `token` | signing secret | signs an upload token, as a tenant's backend does |
+| `doctor [--url URL]` | admin token, if set | looks at this setup and says what is wrong |
+| `backup FILE` | none; reads the database | a consistent copy of the state database |
+| `update [--version X.Y.Z] [--from ARCHIVE]` | none | replaces this program with the latest release, checked against its checksums, through the installer it carries. For a program that the installer put there; a running service keeps the old one until restarted |
+| `healthcheck`, `version`, `formats`, `hardware`, `convert` | none | |
+
+## Metrics, logs and backups
+
+`GET /admin/v1/metrics` answers in the text format that Prometheus reads. In the
+scrape job, set the metrics path to `/admin/v1/metrics` and the admin token as the
+bearer credentials.
+
+| Metric | |
+|---|---|
+| `pixerver2_jobs_pending`, `pixerver2_jobs_pending_limit` | jobs that wait or run, and `PIXERVER_MAX_PENDING_JOBS`. Near the limit, uploads are about to get 503: add workers or a faster machine |
+| `pixerver2_jobs_waiting_for_retry` | jobs between two attempts; a number that stays up means a storage is failing |
+| `pixerver2_jobs_total{status}` | ended jobs: `succeeded`, `partial`, `failed` |
+| `pixerver2_writes_total{result}` | files of ended jobs: `stored`, `failed` |
+| `pixerver2_job_retries_total` | further attempts that were scheduled |
+| `pixerver2_callbacks_total{result}` | callbacks: `delivered`, `failed` (given up) |
+| `pixerver2_uploads_total`, `pixerver2_upload_bytes_total` | accepted uploads |
+| `pixerver2_workers`, `pixerver2_tenants`, `pixerver2_start_time_seconds`, `pixerver2_build_info{version}` | |
+
+Counters start at zero with every start of the service, as Prometheus expects.
+
+`pixerver2 doctor` checks what usually goes wrong: that the settings are found, the
+data folder can be written to and has room, the state database is readable by its
+owner only, certificate authorities for outbound HTTPS are there, and the service
+answers. With `--url https://uploads.example.com` it also asks through your web
+server, as a user would: that `/health` answers, that a header of 12 KB gets
+through (upload tokens are that large; nginx refuses them unless told otherwise),
+and that `/admin/` is closed from where you are. It exits 1 when something has to
+be fixed.
+
+`pixerver2 backup FILE` writes a copy of the state database while the service runs:
+tenants, their tokens, signing secrets and keys, job reports and the queue, at one
+consistent moment. It never replaces a file, and the copy is readable by you only.
+Uploads that wait for their job are not in it, and neither are stored files. To
+restore, stop the service and put the copy in place of `pixerver.db`.
 
 ## Behind HTTPS
 
@@ -196,6 +304,7 @@ curl -X PUT localhost:8080/v1/keys/s3-creds -H "$TENANT" \
 | Route | |
 |---|---|
 | `GET /admin/v1/status` | the version, the output types of this build, worker threads, jobs pending and waiting for a retry, and the limits in force |
+| `GET /admin/v1/metrics` | the same numbers and counters since the start, [for Prometheus](#metrics-logs-and-backups) |
 | `GET /admin/v1/tenants` | every tenant: whether it is suspended, how many tokens, secrets and keys it has, and its pending jobs |
 | `PUT /admin/v1/tenants/:tenant` | create the tenant and get its first tenant token, or change `{"allowedHosts", "suspended"}`. What is left out stays as it is; `"allowedHosts": []` clears the list |
 | `GET /admin/v1/tenants/:tenant` | suspended or not, allowed hosts, limits, and the names of its tokens, secrets and keys |

@@ -1,7 +1,7 @@
 name: Release
 
-# A tag such as v0.2.0 builds, tests and publishes the downloads. The version
-# in pixerver2.nimble has to match. Starting it by hand builds and tests the
+# A tag such as v0.2.0 builds, tests and publishes the downloads, the Debian
+# packages and the container image. The version in pixerver2.nimble has to match. Starting it by hand builds and tests the
 # same programs without publishing. HEIC is left out; see docs/building.md.
 
 on:
@@ -37,10 +37,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: x64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { arch: x64, deb: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, deb: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,10 +62,26 @@ jobs:
           ./pixerver2 formats
           ./pixerver2 convert "$GITHUB_WORKSPACE/docs/assets/generator-light.webp" a.avif b.jxl c.jpg d.png e.qoi --width 300
       - run: scripts/package.sh "$RUNNER_TEMP/pixerver2" pixerver2-linux-${{ matrix.arch }}
+      - name: Debian package
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' pixerver2.nimble)
+          scripts/deb.sh "$RUNNER_TEMP/pixerver2" "$version" ${{ matrix.deb }}
+          dpkg-deb -c build/dist/*.deb
+      - name: Push the image for this processor
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/$GITHUB_REPOSITORY:${GITHUB_REF_NAME#v}-${{ matrix.arch }}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag pixerver2:latest "$image"
+          docker push "$image"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pixerver2-linux-${{ matrix.arch }}
-          path: build/dist/*.tar.gz
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.deb
           if-no-files-found: error
 
   macos:
@@ -110,6 +129,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -121,16 +141,28 @@ jobs:
         run: |
           cd dist
           [ "$(ls *.tar.gz | wc -l)" -eq 3 ]
-          sha256sum *.tar.gz > SHA256SUMS
+          [ "$(ls *.deb | wc -l)" -eq 2 ]
+          sha256sum *.tar.gz *.deb > SHA256SUMS
           cat > ../notes.md <<'EOF'
           | Download | For |
           |---|---|
           | `pixerver2-linux-x64.tar.gz` | Linux on Intel and AMD, any distribution |
           | `pixerver2-linux-arm64.tar.gz` | Linux on 64-bit ARM, any distribution |
           | `pixerver2-macos-arm64.tar.gz` | macOS 13 or newer on Apple silicon |
+          | `pixerver2_*_amd64.deb`, `pixerver2_*_arm64.deb` | Debian and Ubuntu: installs the program and its systemd service |
+          | `ghcr.io/flippedoffbit/pixerver2` | the container image, for both processors |
 
-          Unpack and run `./pixerver2`. HEIC input (iPhone photos) is not included; [build it yourself](https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md#heic) for that. `SHA256SUMS` has the checksums.
+          Unpack and run `./pixerver2`, or let the [installer](https://flippedoffbit.github.io/pixerver2/install.sh) do it. HEIC input (iPhone photos) is not included; [build it yourself](https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md#heic) for that. `SHA256SUMS` has the checksums.
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "pixerver2 ${GITHUB_REF_NAME#v}" --notes-file ../notes.md --generate-notes \
-            *.tar.gz SHA256SUMS
+            *.tar.gz *.deb SHA256SUMS
+      - name: One image name for both processors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/$GITHUB_REPOSITORY
+          version=${GITHUB_REF_NAME#v}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" \
+            "$image:$version-x64" "$image:$version-arm64"

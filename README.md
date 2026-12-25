@@ -60,6 +60,20 @@ curl -fsSL https://github.com/flippedoffbit/pixerver2/releases/latest/download/p
 pixerver2/pixerver2 convert photo.jpg photo.avif
 ```
 
+**Or install it** with one command. It picks the download for your machine, checks
+it, puts it in `~/.local/bin` and adds that to your PATH:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh
+```
+
+Run again, it updates; so does `pixerver2 update`. As root on a Linux machine with
+systemd it also sets the service up, with a user of its own and a new admin token.
+`... | sh -s -- --uninstall` removes the program and the PATH line.
+
+Releases newer than 0.1.3 also have Debian packages and a container image,
+`ghcr.io/flippedoffbit/pixerver2`.
+
 > [!NOTE]
 > Downloads leave out HEIC, for [license and patent reasons](docs/building.md#heic).
 > Building it yourself is recommended: you get HEIC, which iPhone photos need,
@@ -98,6 +112,33 @@ build/pixerver2 formats        # what this build reads and writes
 ```
 
 ### Run the service
+
+To try it, one command sets up a folder, starts, and prints an upload that works:
+
+```sh
+build/pixerver2 dev
+```
+
+To set it up for real, `init` writes the settings with a new admin token, onboards
+a first tenant and prints the three commands of a first upload:
+
+```sh
+mkdir pixerver && cd pixerver
+pixerver2 init      # pixerver2.env, data/, request.json
+pixerver2           # starts with the settings of this folder
+```
+
+The same program then manages the running service, with no curl and no API docs:
+
+```sh
+pixerver2 tenant add shop          # onboard a client; prints its tenant token once
+pixerver2 check request.json --write   # really store a test picture where the request says
+pixerver2 jobs list --status failed
+pixerver2 doctor                   # what is wrong with this setup, in words
+pixerver2 systemd > /etc/systemd/system/pixerver2.service
+```
+
+Or by hand, with only an environment variable:
 
 ```sh
 export PIXERVER_ADMIN_TOKEN=$(openssl rand -hex 24)
