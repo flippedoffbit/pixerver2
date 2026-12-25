@@ -54,6 +54,7 @@ const Version* = NimblePkgVersion
 
 import pixerver2/api
 import pixerver2/cli
+import pixerver2/control
 import pixerver2/fastcgi
 from pixerver2/imagecodecs/avif import tryHardware
 from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit, decodeLimitNote
@@ -62,18 +63,37 @@ import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
 import pixerver2/jobs
 import pixerver2/server
+import pixerver2/setup
 import pixerver2/statedb
 import pixerver2/tenants
 import pixerver2/tokencli
 
 const Usage = """
-usage: pixerver2 [serve]              run the service (configured by PIXERVER_* variables)
-       pixerver2 convert IN OUT...    convert image files (--help lists the options)
-       pixerver2 token REQUEST.json   sign an upload token (--help lists the options)
-       pixerver2 formats              list the image formats this build reads and writes
-       pixerver2 hardware             try the experimental hardware encoders
-       pixerver2 healthcheck          exit 0 when the local service is healthy
-       pixerver2 version
+usage: pixerver2 [--config FILE] COMMAND
+
+Getting started
+  init                  set a folder up: settings, a first tenant, a request to start from
+  dev                   try it: sets ./pixerver2-dev up, starts, and prints an upload that works
+  systemd               print a systemd unit for this program
+
+Running
+  serve                 run the service (the default); settings are PIXERVER_* variables,
+                        from the environment or a settings file
+  healthcheck           exit 0 when the service of this machine is healthy
+  status                version, queue and limits of the running service
+  tenant, key           the operator's: onboard tenants, set their storage keys
+  secret, jobs, check   a tenant's: signing secrets, its jobs, check a request
+                        ('pixerver2 tenant --help' lists all of these)
+
+Without a service
+  convert IN OUT...     convert image files (--help lists the options)
+  token REQUEST.json    sign an upload token (--help lists the options)
+  formats               the image formats this build reads and writes
+  hardware              try the experimental hardware encoders
+  version
+
+The settings file is --config FILE, else $PIXERVER_CONFIG, else pixerver2.env in
+the current folder, else /etc/pixerver2.env. The environment wins over it.
 """
 
 proc envInt(name: string; default: int): int =
@@ -138,29 +158,55 @@ when defined(posix):
     exitnow(0)
 
 proc runService*() =
-  if paramCount() >= 1:
-    case paramStr(1)
-    of "healthcheck":
-      quit(healthcheck())
-    of "convert":
-      quit(runConvert(commandLineParams()[1 .. ^1]))
-    of "token":
-      quit(runToken(commandLineParams()[1 .. ^1]))
-    of "formats":
-      printFormats()
-      quit(0)
-    of "hardware":
-      quit(if tryHardware(): 0 else: 1)
-    of "serve":
-      discard
+  var args = commandLineParams()
+  var settings = ""
+  var afterStart = ""
+  try:
+    settings = findSettings(args)
+    let command = if args.len > 0: args[0] else: "serve"
+    let rest = if args.len > 1: args[1 .. ^1] else: @[]
+    # These explain or set things up: they must work before any settings do.
+    case command
     of "help", "--help", "-h":
       stdout.write Usage
       quit(0)
     of "version", "--version":
       echo "pixerver2 ", Version
       quit(0)
+    of "init":
+      quit(runInit(rest))
+    of "systemd":
+      quit(runSystemd(rest))
+    of "dev":
+      if rest.len > 0: quit("usage: pixerver2 dev", 2)
+      afterStart = prepareDev()
+      settings = getEnv("PIXERVER_CONFIG")
     else:
-      quit("unknown command: " & paramStr(1) & "\n" & Usage, 2)
+      if settings.len > 0:
+        discard loadSettings(settings)
+    case command
+    of "healthcheck":
+      quit(healthcheck())
+    of "convert":
+      quit(runConvert(rest))
+    of "token":
+      quit(runToken(rest))
+    of "formats":
+      printFormats()
+      quit(0)
+    of "hardware":
+      quit(if tryHardware(): 0 else: 1)
+    of "status", "tenant", "key", "secret", "jobs", "check":
+      quit(runControl(command, rest))
+    of "serve", "dev":
+      if command == "serve" and rest.len > 0:
+        quit("pixerver2 serve takes no arguments; settings are PIXERVER_* variables\n" & Usage, 2)
+    else:
+      quit("unknown command: " & command & "\n" & Usage, 2)
+  except SetupError as e:
+    quit("pixerver2: " & e.msg, 2)
+  if settings.len > 0:
+    echo "pixerver2: settings from ", settings
 
   when defined(posix):
     discard signal(SIGTERM, onTerminate)
@@ -272,6 +318,8 @@ proc runService*() =
   mountApi(s, app)
   echo "pixerver2: ", workers, " workers, data in ", dataDir,
     (if HeicSupported: "" else: ", built without HEIC input")
+  if afterStart.len > 0:
+    echo afterStart
   when defined(posix):
     asyncCheck stopOnRequest(manager)
   waitFor s.start()

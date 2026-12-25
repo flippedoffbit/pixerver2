@@ -1,0 +1,304 @@
+## The operator's and a tenant's commands: `pixerver2 status`, `tenant`, `key`,
+## `secret`, `jobs` and `check`. Each is one call to the routes in api.nim on
+## the service of this machine, with the credential that the route asks for:
+## PIXERVER_ADMIN_TOKEN or PIXERVER_TENANT_TOKEN. Nothing here can do what the
+## API cannot.
+
+import std/[json, nativesockets, net, os, strutils, uri]
+
+import pixerver2/fastcgi
+
+const ControlUsage* = """
+usage: pixerver2 status                          the service: version, queue, limits
+       pixerver2 tenant list
+       pixerver2 tenant add NAME [--host PATTERN]...   onboard; prints its tenant token once
+       pixerver2 tenant show|suspend|resume|remove NAME
+       pixerver2 tenant token NAME               one more tenant token, printed once
+       pixerver2 tenant revoke NAME TOKEN_ID
+       pixerver2 key list|set NAME VALUE|remove NAME  [--tenant NAME]
+       pixerver2 secret set ID [SECRET] | remove ID
+       pixerver2 jobs list [--status S] [--prefix P] [--limit N]
+       pixerver2 jobs show ID [--wait SECONDS]
+       pixerver2 jobs retry|cancel|callback|forget ID
+       pixerver2 check REQUEST.json [--upload-id ID] [--write]
+
+They ask the service on this machine, on PIXERVER_SOCKET or PIXERVER_PORT.
+'status', 'tenant' and 'key' are the operator's and use PIXERVER_ADMIN_TOKEN;
+'secret', 'jobs' and 'check' are a tenant's and use PIXERVER_TENANT_TOKEN.
+A VALUE that is JSON, such as '{"path": "images"}', is stored as JSON.
+"""
+
+type
+  ControlError = object of CatchableError
+  Reply = tuple[code: int, body: string]
+
+proc fail(msg: string) {.noreturn.} =
+  raise newException(ControlError, msg)
+
+proc where(): string =
+  let path = getEnv("PIXERVER_SOCKET").strip()
+  if path.len > 0: path else: "127.0.0.1:" & getEnv("PIXERVER_PORT", "8080")
+
+proc call(meth, target, token: string; body = ""; timeoutMs = 10_000): Reply =
+  let path = getEnv("PIXERVER_SOCKET").strip()
+  var sock: Socket
+  try:
+    try:
+      if path.len > 0:
+        when defined(posix):
+          sock = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM, nativesockets.IPPROTO_NONE)
+          sock.connectUnix(path)
+        else:
+          fail("Unix sockets are not available here")
+      else:
+        var port = 0
+        try: port = parseInt(getEnv("PIXERVER_PORT", "8080").strip())
+        except ValueError: discard
+        if port notin 1 .. 65535:
+          fail("PIXERVER_PORT must be between 1 and 65535")
+        sock = newSocket()
+        sock.connect("127.0.0.1", Port(port), timeout = 3000)
+    except OSError, TimeoutError:
+      fail("no service answers on " & where() & ". Start it with 'pixerver2', or set " &
+        "PIXERVER_PORT or PIXERVER_SOCKET to where it listens (the settings file has them)")
+    var headers = @[("Authorization", "Bearer " & token)]
+    if body.len > 0:
+      headers.add ("Content-Type", "application/json")
+    try:
+      if getEnv("PIXERVER_PROTOCOL").strip().toLowerAscii() == "fastcgi":
+        let reply = sock.fastcgiCall(meth, target, headers, body, timeoutMs = timeoutMs)
+        return (reply.code, reply.body)
+      var request = meth & " " & target & " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+      for (name, value) in headers:
+        request.add name & ": " & value & "\r\n"
+      request.add "Content-Length: " & $body.len & "\r\n\r\n" & body
+      sock.send(request)
+      var answer = ""
+      while true:
+        let part = sock.recv(65536, timeout = timeoutMs)
+        if part.len == 0: break
+        answer.add part
+      let headEnd = answer.find("\r\n\r\n")
+      let status = answer.split(' ', maxsplit = 2)
+      if headEnd < 0 or status.len < 2:
+        fail("what answers on " & where() & " is not pixerver2 over HTTP; with FastCGI, set PIXERVER_PROTOCOL=fastcgi")
+      try: result.code = parseInt(status[1])
+      except ValueError: fail("what answers on " & where() & " is not pixerver2 over HTTP")
+      result.body = answer[headEnd + 4 .. ^1]
+    except OSError, TimeoutError, FastcgiError:
+      fail("the service on " & where() & " did not answer: " & getCurrentExceptionMsg())
+  finally:
+    if sock != nil: sock.close()
+
+proc credential(name, forWhat: string): string =
+  result = getEnv(name).strip()
+  if result.len == 0:
+    fail(forWhat & " needs " & name & ": set it in the environment or in the settings file" &
+      (if name == "PIXERVER_TENANT_TOKEN": "; 'pixerver2 tenant add NAME' or 'pixerver2 tenant token NAME' prints one"
+       else: ", to the value the service was started with"))
+
+proc show(reply: Reply): int =
+  ## Prints the answer; 0 for success.
+  var node: JsonNode
+  try: node = parseJson(reply.body)
+  except JsonParsingError, ValueError: node = nil
+  if reply.code in 200 .. 299:
+    if node != nil: echo node.pretty()
+    elif reply.body.strip().len > 0: echo reply.body.strip()
+    else: echo "done"
+    return 0
+  let message =
+    if node != nil and node.kind == JObject and node.hasKey("error"): node["error"].getStr()
+    else: reply.body.strip()
+  stderr.writeLine "pixerver2: " & (if message.len > 0: message else: "the service answered " & $reply.code) &
+    (if reply.code == 404 and message == "Not Found":
+       " (the admin API is off: the service was started without PIXERVER_ADMIN_TOKEN)" else: "")
+  if node != nil and node.kind == JObject and node.len > 1:
+    stderr.writeLine node.pretty()
+  1
+
+proc seg(text: string): string = encodeUrl(text, usePlus = false)
+
+type Options = object
+  words: seq[string]
+  named: seq[(string, string)]
+
+proc parse(args: seq[string]; valued: openArray[string]; flags: openArray[string] = []): Options =
+  var i = 0
+  while i < args.len:
+    let arg = args[i]
+    inc i
+    if arg.startsWith("--") and arg.len > 2:
+      let eq = arg.find('=')
+      let name = if eq > 0: arg[0 ..< eq] else: arg
+      if name in flags:
+        result.named.add (name, "true")
+      elif name notin valued:
+        fail("unknown option " & name)
+      elif eq > 0:
+        result.named.add (name, arg[eq + 1 .. ^1])
+      elif i < args.len:
+        result.named.add (name, args[i])
+        inc i
+      else:
+        fail(name & " needs a value")
+    else:
+      result.words.add arg
+
+proc get(o: Options; name: string; default = ""): string =
+  result = default
+  for (key, value) in o.named:
+    if key == name: result = value
+
+proc all(o: Options; name: string): seq[string] =
+  for (key, value) in o.named:
+    if key == name: result.add value
+
+proc need(o: Options; count: int; usage: string) =
+  if o.words.len != count:
+    fail("usage: pixerver2 " & usage)
+
+proc tenantCommand(args: seq[string]): int =
+  let o = parse(args, ["--host"])
+  if o.words.len == 0: fail("usage: pixerver2 tenant list|add|show|suspend|resume|remove|token|revoke ...")
+  let admin = credential("PIXERVER_ADMIN_TOKEN", "'pixerver2 tenant'")
+  let base = "/admin/v1/tenants"
+  case o.words[0]
+  of "list":
+    o.need(1, "tenant list")
+    show call("GET", base, admin)
+  of "add":
+    o.need(2, "tenant add NAME [--host PATTERN]...")
+    var body = newJObject()
+    if o.all("--host").len > 0: body["allowedHosts"] = %o.all("--host")
+    let existing = call("GET", base & "/" & seg(o.words[1]), admin)
+    if existing.code == 200:
+      fail("the tenant '" & o.words[1] & "' exists already; 'pixerver2 tenant token " & o.words[1] &
+        "' prints one more token for it")
+    show call("PUT", base & "/" & seg(o.words[1]), admin, $body)
+  of "show":
+    o.need(2, "tenant show NAME")
+    show call("GET", base & "/" & seg(o.words[1]), admin)
+  of "suspend", "resume":
+    o.need(2, "tenant " & o.words[0] & " NAME")
+    let existing = call("GET", base & "/" & seg(o.words[1]), admin)
+    if existing.code != 200: return show existing
+    show call("PUT", base & "/" & seg(o.words[1]), admin, $(%*{"suspended": o.words[0] == "suspend"}))
+  of "remove":
+    o.need(2, "tenant remove NAME")
+    show call("DELETE", base & "/" & seg(o.words[1]), admin)
+  of "token":
+    o.need(2, "tenant token NAME")
+    show call("POST", base & "/" & seg(o.words[1]) & "/tokens", admin)
+  of "revoke":
+    o.need(3, "tenant revoke NAME TOKEN_ID")
+    show call("DELETE", base & "/" & seg(o.words[1]) & "/tokens/" & seg(o.words[2]), admin)
+  else:
+    fail("unknown: pixerver2 tenant " & o.words[0])
+
+proc keyCommand(args: seq[string]): int =
+  let o = parse(args, ["--tenant"])
+  if o.words.len == 0: fail("usage: pixerver2 key list|set NAME VALUE|remove NAME [--tenant NAME]")
+  let admin = credential("PIXERVER_ADMIN_TOKEN", "'pixerver2 key'")
+  let tenant = o.get("--tenant", getEnv("PIXERVER_TENANT").strip())
+  if tenant.len == 0:
+    fail("which tenant? Add --tenant NAME, or set PIXERVER_TENANT")
+  let base = "/admin/v1/tenants/" & seg(tenant) & "/keys"
+  case o.words[0]
+  of "list":
+    o.need(1, "key list [--tenant NAME]")
+    show call("GET", base, admin)
+  of "set":
+    o.need(3, "key set NAME VALUE [--tenant NAME]")
+    var value: JsonNode
+    try:
+      value = parseJson(o.words[2])
+      if value.kind notin {JObject, JArray}: value = %o.words[2]
+    except JsonParsingError, ValueError:
+      if o.words[2].strip().startsWith("{") or o.words[2].strip().startsWith("["):
+        fail("the value starts like JSON but is not: " & getCurrentExceptionMsg())
+      value = %o.words[2]
+    show call("PUT", base & "/" & seg(o.words[1]), admin, $(%*{"value": value}))
+  of "remove":
+    o.need(2, "key remove NAME [--tenant NAME]")
+    show call("DELETE", base & "/" & seg(o.words[1]), admin)
+  else:
+    fail("unknown: pixerver2 key " & o.words[0])
+
+proc secretCommand(args: seq[string]): int =
+  let o = parse(args, [])
+  if o.words.len == 0: fail("usage: pixerver2 secret set ID [SECRET] | remove ID")
+  let token = credential("PIXERVER_TENANT_TOKEN", "'pixerver2 secret'")
+  case o.words[0]
+  of "set":
+    if o.words.len notin 2 .. 3: fail("usage: pixerver2 secret set ID [SECRET]")
+    show call("PUT", "/v1/secrets/" & seg(o.words[1]), token,
+              if o.words.len == 3: $(%*{"secret": o.words[2]}) else: "")
+  of "remove":
+    o.need(2, "secret remove ID")
+    show call("DELETE", "/v1/secrets/" & seg(o.words[1]), token)
+  else:
+    fail("unknown: pixerver2 secret " & o.words[0])
+
+proc jobsCommand(args: seq[string]): int =
+  let o = parse(args, ["--status", "--prefix", "--limit", "--wait"])
+  if o.words.len == 0: fail("usage: pixerver2 jobs list|show|retry|cancel|callback|forget ...")
+  let token = credential("PIXERVER_TENANT_TOKEN", "'pixerver2 jobs'")
+  case o.words[0]
+  of "list":
+    o.need(1, "jobs list [--status S] [--prefix P] [--limit N]")
+    var query: seq[string]
+    for (option, name) in [("--status", "status"), ("--prefix", "uploadIdPrefix"), ("--limit", "limit")]:
+      if o.get(option).len > 0: query.add name & "=" & seg(o.get(option))
+    show call("GET", "/v1/jobs" & (if query.len > 0: "?" & query.join("&") else: ""), token)
+  of "show":
+    o.need(2, "jobs show ID [--wait SECONDS]")
+    var wait = 0
+    if o.get("--wait").len > 0:
+      try: wait = parseInt(o.get("--wait"))
+      except ValueError: fail("--wait must be a number of seconds")
+      if wait notin 0 .. 60: fail("--wait must be between 0 and 60")
+    show call("GET", "/v1/jobs/" & seg(o.words[1]) & (if wait > 0: "?wait=" & $wait else: ""), token,
+              timeoutMs = (wait + 10) * 1000)
+  of "retry", "cancel", "callback":
+    o.need(2, "jobs " & o.words[0] & " ID")
+    show call("POST", "/v1/jobs/" & seg(o.words[1]) & "/" & o.words[0], token)
+  of "forget":
+    o.need(2, "jobs forget ID")
+    show call("DELETE", "/v1/jobs/" & seg(o.words[1]), token)
+  else:
+    fail("unknown: pixerver2 jobs " & o.words[0])
+
+proc checkCommand(args: seq[string]): int =
+  let o = parse(args, ["--upload-id"], ["--write"])
+  o.need(1, "check REQUEST.json [--upload-id ID] [--write]")
+  let token = credential("PIXERVER_TENANT_TOKEN", "'pixerver2 check'")
+  var request: string
+  try:
+    request = if o.words[0] == "-": stdin.readAll() else: readFile(o.words[0])
+  except IOError, OSError:
+    fail("could not read " & o.words[0] & ": " & getCurrentExceptionMsg())
+  var query: seq[string]
+  if o.get("--upload-id").len > 0: query.add "uploadId=" & seg(o.get("--upload-id"))
+  if o.get("--write") == "true": query.add "write=true"
+  show call("POST", "/v1/requests/check" & (if query.len > 0: "?" & query.join("&") else: ""),
+            token, request, timeoutMs = 120_000)
+
+proc runControl*(command: string; args: seq[string]): int =
+  if "--help" in args or "-h" in args:
+    stdout.write ControlUsage
+    return 0
+  try:
+    case command
+    of "status":
+      if args.len > 0: fail("usage: pixerver2 status")
+      show call("GET", "/admin/v1/status", credential("PIXERVER_ADMIN_TOKEN", "'pixerver2 status'"))
+    of "tenant": tenantCommand(args)
+    of "key": keyCommand(args)
+    of "secret": secretCommand(args)
+    of "jobs": jobsCommand(args)
+    of "check": checkCommand(args)
+    else: fail("unknown command " & command)
+  except ControlError as e:
+    stderr.writeLine "pixerver2: " & e.msg
+    2
