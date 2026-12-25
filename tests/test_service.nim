@@ -1300,11 +1300,15 @@ suite "service end to end":
     let big = repeat('x', 2 * 1024 * 1024)
     let sock = newAsyncSocket()
     waitFor sock.connect("127.0.0.1", Port(ApiPort))
-    asyncCheck sock.send("POST /v1/jobs HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " & token &
+    # The service answers before the body is through; the rest of the send then
+    # fails, which is expected (macOS, with its smaller buffers, shows it).
+    let sending = sock.send("POST /v1/jobs HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " & token &
       "\r\nX-Pixerver-Tenant: acme\r\nContent-Type: multipart/form-data; boundary=b\r\n" &
       "Transfer-Encoding: chunked\r\n\r\n" & toHex(big.len, 6) & "\r\n" & big & "\r\n0\r\n\r\n")
     let answer = waitFor sock.recv(4096)
     sock.close()
+    try: waitFor sending
+    except CatchableError: discard
     check answer.startsWith("HTTP/1.1 413")
     # Refused by the reader while the body arrived, at the limit plus the form around the file.
     check "exceeds " & $(200 + 1024 * 1024) & " bytes" in answer
