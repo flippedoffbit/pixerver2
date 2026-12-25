@@ -157,6 +157,21 @@ suite "http reader":
     check sock.readAll().endsWith("hi")
     sock.close()
 
+  test "a carriage return ends a line only together with a line feed":
+    # The standard library's reader would end the line at the lone CR and drop
+    # the Z, and so see a second header that a web server in front did not.
+    check exchange(Head & "X: a\rZTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" &
+                   "5\r\nhello\r\n0\r\n\r\n").startsWith("HTTP/1.1 400")
+    check exchange(Head & "Connection: close\r\rZ\r\n\r\n").startsWith("HTTP/1.1 400")
+    # A lone line feed is a line end, as the standard allows.
+    check exchange("GET /hi HTTP/1.1\nHost: x\nConnection: close\n\n").startsWith("HTTP/1.1 200")
+
+  test "only spaces and tabs are trimmed from a header that frames the body":
+    check exchange(Head & "Connection: close\r\nTransfer-Encoding: \x0bchunked\r\n\r\n" &
+                   "5\r\nhello\r\n0\r\n\r\n").startsWith("HTTP/1.1 400")
+    check exchange(Head & "Connection: close\r\nContent-Length: \x0c5\r\n\r\nhello").startsWith("HTTP/1.1 400")
+    check exchange(Head & "Connection: close\r\nContent-Length: \t 5 \r\n\r\nhello").startsWith("HTTP/1.1 200")
+
   test "a chunk size is hexadecimal digits and nothing else":
     for size in ["0x5", "#5", "0_5", "+5", ""]:
       checkpoint(size)

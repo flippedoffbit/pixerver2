@@ -777,6 +777,30 @@ suite "plug and play":
     checkpoint(written.output)
     check written.code == 0 and "every write worked" in written.output
     check fileExists(plug / "data" / "tenants" / "main" / "images" / "stored-check" / "webp" / "large.webp")
+    # Only an upload may be large: any other request, also one without a
+    # credential, is refused before a megabyte of it is kept.
+    block:
+      let client = newHttpClient()
+      let big = client.request("http://127.0.0.1:" & $PlugPort & "/health", HttpGet, body = repeat('x', 2 * 1024 * 1024))
+      check big.code == Http413
+      client.close()
+    # A tenant token is judged when the body is here, not when it began: a
+    # request that was opened before the tenant was removed does nothing.
+    block:
+      let added = run(plug, "tenant", "add", "leaving")
+      check added.code == 0
+      let leaving = parseJson(added.output)["token"].getStr()
+      let slow = newSocket()
+      slow.connect("127.0.0.1", Port(PlugPort))
+      slow.send("PUT /v1/secrets/late HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " & leaving &
+                "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{")
+      sleep(300)
+      check run(plug, "tenant", "remove", "leaving").code == 0
+      slow.send("}")
+      var answer = ""
+      check slow.recv(answer, 12, timeout = 5000) == 12
+      slow.close()
+      check answer == "HTTP/1.1 401"
     # Looking at it, and copying its state, while it runs.
     let doctor = run(plug, "doctor")
     checkpoint(doctor.output)
@@ -816,6 +840,15 @@ suite "plug and play":
     writeFile(work / "bare" / "broken.env", "PIXERVER_PORT=1\nthis is not a setting\n")
     let broken = run(work / "bare", "--config", "broken.env", "status")
     check broken.code == 2 and "line 2" in broken.output
+    # The file sets what the service reads and nothing else, such as the PATH.
+    writeFile(work / "bare" / "path.env", "PIXERVER_PORT=1\nPATH=/somewhere/else\n")
+    let foreign = run(work / "bare", "--config", "path.env", "status")
+    check foreign.code == 2 and "PATH is not a setting of pixerver2" in foreign.output
+    # A settings file that lies where someone converts pictures has no say there.
+    createDir(work / "pictures")
+    writeFile(work / "pictures" / "pixerver2.env", "this is not a setting\nPATH=/somewhere/else\n")
+    check run(work / "pictures", "formats").code == 0
+    check run(work / "pictures", "status").code == 2
     let missing = run(work / "bare", "--config", "nothing.env", "status")
     check missing.code == 2 and "nothing.env" in missing.output
     check run(work / "bare", "serve", "now").code == 2
@@ -879,7 +912,7 @@ suite "plug and play":
     let archive = work / "pixerver2-test.tar.gz"
     check execCmdEx("tar -czf " & quoteShell(archive) & " -C " & quoteShell(pack) & " pixerver2").exitCode == 0
     removeDir(pack)
-    let home = work / "home"
+    let home = work / "my home" # a space in it: profiles are told apart by line
     createDir(home)
     writeFile(home / ".bashrc", "alias ll='ls -l'\n")
     proc installer(args: string; extra: openArray[(string, string)] = []): tuple[output: string, exitCode: int] =
@@ -922,6 +955,10 @@ suite "plug and play":
     check unit.output == readFile(root / "deploy" / "systemd" / "pixerver2.service")
     let socket = run(work, "systemd", "--socket", "--fastcgi", "--user", "www-data")
     check "Environment=PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock" in socket.output
+    # The commands read only the settings file, so the unit says what goes there.
+    check "#     PIXERVER_SOCKET=/run/pixerver2/pixerver2.sock" in socket.output
+    check "#     PIXERVER_PROTOCOL=fastcgi" in socket.output
+    check "#     PIXERVER_DATA_DIR=/var/lib/pixerver2" in unit.output
     check "Environment=PIXERVER_PROTOCOL=fastcgi" in socket.output
     check "User=www-data" in socket.output
     check "ExecStart=" & binary in socket.output

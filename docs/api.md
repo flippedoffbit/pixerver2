@@ -50,11 +50,14 @@ yours.
 | `DELETE /v1/jobs/:id` | forget a finished job |
 | `GET /v1/tenant`, `/v1/secrets`, `/v1/limits`, `/v1/keys` | [its settings](configuration.md#what-a-tenant-does-with-its-tenant-token) |
 
+**Anyone**, without a credential: `GET /health` answers 200 while the service runs,
+for web servers and monitors.
+
 **You, who run the service**, with the admin token: tenants, their tokens, the
 state of the service and `GET /admin/v1/metrics` for Prometheus, under
 [`/admin/v1`](configuration.md#what-you-do-with-the-admin-token).
 
-Every route also has a [command](configuration.md#commands) of the program, such as
+Most routes also have a [command](configuration.md#commands) of the program, such as
 `pixerver2 jobs show avatar-42 --wait 30`.
 
 Requests with an upload token name the tenant in the `X-Pixerver-Tenant` header:
@@ -200,7 +203,7 @@ written or connected to; the answer is what an upload with it would get:
 curl -X POST "localhost:8080/v1/requests/check?uploadId=avatar-43" -H "Authorization: Bearer pxt_..." -d @request.json
 # {"ok":true,
 #  "writes":[{"output":"avif","resolution":"thumb","backend":"directory","key":"avatar-43/avif/thumb.avif"}, ...],
-#  "original":{"kept":true,"backends":["private"],"key":"avatar-43/original.{ext}"},
+#  "original":{"kept":true,"backends":["private"]},
 #  "callback":false}
 ```
 
@@ -220,7 +223,8 @@ is converted and written through every backend, with your keys.
 
 ```sh
 curl -X POST "localhost:8080/v1/requests/check?write=true" -H "Authorization: Bearer pxt_..." -d @request.json
-# 202 {"jobId":"01mant...","uploadId":"pixerver-check-3bf35853","status":"queued","statusUrl":"/v1/jobs/01mant...", "note":"..."}
+# 202 {"ok":true,"writes":[...],"original":{...},"callback":false,
+#      "jobId":"01mant...","uploadId":"pixerver-check-3bf35853","statusUrl":"/v1/jobs/01mant...","note":"..."}
 ```
 
 Poll the job as any other; `passed` and `failed` say what each backend did, with its

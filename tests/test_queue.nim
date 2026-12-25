@@ -33,8 +33,8 @@ proc request(callback = false; store = false): JsonNode =
     result["callbackUrl"] = %("http://127.0.0.1:" & $HookPort & "/done")
     result["callbackCredentialsKey"] = %"cb"
 
-proc start(db: StateDb; withKeys = true): App =
-  let manager = newJobManager(1)
+proc start(db: StateDb; withKeys = true; workers = 1): App =
+  let manager = newJobManager(workers)
   manager.db = db
   result = newApp(manager, dir / "data", "", allowPrivateNetworks = true)
   result.db = db
@@ -134,6 +134,45 @@ suite "job queue":
     check deliveries(id) == 1
     check db.queuedJobs().len == 0
     check db.files() == 0
+    app.jobs.shutdown()
+
+  test "what was running when the service died runs again, apart from the rest":
+    let first = db.save()
+    let second = db.save()
+    let bystander = db.save()
+    db.countStart(first)
+    db.countStart(second)
+    let app = start(db, workers = 4) # room for all three at once
+    discard app.restoreJobs()
+    check app.jobs.pendingJobs == 3
+    for id in [first, second, bystander]:
+      check app.settled(id)["status"].getStr() == "succeeded"
+    # Each of the two that had started ran while nothing else did, so that a
+    # crash would have counted against it alone.
+    proc at(id, member: string): string = app.jobs.find("acme", id).toJson()[member].getStr()
+    for suspect in [first, second]:
+      for other in [first, second, bystander]:
+        if other != suspect:
+          checkpoint(suspect & " and " & other)
+          check at(suspect, "finishedAt") <= at(other, "startedAt") or
+                at(other, "finishedAt") <= at(suspect, "startedAt")
+    check app.jobs.pendingJobs == 0
+    app.jobs.shutdown()
+
+  test "one of them can be cancelled while it waits its turn":
+    let running = db.save()
+    let waiting = db.save()
+    db.countStart(running)
+    db.countStart(waiting)
+    let app = start(db)
+    discard app.restoreJobs()
+    discard app.jobs.cancel(app.jobs.find("acme", waiting))
+    check app.settled(running)["status"].getStr() == "succeeded"
+    let ended = app.settled(waiting)
+    # Cancelled, unless a worker had it already.
+    check ended["status"].getStr() == "succeeded" or ended["error"].getStr() == "cancelled"
+    check app.jobs.pendingJobs == 0
+    check db.queuedJobs().len == 0
     app.jobs.shutdown()
 
   test "an ordinary stop does not count as a crash":

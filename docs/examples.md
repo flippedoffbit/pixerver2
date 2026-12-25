@@ -190,7 +190,7 @@ client's tenant token, which is shown this once:
 ```sh
 API=http://localhost:8080
 curl -sf -X PUT $API/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-# {"tenant":"acme","created":true,"allowedHosts":[],"token":"pxt_...","tokenId":"..."}
+# {"tenant":"acme","created":true,"allowedHosts":[],"suspended":false,"token":"pxt_...","tokenId":"..."}
 ```
 
 Give that token to the client. Everything below is the client's own doing.
@@ -259,7 +259,7 @@ the reason:
 ```sh
 curl -s -X POST "$API/v1/requests/check?uploadId=avatar-43" -H "$TENANT" -d @request.json
 # {"ok":true,"writes":[{"output":"avif","resolution":"thumb","backend":"directory","key":"avatar-43/avif/thumb.avif"},...],
-#  "original":{"kept":true,"backends":["private"],"key":"avatar-43/original.{ext}"},"callback":false}
+#  "original":{"kept":true,"backends":["private"]},"callback":false}
 sed 's/"files"/"flies"/' request.json | curl -s -X POST $API/v1/requests/check -H "$TENANT" -d @-
 # {"ok":false,"error":"backends.directory.configKey: key 'flies' is not set for this tenant"}
 ```

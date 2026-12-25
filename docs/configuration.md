@@ -27,7 +27,10 @@ PIXERVER_ADMIN_TOKEN=...
 A variable that is set in the environment wins over the file, so one setting can be
 changed for one start. Lines that start with `#` are comments, quotes around a value
 are dropped, and a line that is not `NAME=value` stops the start with its line
-number. `pixerver2 init` writes such a file, readable by you only, since it holds
+number. The file takes the names on this page and no others: a line that sets
+`PATH`, say, is refused, because the file would then decide which programs get
+started. `convert`, `formats`, `hardware` and `update` do not read it at all, so a
+file that lies in a folder of pictures has no say when you convert them. `pixerver2 init` writes such a file, readable by you only, since it holds
 the admin token. At its start the service says which file it read.
 
 ## Environment variables
@@ -71,7 +74,7 @@ with a message that names the variable, instead of being replaced silently.
 | Variable | Default | What it does | Why you would change it |
 |---|---|---|---|
 | `PIXERVER_WORKERS` | CPU count | threads that convert images, 1 to 1024 | lower it to leave processors and memory for other programs: each worker can hold one decoded image |
-| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, 1 to 65536, also for chunked requests. A tenant and an upload token can only lower it | match what your users send, and set the web server's body limit to the same |
+| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, 1 to 65536, also for chunked requests. A tenant and an upload token can only lower it. Every request that is not an upload is limited to 1 MB, whatever this says | match what your users send, and set the web server's body limit to the same |
 | `PIXERVER_MAX_IMAGE_MEGAPIXELS` | `128` | largest image that is decoded, 1 to 268 | decoding takes about 4 MB of memory per megapixel and worker, more for some formats. Lower it on a small machine; raise it for photos from 200-megapixel phones |
 | `PIXERVER_MAX_JPEG_SCANS` | `500` | most scans a progressive JPEG may have, 0 to 65535; `0` allows any number | a small file can make the decoder go over the whole picture once per scan, which ties up a worker. Cameras and editors write about ten, so raise it only if real files of yours are refused |
 | `PIXERVER_MAX_PENDING_JOBS` | `1000` | jobs that may wait or run at once, 1 to 10000000; the next upload gets 503 | each waiting job keeps its upload on the disk, so this bounds disk use: leave room for twice this many uploads |
@@ -93,7 +96,7 @@ Read by the [commands](#commands) of the program, not by the service.
 | Variable | Default | What it does | Why you would change it |
 |---|---|---|---|
 | `PIXERVER_CONFIG` | unset | the [settings file](#the-settings-file) to read | the file is neither in the current folder nor `/etc/pixerver2.env`, and you don't want to pass `--config` each time |
-| `PIXERVER_TENANT` | unset | the tenant that `key`, `token` and `check` mean when `--tenant` is left out | you manage one tenant from this terminal; `init` writes it for the first tenant |
+| `PIXERVER_TENANT` | unset | the tenant that `key` means when `--tenant` is left out | you manage one tenant from this terminal; `init` writes it for the first tenant |
 | `PIXERVER_TENANT_TOKEN` | unset | the tenant token that `secret`, `jobs` and `check` use | the same; keep it out of files that others can read |
 
 ### Hardware encoding and the token command
@@ -111,7 +114,10 @@ service does not read: `PIXERVER_IMAGE` (the image that `compose.yaml` runs),
 your admin calls) and `PIXERVER_UPSTREAM` (where the Caddyfile finds the service).
 
 Upload tokens are checked before an upload is read. A connection is closed when a
-request's headers take longer than 15 seconds or its body pauses for 30.
+request's headers take longer than 15 seconds, its body pauses for 30, or the body
+as a whole arrives slower than 8 KB a second. A tenant token is checked again once
+the body is there, so a request that was opened before a token was revoked does
+nothing.
 
 `pixerver2 healthcheck` exits 0 when `/health` answers, which is useful in
 images without a shell. `pixerver2 version` prints the version.
@@ -167,14 +173,15 @@ The program that runs the service also sets it up and manages it. Each command
 talks to the service of this machine, on `PIXERVER_SOCKET` or
 `127.0.0.1:PIXERVER_PORT`, with the credential from the settings file or the
 environment, and prints what the API answered. The exit code is 0 when it worked,
-1 when the service refused, 2 for wrong usage. `pixerver2 COMMAND --help` explains
+1 when the service refused, and 2 for wrong usage, a missing credential or a service
+that does not answer. `pixerver2 COMMAND --help` explains
 each.
 
 | Command | Credential | What it does |
 |---|---|---|
 | `init [--dir DIR] [--tenant NAME] [--port N]` | none | sets a folder up: `pixerver2.env` with a new admin token, a first tenant with its token, signing secret and a `files` key, and a sample `request.json`. Refuses a folder that is set up already |
 | `dev` | none | sets up `./pixerver2-dev`, starts, and prints an upload command with a token that works |
-| `systemd [--user] [--env] [--socket] [--fastcgi]` | none | prints a systemd unit for this program; `deploy/systemd/pixerver2.service` is its output |
+| `systemd [--bin PATH] [--user NAME] [--env FILE] [--socket] [--fastcgi]` | none | prints a systemd unit for this program; `deploy/systemd/pixerver2.service` is its output. Its first lines say what belongs in the settings file, which is where the other commands look for the socket and the data folder |
 | `status` | admin token | what `GET /admin/v1/status` says |
 | `tenant list`, `add NAME [--host H]`, `show`, `suspend`, `resume`, `remove`, `token`, `revoke` | admin token | onboard and manage tenants; `add` and `token` print a tenant token once |
 | `key list`, `set NAME JSON`, `remove NAME` (`--tenant`) | admin token | a tenant's storage settings |
@@ -287,7 +294,7 @@ purpose:
 # You
 curl -X PUT localhost:8080/admin/v1/tenants/acme -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" \
   -d '{"allowedHosts": ["*.acme.com", "*.amazonaws.com"]}'
-# {"tenant":"acme","created":true,"allowedHosts":[...],"token":"pxt_...","tokenId":"..."}
+# {"tenant":"acme","created":true,"allowedHosts":[...],"suspended":false,"token":"pxt_...","tokenId":"..."}
 
 # The tenant
 TENANT="Authorization: Bearer pxt_..."
@@ -316,6 +323,7 @@ curl -X PUT localhost:8080/v1/keys/s3-creds -H "$TENANT" \
 **Suspending** a tenant, with `{"suspended": true}`, stops its users' uploads: they get
 403, and their tokens are not used up. Everything else goes on. Jobs that are queued
 still run, the tenant can read its jobs and change its settings, and users can poll.
+A check that writes (`?write=true`) is refused too, since it stores files like an upload.
 `{"suspended": false}` lifts it. Deleting the tenant is the other choice, and takes its
 keys and secrets with it.
 

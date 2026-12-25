@@ -1,5 +1,7 @@
 ## HTTP API. Three credentials, each for one purpose:
 ##
+##   GET    /health                                no credential: 200 while it runs
+##
 ## The operator's admin token (`PIXERVER_ADMIN_TOKEN`) onboards tenants:
 ##
 ##   GET    /admin/v1/status                       version, output types, queue, limits
@@ -215,6 +217,13 @@ proc mountApi*(s: Server; app: App) =
     if tenant == nil:
       await ctx.fail(Http401, "missing or invalid tenant token")
       return
+    # A body can be made to arrive slowly. What the token may do is decided once
+    # it is all here: by then the token may be revoked or the tenant removed.
+    if not await ctx.loadBody():
+      return
+    if app.tenants.authenticate(ctx.bearerToken()) != tenant:
+      await ctx.fail(Http401, "missing or invalid tenant token")
+      return
     ctx.set("tenant", tenant)
     await ctx.next()
 
@@ -227,6 +236,13 @@ proc mountApi*(s: Server; app: App) =
     if known != nil or '.' notin bearer:
       let tenant = known
       if tenant == nil:
+        await ctx.fail(Http401, "missing or invalid token")
+        return
+      # As in tenantAuth: decided when the body is here. No route takes an
+      # upload with a tenant token, so this reads little.
+      if not await ctx.loadBody():
+        return
+      if app.tenants.authenticate(bearer) != tenant:
         await ctx.fail(Http401, "missing or invalid token")
         return
       ctx.set("tenant", tenant)
@@ -810,7 +826,8 @@ proc mountApi*(s: Server; app: App) =
 
   own.post("/requests/check") do (ctx: Context) {.async.}:
     ## What a request would write, with the tenant's current keys. Nothing is
-    ## read, written or connected to.
+    ## read, written or connected to, unless ?write=true asks for a test picture
+    ## to be stored through it as a job.
     let tenant = ctx.get("tenant", Tenant)
     let spec = ctx.bodyObject()
     if spec == nil:
@@ -819,6 +836,10 @@ proc mountApi*(s: Server; app: App) =
     ctx.parseQuery()
     var uploadId = ctx.query.getOrDefault("uploadId")
     let write = ctx.query.getOrDefault("write").toLowerAscii() in ["true", "1", "yes"]
+    if write and tenant.suspended:
+      # It converts and writes like an upload, which is what suspending stops.
+      await ctx.fail(Http403, "uploads of this tenant are suspended, and a check that writes is one")
+      return
     if uploadId.len == 0:
       # Written files need a real name; one that says what they are.
       uploadId = if write: "pixerver-check-" & randomToken(4) else: "{uploadId}"

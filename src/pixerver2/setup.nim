@@ -3,6 +3,9 @@
 
 import std/[json, os, osproc, strutils, times]
 
+when defined(posix):
+  import std/posix
+
 import pixerver2/ids
 import pixerver2/statedb
 import pixerver2/tenants
@@ -33,6 +36,21 @@ proc fail(msg: string) {.noreturn.} =
 # ---------------------------------------------------------------------------
 # The settings file
 
+template ownerOnly(body: untyped) =
+  ## Files made in `body` are readable by their owner only from the first
+  ## byte, not from a chmod after the last.
+  when defined(posix):
+    let previous = posix.umask(posix.Mode(0o077))
+    try: body
+    finally: discard posix.umask(previous)
+  else:
+    body
+
+proc writePrivate(path, content: string) =
+  ownerOnly:
+    writeFile(path, content)
+  setFilePermissions(path, {fpUserRead, fpUserWrite}) # also when it was there before
+
 proc loadSettings*(path: string): int =
   ## Reads NAME=value lines, the format of systemd's EnvironmentFile. A variable
   ## that the environment already has keeps its value. Returns how many were set.
@@ -53,6 +71,11 @@ proc loadSettings*(path: string): int =
     if eq <= 0 or not line[0 ..< eq].allCharsInSet({'A'..'Z', 'a'..'z', '0'..'9', '_'}):
       fail(path & ", line " & $number & ": expected NAME=value, as in PIXERVER_PORT=8080")
     let name = line[0 ..< eq]
+    # Only what the service reads. A file that could set PATH or any other
+    # variable would decide which programs this one starts.
+    if not (name.startsWith("PIXERVER_") or name in ["SSL_CERT_FILE", "SSL_CERT_DIR", "FCGI_WEB_SERVER_ADDRS"]):
+      fail(path & ", line " & $number & ": " & name & " is not a setting of pixerver2; " &
+        "the file takes PIXERVER_* names, SSL_CERT_FILE, SSL_CERT_DIR and FCGI_WEB_SERVER_ADDRS")
     var value = line[eq + 1 .. ^1].strip()
     if value.len >= 2 and value[0] in {'"', '\''} and value[^1] == value[0]:
       value = value[1 ..< value.high]
@@ -154,8 +177,7 @@ proc initialize*(dir, tenant: string; port: int): Initialized =
       "PIXERVER_TENANT_TOKEN=" & result.tenantToken,
       "PIXERVER_SIGNING_SECRET=" & result.secret,
       ""].join("\n")
-    writeFile(result.settings, settings)
-    setFilePermissions(result.settings, {fpUserRead, fpUserWrite})
+    writePrivate(result.settings, settings)
     if not fileExists(result.dir / "request.json"):
       writeFile(result.dir / "request.json", SampleRequest)
   except IOError, OSError, StateDbError:
@@ -353,7 +375,8 @@ proc runBackup*(args: seq[string]): int =
   try:
     let db = openStateDb(source)
     try:
-      db.exec("VACUUM INTO '" & target.replace("'", "''") & "'")
+      ownerOnly:
+        db.exec("VACUUM INTO '" & target.replace("'", "''") & "'")
     finally:
       db.close()
     setFilePermissions(target, {fpUserRead, fpUserWrite})
@@ -390,13 +413,21 @@ proc systemdUnit*(bin, user, envFile: string; socket, fastcgi: bool): string =
   let protocol =
     if fastcgi: @["Environment=PIXERVER_PROTOCOL=fastcgi"]
     else: @["# For FastCGI in place of HTTP: pixerver2 systemd --fastcgi"]
+  # The same settings belong in the settings file: the service gets them either
+  # way, but 'pixerver2 tenant add', 'doctor' and the other commands read only
+  # that file, and would look for the service on the default port otherwise.
+  var inFile = @["#     PIXERVER_ADMIN_TOKEN=...     24 characters or more: openssl rand -hex 24",
+                 "#     PIXERVER_DATA_DIR=/var/lib/pixerver2"]
+  for line in listen & protocol:
+    if line.startsWith("Environment="):
+      inFile.add "#     " & line["Environment=".len .. ^1]
   let lines = @[
     "# pixerver2 as a systemd service, for a web server on the same machine.",
     "# Written by 'pixerver2 systemd'; run that again in place of editing this.",
     "#",
     "#   install -m 755 pixerver2 " & bin,
     "#   useradd --system --user-group --shell /usr/sbin/nologin " & user,
-    "#   install -m 600 /dev/null " & envFile & "     # then: PIXERVER_ADMIN_TOKEN=...",
+    "#   install -m 600 /dev/null " & envFile & "     # and put into it:"] & inFile & @[
     "#   " & bin & " systemd > /etc/systemd/system/pixerver2.service",
     "#   systemctl daemon-reload && systemctl enable --now pixerver2",
     "#",

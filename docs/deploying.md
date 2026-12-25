@@ -63,7 +63,8 @@ curl -X PUT http://127.0.0.1:8080/admin/v1/tenants/acme -H "Authorization: Beare
    `127.0.0.1:8080`. Three ways lead there:
    - the installer, run as root, downloads the release, checks it and does all of
      it: `curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh`.
-     Run again, it updates the program and restarts the service;
+     Run again, it updates the program and restarts the service if it runs;
+     `--uninstall` removes the unit only when the installer wrote it;
    - the Debian package of a release, `dpkg -i pixerver2_*.deb`, does the same;
    - by hand: `pixerver2 systemd > /etc/systemd/system/pixerver2.service` prints
      the unit, with the remaining commands in its first lines. `--socket` and

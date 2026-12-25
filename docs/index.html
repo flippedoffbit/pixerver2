@@ -356,7 +356,7 @@ legend { font-weight: 650; padding: 0; margin-bottom: 10px; }
 curl -X PUT http://localhost:8080/admin/v1/tenants/acme \
   -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 
-# {"tenant":"acme","created":true,"allowedHosts":[],
+# {"tenant":"acme","created":true,"allowedHosts":[],"suspended":false,
 #  "token":"pxt_...","tokenId":"..."}
 
 # The tenant token is shown this once. Give it to the client.
@@ -674,7 +674,7 @@ const whole = (low, high) => v => /^[0-9]+$/.test(v) && +v >= low && +v <= high
 const CHECKS = {
   jobs: whole(1, 1024),
   port: whole(1, 65535),
-  upload: whole(1, 100000),
+  upload: whole(1, 65536),
   // Also what keeps the name safe to paste into a shell.
   image: v => /^[a-z0-9]+([._:\/-]+[A-Za-z0-9_]+)*$/.test(v) ? "" : "For example registry.example.com/pixerver2:1.0",
 };

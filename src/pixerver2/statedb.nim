@@ -446,6 +446,11 @@ proc noteCleanStop*(d: StateDb; running: openArray[string]) =
     d.run("UPDATE queue SET restarts = restarts - 1 WHERE next_attempt_at = 0")
 
 proc dequeue*(d: StateDb; id: string) =
+  ## Returns when the removal, and with it everything saved before, is on the
+  ## disk: the caller deletes the upload next, and a power cut must not bring
+  ## back a queued job whose upload is gone.
+  d.exec("PRAGMA synchronous = FULL")
+  defer: d.exec("PRAGMA synchronous = NORMAL")
   d.run("DELETE FROM queue WHERE job_id = ?1", v(id))
 
 proc queuedJobs*(d: StateDb): Table[string, QueuedJob] =

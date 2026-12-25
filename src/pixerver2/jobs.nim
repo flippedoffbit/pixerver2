@@ -133,6 +133,11 @@ type
     backlog: Table[string, Deque[WorkItem]]   ## per tenant, not yet given to a worker
     turns: Deque[string]                      ## tenants with a backlog, next one first
     dispatched: int                           ## given to the workers and not finished
+    suspects: Deque[WorkItem]
+      ## Jobs that were running when the process died. One of them may be what
+      ## killed it, so each runs by itself: the next crash then counts against
+      ## that job only, and not against whatever ran beside it.
+    alone: bool                               ## a suspect is running
     running: bool
     retention*: Duration
     maxPending*: int
@@ -491,6 +496,8 @@ proc dequeue(m: JobManager; rec: JobRecord) =
       m.db.deleteUpload(rec.id)
     except StateDbError as e:
       logError("could not remove job ", rec.id, " from the queue: ", e.msg)
+      if rec.id notin m.unsaved: # tried again with the next round of saving
+        m.unsaved.add rec.id
 
 proc release(m: JobManager; rec: JobRecord) =
   ## Saves a job that needs nothing more, and only then gives up its queue
@@ -535,6 +542,15 @@ proc dispatch(m: JobManager) =
   ## Gives work to the workers, one job per tenant in turn. Only a little more
   ## than they can take at once, so that a tenant with one photo does not wait
   ## for another one's thousand.
+  if m.alone:
+    return
+  if m.suspects.len > 0:
+    # Nothing new until they are through; what runs now finishes first.
+    if m.dispatched == 0:
+      m.alone = true
+      inc m.dispatched
+      workQueue.send(m.suspects.popFirst())
+    return
   while m.turns.len > 0 and m.dispatched < 2 * m.workers.len:
     let tenant = m.turns.popFirst()
     workQueue.send(m.backlog[tenant].popFirst())
@@ -543,6 +559,16 @@ proc dispatch(m: JobManager) =
       m.turns.addLast(tenant)
     else:
       m.backlog.del(tenant)
+
+proc takeSuspects(m: JobManager; jobId = ""; tenantId = ""): seq[WorkItem] =
+  ## Takes that job, or the jobs of that tenant, out of those that wait to run
+  ## by themselves.
+  var rest: Deque[WorkItem]
+  while m.suspects.len > 0:
+    let item = m.suspects.popFirst()
+    if item.plan.jobId == jobId or item.plan.tenantId == tenantId: result.add item
+    else: rest.addLast(item)
+  m.suspects = rest
 
 proc addWork(m: JobManager; item: sink WorkItem) =
   let tenant = item.plan.tenantId
@@ -584,8 +610,13 @@ proc resume(m: JobManager; rec: JobRecord; saved: QueuedJob; rebuild: RebuildPro
       except OSError: discard
       if size == saved.bytes:
         m.countPending(rec.tenantId, 1)
-        m.addWork(WorkItem(plan: plan, previous: rec.report, path: path,
-                           mayRetry: not rec.lastTry and rec.attempts < m.retryDelays.len))
+        let item = WorkItem(plan: plan, previous: rec.report, path: path,
+                            mayRetry: not rec.lastTry and rec.attempts < m.retryDelays.len)
+        if saved.starts > 0: # it was running when the process died
+          m.suspects.addLast(item)
+          m.dispatch()
+        else:
+          m.addWork(item)
         return
       problem = "the upload was lost; submit it again"
   var report = rec.report # keeps what an earlier attempt stored
@@ -804,6 +835,7 @@ proc handle(m: JobManager; event: WorkEvent) =
   if event.kind == eventFinished and m.dropped.pop(event.jobId, owner):
     m.countPending(owner, -1)
     dec m.dispatched
+    m.alone = false
     m.dispatch()
     return
   let rec = m.jobs.getOrDefault(event.jobId)
@@ -820,6 +852,7 @@ proc handle(m: JobManager; event: WorkEvent) =
   of eventFinished:
     m.countPending(rec.tenantId, -1)
     dec m.dispatched
+    m.alone = false
     m.dispatch()
     inc rec.attempts
     rec.lastAttemptAt = getTime()
@@ -1048,6 +1081,10 @@ proc cancel*(m: JobManager; rec: JobRecord): bool =
     m.stop(rec, "cancelled")
     return true
   let tenant = rec.tenantId
+  for item in m.takeSuspects(jobId = rec.id):
+    m.countPending(tenant, -1)
+    m.stop(rec, "cancelled")
+    return true
   if tenant notin m.backlog:
     return false
   var rest = initDeque[WorkItem]()
@@ -1118,6 +1155,9 @@ proc dropTenant*(m: JobManager; tenantId: string) =
   ## A job that a worker has runs to its end and is then forgotten too. The
   ## rows in the database go with the tenant (`deleteTenant`).
   var waitingForWorker: seq[string]
+  for item in m.takeSuspects(tenantId = tenantId):
+    waitingForWorker.add item.plan.jobId
+    m.countPending(tenantId, -1)
   if tenantId in m.backlog:
     for item in m.backlog[tenantId]:
       waitingForWorker.add item.plan.jobId
