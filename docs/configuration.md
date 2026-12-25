@@ -331,7 +331,7 @@ keys and secrets with it.
 curl localhost:8080/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 # {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
 curl localhost:8080/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-# {"version":"0.2.0","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,
+# {"version":"0.2.1","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,
 #  "jobs":{"pending":0,"waitingForRetry":0,"known":3},
 #  "limits":{"maxUploadBytes":104857600,"maxPendingJobs":1000,"maxPendingPerTenant":500,"jobRetentionSeconds":86400},
 #  "stateDatabase":true}
