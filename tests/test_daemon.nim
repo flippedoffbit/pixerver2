@@ -773,6 +773,10 @@ suite "plug and play":
     let checked = run(plug, "check", "request.json", "--upload-id", "next")
     checkpoint(checked.output)
     check checked.code == 0 and "next/webp/large.webp" in checked.output
+    let written = run(plug, "check", "request.json", "--write", "--upload-id", "stored-check")
+    checkpoint(written.output)
+    check written.code == 0 and "every write worked" in written.output
+    check fileExists(plug / "data" / "tenants" / "main" / "images" / "stored-check" / "webp" / "large.webp")
     check run(plug, "secret", "set", "second").code == 0
     check run(plug, "jobs", "forget", "first-upload").code == 0
 

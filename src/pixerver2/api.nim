@@ -21,7 +21,8 @@
 ##   GET    /v1/keys                   names
 ##   PUT    /v1/keys/:key              {"value": string | JSON}
 ##   DELETE /v1/keys/:key
-##   POST   /v1/requests/check         a request -> what it would write, or what is wrong with it
+##   POST   /v1/requests/check         a request -> what it would write, or what is wrong with it;
+##                                     ?write=true stores a test picture through it, as a job
 ##   GET    /v1/jobs                   ?status=&uploadIdPrefix=&limit=&before=
 ##   GET    /v1/jobs/:id               by job id or by the tenant's upload id; ?wait=seconds
 ##   POST   /v1/jobs/:id/cancel        a job that waits for a worker or for its next attempt
@@ -46,6 +47,7 @@ import pixerver2/jobs
 import pixerver2/router
 import pixerver2/server
 import pixerver2/netpolicy
+import pixerver2/rawimage
 import pixerver2/statedb
 import pixerver2/spec
 import pixerver2/storage
@@ -122,6 +124,26 @@ proc uploadLimit*(app: App; tenant: Tenant; token: UploadToken): int =
     result = min(result, tenant.limits.maxUploadBytes)
   if token != nil and token.maxBytes > 0 and token.maxBytes < result:
     result = token.maxBytes.int
+
+proc testPicture(): string =
+  ## A small picture in the first format this build writes, for a check that
+  ## really stores something.
+  var image = initRawImage(64, 48, rgba8)
+  image.alphaMode = alphaNone
+  for y in 0 ..< image.height:
+    let row = image.rowOffset(y)
+    for x in 0 ..< image.width:
+      image.data[row + x * 4] = uint8(x * 4)
+      image.data[row + x * 4 + 1] = uint8(y * 5)
+      image.data[row + x * 4 + 2] = 120
+      image.data[row + x * 4 + 3] = 255
+  for codec in allCodecs():
+    if canEncode(codec):
+      let data = encode(codec, image)
+      result = newString(data.len)
+      copyMem(addr result[0], unsafeAddr data[0], data.len)
+      return
+  raise newException(ValueError, "this build writes no image format")
 
 proc tooLargeMessage(app: App; tenant: Tenant; token: UploadToken): string =
   ## Names the limit that was the smallest, and so where to raise it.
@@ -762,8 +784,10 @@ proc mountApi*(s: Server; app: App) =
       return
     ctx.parseQuery()
     var uploadId = ctx.query.getOrDefault("uploadId")
+    let write = ctx.query.getOrDefault("write").toLowerAscii() in ["true", "1", "yes"]
     if uploadId.len == 0:
-      uploadId = "{uploadId}"
+      # Written files need a real name; one that says what they are.
+      uploadId = if write: "pixerver-check-" & randomToken(4) else: "{uploadId}"
     elif not isUploadId(uploadId):
       await ctx.fail(Http400, "uploadId is not a name that an upload token can have: 1 to 128 characters of " &
                      "A-Z a-z 0-9 _ . -, starting with a letter or digit")
@@ -800,7 +824,52 @@ proc mountApi*(s: Server; app: App) =
     let ignored = unknownMembers(spec)
     if ignored.len > 0: # a misspelled member would otherwise go unnoticed
       answer["ignored"] = %ignored
-    await ctx.json(answer)
+    if not write:
+      await ctx.json(answer)
+      return
+    # The real thing: a small picture of the service's own goes through the
+    # request as an upload would, so every backend is written to once. The
+    # callback is left out: the tenant's endpoint knows nothing of this upload.
+    let expiresAt = getTime().toUnix() + 3600
+    if not app.jobs.reserveUpload(tenant.id, uploadId, expiresAt):
+      await ctx.fail(Http409, "the upload id '" & uploadId & "' was used before; choose another, or leave it out")
+      return
+    if plan.originalBackends.len == 0:
+      plan.keepOriginal = false # the private folder needs no trying
+    var picture = ""
+    try:
+      picture = testPicture()
+    except CatchableError:
+      problem = "the service could not make its test picture: " & getCurrentExceptionMsg()
+    if problem.len > 0:
+      app.jobs.releaseUpload(tenant.id, uploadId)
+      await ctx.fail(Http500, problem)
+      return
+    # What a restart would run again: the same, also without the callback.
+    var saved = spec.copy()
+    if saved.hasKey("callbackUrl"): saved.delete("callbackUrl")
+    if not plan.keepOriginal: saved["keepOriginal"] = %false
+    let queued = app.jobs.submit(plan, CallbackPlan(), move picture, $saved, uploadId, expiresAt,
+                                 %*{"check": true})
+    yield queued
+    if queued.failed:
+      app.jobs.releaseUpload(tenant.id, uploadId)
+      let e = queued.error
+      if e of QueueFullError:
+        await ctx.fail(Http503, e.msg)
+      elif e of StateDbError:
+        echo "pixerver2: could not queue a check: ", e.msg
+        await ctx.fail(Http503, "the service could not save the check (its disk or database refused it); retry later")
+      else:
+        raise e
+      return
+    answer["jobId"] = %plan.jobId
+    answer["uploadId"] = %uploadId
+    answer["statusUrl"] = %("/v1/jobs/" & plan.jobId)
+    answer["note"] = %("a test picture is being stored under '" & uploadId &
+      "/' in every backend of the request; the job's report says which writes worked. " &
+      "The service never deletes stored files: remove these yourself")
+    await ctx.json(answer, Http202)
 
   own.get("/keys", mine(listKeys))
   own.put("/keys/:key", mine(putKey))

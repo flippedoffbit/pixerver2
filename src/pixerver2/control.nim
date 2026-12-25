@@ -281,8 +281,32 @@ proc checkCommand(args: seq[string]): int =
   var query: seq[string]
   if o.get("--upload-id").len > 0: query.add "uploadId=" & seg(o.get("--upload-id"))
   if o.get("--write") == "true": query.add "write=true"
-  show call("POST", "/v1/requests/check" & (if query.len > 0: "?" & query.join("&") else: ""),
-            token, request, timeoutMs = 120_000)
+  let reply = call("POST", "/v1/requests/check" & (if query.len > 0: "?" & query.join("&") else: ""),
+                   token, request)
+  if reply.code != 202:
+    return show reply
+  # A test picture is on its way through every backend: wait for its report.
+  var jobId = ""
+  try: jobId = parseJson(reply.body)["jobId"].getStr()
+  except JsonParsingError, KeyError, ValueError: return show reply
+  var report = call("GET", "/v1/jobs/" & jobId & "?wait=60", token, timeoutMs = 70_000)
+  for _ in 1 .. 4: # still trying: storage that answers slowly
+    var status = ""
+    try: status = parseJson(report.body){"status"}.getStr()
+    except JsonParsingError, ValueError: discard
+    if report.code != 200 or status in ["succeeded", "partial", "failed"]: break
+    report = call("GET", "/v1/jobs/" & jobId & "?wait=60", token, timeoutMs = 70_000)
+  result = show report
+  if result == 0:
+    var status = ""
+    try: status = parseJson(report.body){"status"}.getStr()
+    except JsonParsingError, ValueError: discard
+    if status == "succeeded":
+      stderr.writeLine "pixerver2: every write worked. The test files stay in your storage; remove them yourself."
+    else:
+      stderr.writeLine "pixerver2: not every write worked: see \"failed\" above" &
+        (if status notin ["partial", "failed"]: " (the job is still being tried: pixerver2 jobs show " & jobId & ")" else: "")
+      result = 1
 
 proc runControl*(command: string; args: seq[string]): int =
   if "--help" in args or "-h" in args:
