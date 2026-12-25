@@ -133,9 +133,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/i
 ```
 
 `PIXERVER_PREFIX=/opt/px` puts it elsewhere, `PIXERVER_VERSION=0.1.3` picks a
-release, and `PIXERVER_NO_MODIFY_PATH=1` leaves your shell profiles alone. With
-Homebrew: `brew tap flippedoffbit/pixerver2 https://github.com/flippedoffbit/pixerver2`,
-then `brew install pixerver2`.
+release, and `PIXERVER_NO_MODIFY_PATH=1` leaves your shell profiles alone.
 
 ## As a service
 

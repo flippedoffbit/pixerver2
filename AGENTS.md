@@ -136,9 +136,7 @@ the tenant's backend.
   the output of `pixerver2 systemd`; change the generator, and a test compares them.
 - `docs/install.sh` is the installer: the website serves it and the program carries
   it for `pixerver2 update`. It is POSIX sh, changes nothing that is there except the
-  program, and stays inside `main`, so that a download that was cut off runs nothing.
-  After a release, `scripts/formula.sh VERSION` rewrites `Formula/pixerver2.rb`.
-- Log with `logInfo`, `logWarning` and `logError` of `logging.nim`, not `echo`, so
+  program, and stays inside `main`, so that a download that was cut off runs nothing.- Log with `logInfo`, `logWarning` and `logError` of `logging.nim`, not `echo`, so
   that `PIXERVER_LOG_FORMAT=json` holds for every line.
 - HTTP and FastCGI end in the same router (`server.nim`). A route or check must
   not depend on which one a request came by.
