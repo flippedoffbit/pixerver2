@@ -99,6 +99,19 @@ proc decodePairs*(data: string): seq[(string, string)] =
     result.add (data[at ..< at + nameLen], data[at + nameLen ..< at + nameLen + valueLen])
     at += nameLen + valueLen
 
+proc encodedPath(path: string): string =
+  ## PATH_INFO arrives decoded. What would end or change the path when it is
+  ## read as a request target is encoded again, so that a name with "?" or
+  ## "%41" in it is the same name as over HTTP.
+  const Hex = "0123456789ABCDEF"
+  for ch in path:
+    if ch in {'%', '?', '#'} or ch <= ' ' or ch >= '\x7f':
+      result.add '%'
+      result.add Hex[ord(ch) shr 4]
+      result.add Hex[ord(ch) and 15]
+    else:
+      result.add ch
+
 proc requestHead*(params: openArray[(string, string)]): RequestHead =
   ## The request that CGI parameters describe. The path is PATH_INFO when the
   ## web server sets it, which is how a prefix is cut off, and else REQUEST_URI.
@@ -121,7 +134,7 @@ proc requestHead*(params: openArray[(string, string)]): RequestHead =
     elif name.startsWith("HTTP_") and name.len > 5:
       result.headers.add (name[5 .. ^1].toLowerAscii().replace('_', '-'), value)
   result.target =
-    if pathInfo.len > 0: pathInfo & (if query.len > 0: "?" & query else: "")
+    if pathInfo.len > 0: encodedPath(pathInfo) & (if query.len > 0: "?" & query else: "")
     elif requestUri.len > 0: requestUri
     else: scriptName & (if query.len > 0: "?" & query else: "")
 

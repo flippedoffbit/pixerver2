@@ -4,20 +4,35 @@
 import strutils, tables
 import types
 
+proc parameters(header: string): seq[(string, string)] =
+  ## The `; name=value` parts of a header value, names in lower case. A `;`
+  ## inside quotes belongs to the value, as in `filename="a;b.png"`.
+  var parts: seq[string] = @[""]
+  var quoted = false
+  for ch in header:
+    if ch == '"': quoted = not quoted
+    if ch == ';' and not quoted: parts.add ""
+    else: parts[^1].add ch
+  for part in parts:
+    let eq = part.find('=')
+    if eq <= 0:
+      continue
+    var value = part[eq + 1 .. ^1].strip()
+    if value.len >= 2 and value[0] == '"' and value[^1] == '"':
+      value = value[1 ..< value.high]
+    result.add (part[0 ..< eq].strip().toLowerAscii(), value)
+
+proc first(params: seq[(string, string)]; name: string): string =
+  ## The first one counts: a second `name=` cannot rename the part.
+  for (key, value) in params:
+    if key == name: return value
+
 proc getBoundary*(contentType: string): string =
-  for part in contentType.split(';'):
-    let p = part.strip()
-    if p.startsWith("boundary="):
-      return p[9..^1].strip(chars = {'"', ' ', '\''})
+  parameters(contentType).first("boundary")
 
 proc parseContentDisposition(header: string): tuple[name, filename: string] =
-  result = ("", "")
-  for part in header.split(';'):
-    let p = part.strip()
-    if p.startsWith("name="):
-      result.name = p[5..^1].strip(chars = {'"', '\''})
-    elif p.startsWith("filename="):
-      result.filename = p[9..^1].strip(chars = {'"', '\''})
+  let params = parameters(header)
+  (params.first("name"), params.first("filename"))
 
 proc parseMultipart*(body, contentType: string): (Table[string, seq[string]], Table[string, seq[UploadedFile]]) =
   ## Parses a multipart/form-data body. Each part's content is copied out of

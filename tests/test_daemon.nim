@@ -510,6 +510,22 @@ suite "command line conversion":
       check (image.width, image.height) == (24, 32)
     check not dirExists(work / "cli" / "data") # no service state is created
 
+  test "an output that is a link stays one, and a long name works":
+    let cli = work / "cli"
+    createDir(cli / "real")
+    writeFile(cli / "real" / "target.png", "old")
+    createSymlink(cli / "real" / "target.png", cli / "link.png")
+    check convert("in.jpg", "link.png", "--width", "8").code == 0
+    check symlinkExists(cli / "link.png")
+    check load("real/target.png").width == 8
+    let long = repeat('n', 246) & ".png" # 250 bytes: a longer temporary name would not fit
+    let (code, output) = convert("in.jpg", long, "--width", "8")
+    checkpoint(output)
+    check code == 0
+    check load(long).width == 8
+    for f in walkDir(cli / "real"):
+      check ".tmp-" notin f.path
+
   test "crop, rotate, fit and watermark options":
     check convert("in.jpg", "b.png", "--crop", "1:1", "--rotate", "90", "--width", "20",
                   "--height", "10", "--fit", "cover", "--watermark", "a.png",

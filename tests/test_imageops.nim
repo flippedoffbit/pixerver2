@@ -4,6 +4,7 @@ import unittest
 import pixerver2/rawimage
 import pixerver2/imagecodecs
 import pixerver2/imageops
+from pixerver2/imagecodecs/common import decodePixelLimit
 import pixerver2/ids
 
 proc idImage(w, h: int): RawImage =
@@ -165,6 +166,24 @@ suite "resampling":
     # Not enlarging leaves a long source as it is.
     check fitDimensions(20000, 100, 0, 200, fitInside, false) == (20000, 100)
     check fitDimensions(20000, 100, 0, 200, fitInside, true) == (20000, 100)
+
+  test "cover keeps the shape of the box for a small picture":
+    check fitDimensions(100, 50, 200, 200, fitCover, false) == (50, 50)
+    check fitDimensions(300, 100, 160, 160, fitCover, false) == (100, 100)
+    check fitDimensions(100, 75, 800, 600, fitCover, false) == (100, 75)
+    check fitDimensions(100, 50, 200, 200, fitCover, true) == (200, 200)
+    let small = resizeToFit(idImage(30, 20), 100, 100, fitCover)
+    check (small.width, small.height) == (20, 20)
+    check small.data[0] == 5 # the middle: columns 5 to 24
+
+  test "a resize that would need many times the decoded picture is refused":
+    let limit = decodePixelLimit
+    decodePixelLimit = 1000
+    try:
+      expect ValueError: discard resize(idImage(10, 100), 30, 100)
+      check resize(idImage(10, 100), 20, 50).width == 20
+    finally:
+      decodePixelLimit = limit
 
   test "cover crops to the exact box":
     let out1 = resizeToFit(idImage(60, 20), 10, 10, fitCover)

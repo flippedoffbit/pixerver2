@@ -13,6 +13,7 @@ var handled = 0
 let srv = newServer(port = Port1, host = "127.0.0.1", maxBodySize = 1000)
 srv.headerTimeoutMs = 600
 srv.bodyTimeoutMs = 600
+srv.idleTimeoutMs = 3000
 let auth: MiddlewareFn = proc(ctx: Context) {.async, gcsafe.} =
   if ctx.header("authorization") != "yes":
     await ctx.json(%*{"error": "no"}, Http401)
@@ -154,6 +155,25 @@ suite "http reader":
       check sock.readUntil(body).startsWith("HTTP/1.1 200")
     waitFor sock.send("GET /hi HTTP/1.1\r\nConnection: close\r\n\r\n")
     check sock.readAll().endsWith("hi")
+    sock.close()
+
+  test "a chunk size is hexadecimal digits and nothing else":
+    for size in ["0x5", "#5", "0_5", "+5", ""]:
+      checkpoint(size)
+      check exchange(Head & "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n" & size &
+                     "\r\nhello\r\n0\r\n\r\n").startsWith("HTTP/1.1 400")
+
+  test "a kept connection may wait for its next request, which then has to arrive":
+    let sock = connect()
+    waitFor sock.send("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+    check sock.readUntil("hi").startsWith("HTTP/1.1 200")
+    waitFor sleepAsync(1300) # longer than a request head may take
+    waitFor sock.send("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+    check sock.readUntil("hi").startsWith("HTTP/1.1 200")
+    let started = getMonoTime()
+    waitFor sock.send("GET /hi HTTP/1.1\r\n") # begun, never finished
+    check sock.readAll() == ""
+    check (getMonoTime() - started).inMilliseconds < 2400
     sock.close()
 
   test "stalled requests are disconnected":

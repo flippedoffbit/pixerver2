@@ -6,6 +6,8 @@ import pixerver2/rawimage
 import pixerver2/codecs/webp
 import pixerver2/imagecodecs/[cbridge, common]
 
+const MaxSide = 16383
+
 proc encodeWebp*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ## Encodes RGBA8 pixels as WebP.
   ##
@@ -15,6 +17,9 @@ proc encodeWebp*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   ## `height`, `maxWidth`, `maxHeight`, and `resize: "nearest"`.
   let input = imageForEncode(image, settings)
   requireRgba8(input, "WebP")
+  if input.width > MaxSide or input.height > MaxSide:
+    raise newException(CodecError, "WebP stores at most " & $MaxSide & " pixels a side, not " &
+      $input.width & "x" & $input.height)
 
   var outData: ptr uint8
   let quality = clampInt(settingInt(settings, "quality", 75), 0, 100).cfloat
@@ -60,6 +65,8 @@ proc decodeWebp*(data: openArray[uint8]): RawImage =
   ## Decodes WebP bytes to RGBA8 `RawImage`.
   if data.len == 0:
     raise newException(ValueError, "WebP input is empty")
+  if hasAscii(data, 12, "VP8X") and data.len > 20 and (data[20] and 0x02) != 0:
+    raise newException(CodecError, "animated WebP is not supported")
   var width, height: cint
   if WebPGetInfo(dataPtr(data), data.len.csize_t, addr width, addr height) == 0:
     raise newException(CodecError, "WebP decode failed")

@@ -46,8 +46,8 @@ proc adminOnlyMw(ctx: Context) {.async, gcsafe.} =
 
 proc main() {.async.} =
 
-  # Server-level body size gate: any request with body > 100 MB is rejected
-  # before routing with HTTP 413 — no handler code runs at all.
+  # Server-level body size gate: a request with a body over 100 MB is answered
+  # with HTTP 413 when the body would be read, and the rest is not taken.
   let s = newServer(port = 8080, maxBodySize = 100 * 1024 * 1024)
 
   s.use(loggerMw) # global middleware
@@ -139,7 +139,14 @@ proc main() {.async.} =
   # ---- JSON body ----------------------------------------------------------
 
   s.router.post("/api/data") do (ctx: Context) {.async.}:
-    let data = ctx.bodyJson()
+    var data: JsonNode
+    try:
+      data = ctx.bodyJson()
+    except JsonParsingError, ValueError:
+      data = nil # answered after the try statement
+    if data == nil:
+      await ctx.badRequest("the body is not valid JSON")
+      return
     await ctx.json(%*{"received": data})
 
   

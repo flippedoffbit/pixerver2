@@ -121,6 +121,9 @@ suite "fastcgi records":
     check requestHead({"REQUEST_URI": "/uploads/v1/jobs?x=1", "PATH_INFO": "/v1/jobs",
                        "QUERY_STRING": "x=1"}).target == "/v1/jobs?x=1"
     check requestHead({"SCRIPT_NAME": "/health", "QUERY_STRING": ""}).target == "/health"
+    # PATH_INFO is decoded: what would end the path is encoded again.
+    check requestHead({"PATH_INFO": "/v1/jobs/a?b%41 c#d", "QUERY_STRING": "x=1"}).target ==
+      "/v1/jobs/a%3Fb%2541%20c%23d?x=1"
 
 suite "fastcgi server":
 

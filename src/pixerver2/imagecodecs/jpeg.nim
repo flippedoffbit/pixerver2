@@ -203,6 +203,9 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
   try:
     # 4 = keep only ICC profile (APP2) markers.
     handle.tjCheck(tj3Set(handle, TJPARAM_SAVEMARKERS, 4), "JPEG marker setup")
+    # A small progressive file can ask for the whole picture to be decoded
+    # again for each of thousands of scans. Real ones have about ten.
+    handle.tjCheck(tj3Set(handle, TJPARAM_SCANLIMIT, 500), "JPEG scan limit setup")
     handle.tjCheck(tj3DecompressHeader(handle, dataPtr(data), data.len.csize_t),
                    "JPEG header parse")
     let width = tj3Get(handle, TJPARAM_JPEGWIDTH).int

@@ -36,6 +36,7 @@ type
     sock: AsyncSocket
     deadline: MonoTime
     limited: bool ## `deadline` applies; false while a handler runs
+    served: bool  ## answered a request before: now it may wait for the next
     closed: bool
 
   Server* = ref object
@@ -53,6 +54,7 @@ type
     maxBodySize*: int
     maxConnections*: int
     headerTimeoutMs*: int ## time to receive a complete request head
+    idleTimeoutMs*: int   ## time a kept connection may wait for its next request
     bodyTimeoutMs*: int   ## longest pause while a body arrives
     listener:     AsyncSocket
     connections:  seq[Connection]
@@ -67,7 +69,7 @@ proc newServer*(port: int = 8080, host: string = "0.0.0.0",
   Server(router: newRouter(), port: Port(port), host: host, unixPath: unixPath,
          unixMode: 0o600, inheritedFd: -1,
          maxBodySize: maxBodySize, maxConnections: 1000,
-         headerTimeoutMs: 15_000, bodyTimeoutMs: 30_000)
+         headerTimeoutMs: 15_000, bodyTimeoutMs: 30_000, idleTimeoutMs: 65_000)
 
 proc use*(s: Server, mw: MiddlewareFn) =
   s.router.use(mw)
@@ -139,8 +141,9 @@ proc parseMethod(name: string): HttpMethod =
   of "OPTIONS": HttpOptions
   else: bad("unsupported method")
 
-proc readHead(c: Connection): Future[Request] {.async.} =
+proc readHead(c: Connection; headMs: int): Future[Request] {.async.} =
   var line = await c.readLine()
+  c.expect(headMs) # the request began: the rest of its head has this long
   if line.len == 0: # tolerate one empty line before a request (RFC 9112 2.2)
     line = await c.readLine()
   let parts = line.split(' ')
@@ -246,7 +249,8 @@ proc readBody(s: Server; c: Connection; framing: BodyFraming;
     let line = await c.readLine()
     let digits = line.split(';', maxsplit = 1)[0].strip()
     var size = 0
-    if digits.len notin 1 .. 15 or parseHex(digits, size) != digits.len:
+    if digits.len notin 1 .. 15 or not digits.allCharsInSet(HexDigits) or
+        parseHex(digits, size) != digits.len:
       bad("malformed chunk size")
     if size == 0:
       break
@@ -277,9 +281,12 @@ proc serveOne(s: Server; c: Connection): Future[bool] {.async.} =
   var req = Request(client: c.sock)
   var problem = ""
   var framing: BodyFraming
-  c.expect(s.headerTimeoutMs)
-  let head = c.readHead()
+  # A web server in front keeps connections for its next request, usually for
+  # a minute, and reports an error when one was closed just as it sends.
+  c.expect(if c.served: s.idleTimeoutMs else: s.headerTimeoutMs)
+  let head = c.readHead(s.headerTimeoutMs)
   yield head
+  c.served = true
   if head.failed:
     if not (head.error of BadRequestError):
       raise head.error # disconnected, reset or timed out

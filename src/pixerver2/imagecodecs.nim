@@ -120,6 +120,27 @@ proc sniffCodec*(data: openArray[uint8]): Option[ImageCodec] =
       return some(codec)
   none(ImageCodec)
 
+proc toStraightAlpha*(image: var RawImage) =
+  ## Colors that were stored multiplied by their transparency, as some formats
+  ## allow, become plain colors. Most encoders only know those, and would
+  ## darken every half transparent edge.
+  if image.alphaMode != alphaPremultiplied or image.format notin {rgba8, rgba16}:
+    return
+  for y in 0 ..< image.height:
+    let row = image.rowOffset(y)
+    for x in 0 ..< image.width:
+      if image.format == rgba8:
+        let p = cast[ptr array[4, uint8]](addr image.data[row + x * 4])
+        let a = p[3].int
+        if a in 1 .. 254:
+          for c in 0 .. 2: p[c] = uint8(min(255, (p[c].int * 255 + a div 2) div a))
+      else:
+        let p = cast[ptr array[4, uint16]](addr image.data[row + x * 8])
+        let a = p[3].int
+        if a in 1 .. 65534:
+          for c in 0 .. 2: p[c] = uint16(min(65535, (p[c].int * 65535 + a div 2) div a))
+  image.alphaMode = alphaStraight
+
 proc decode*(codec: ImageCodec; data: openArray[uint8]): RawImage =
   let decoder = Registry[int(codec)].decode
   if decoder == nil:
@@ -127,6 +148,7 @@ proc decode*(codec: ImageCodec; data: openArray[uint8]): RawImage =
   result = decoder(data)
   # A decoder checks this itself, before it allocates. This is for one that forgot.
   checkDecodeDimensions(result.width, result.height, codecName(codec))
+  toStraightAlpha(result)
 
 proc toRgba8*(image: RawImage): RawImage =
   ## Narrows rgba16 to rgba8 for encoders that only take 8-bit input.

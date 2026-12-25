@@ -77,10 +77,14 @@ proc encodeAvif*(image: RawImage; settings: JsonNode = nil): seq[uint8] =
   let encoder = hardwareEncoder()
   if encoder != hwNone and input.format == rgba8 and not lossless and
       yuvFormat == AVIF_PIXEL_FORMAT_YUV420 and input.orientation == ImageOrientation(1) and
-      hardwareAccepts(input.width, input.height) and not hasVisibleAlpha(input):
+      hardwareAccepts(input.width, input.height) and not hasVisibleAlpha(input) and
+      hardwareUsable():
     try:
-      return encodeAvifWith(encoder, input, quality, profileToEmbed(input, settings))
+      result = encodeAvifWith(encoder, input, quality, profileToEmbed(input, settings))
+      hardwareWorked(true)
+      return
     except HardwareError as e:
+      hardwareWorked(false)
       reportFallback(encoder, e.msg)
 
   # AVIF stores at most 12 bits per channel; 10 is what every decoder reads.

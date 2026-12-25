@@ -16,6 +16,19 @@ suite "multipart parser":
     check getBoundary("multipart/form-data; boundary=\"quoted\"") == "quoted"
     check getBoundary("text/plain") == ""
 
+  test "quoted values keep their semicolons, and the first name counts":
+    check getBoundary("multipart/form-data; charset=utf-8; Boundary=\"a;b\"") == "a;b"
+    let body =
+      "--B\r\n" &
+      "content-disposition: form-data; name=\"photo\"; filename=\"x; name=other.png\"; name=\"second\"\r\n" &
+      "\r\n" &
+      "data\r\n" &
+      "--B--"
+    let (fields, files) = parseMultipart(body, "multipart/form-data; boundary=B")
+    check fields.len == 0
+    check files["photo"][0].filename == "x; name=other.png"
+    check files["photo"][0].data == "data"
+
   test "field parsing":
     let body =
       "--B\r\n" &

@@ -197,11 +197,14 @@ proc writeOutput(path: string; data: seq[uint8]) =
   if fileExists(path) or not (dirExists(path) or symlinkExists(path)):
     # Written beside the target and renamed, so a failure never leaves a
     # broken file and the input can safely be its own output.
-    let (dir, name) = splitPath(path)
-    let tmp = dir / ("." & name & ".tmp-" & randomToken(6))
+    # A link stays a link: the file it points to is replaced.
+    let target = if symlinkExists(path): expandFilename(path) else: path
+    let (dir, name) = splitPath(target)
+    # File names end at 255 bytes; the temporary one must not be longer.
+    let tmp = dir / ("." & name[0 ..< min(name.len, 200)] & ".tmp-" & randomToken(6))
     try:
       writeFile(tmp, data)
-      moveFile(tmp, path)
+      moveFile(tmp, target)
     except OSError, IOError:
       let msg = getCurrentExceptionMsg()
       discard tryRemoveFile(tmp)

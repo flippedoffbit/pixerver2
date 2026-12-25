@@ -199,7 +199,11 @@ proc resize*(image: RawImage; width, height: int;
   let hc = contributions(srcW, width, filter)
   let vc = contributions(srcH, height, filter)
 
-  # Horizontal pass into a float buffer of width x srcH (premultiplied).
+  # Horizontal pass into a float buffer of width x srcH (premultiplied). A tall
+  # source that is made much wider would need many times what decoding did.
+  if width > (decodePixelLimit * 2) div srcH:
+    raise newException(ValueError, "resizing " & $srcW & "x" & $srcH & " to " & $width & "x" &
+      $height & " needs too much memory")
   var tmp = newSeq[float32](width * srcH * 4)
   var rowBuf = newSeq[float32](srcW * 4)
   for y in 0 ..< srcH:
@@ -276,7 +280,11 @@ proc fitDimensions*(srcW, srcH, boxW, boxH: int; fit: FitMode;
     if enlarge: (boxW, boxH) else: (min(boxW, srcW), min(boxH, srcH))
   of fitCover:
     var scale = max(boxW.float / sw, boxH.float / sh)
-    if not enlarge: scale = min(scale, 1.0)
+    if not enlarge and scale > 1:
+      # Too small to fill the box: the largest piece with the box's shape, so
+      # that a row of thumbnails stays a row of squares.
+      let part = min(sw / boxW.float, sh / boxH.float)
+      return (clamp(int(round(boxW.float * part)), 1, srcW), clamp(int(round(boxH.float * part)), 1, srcH))
     (min(boxW, max(1, int(round(sw * scale)))), min(boxH, max(1, int(round(sh * scale)))))
   of fitInside:
     (srcW, srcH) # handled above

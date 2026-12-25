@@ -148,6 +148,27 @@ suite "every format":
       for mime in def.mimes:
         check codecFromMime(mime & "; charset=binary") == codec
 
+  test "colors multiplied by their transparency become plain colors":
+    var image = initRawImage(2, 1, rgba8)
+    image.alphaMode = alphaPremultiplied
+    for i, value in [64, 32, 0, 128, 9, 9, 9, 0]: image.data[i] = uint8(value)
+    toStraightAlpha(image)
+    check image.alphaMode == alphaStraight
+    check image.data[0 .. 3] == @[128'u8, 64, 0, 128]
+    check image.data[4 .. 7] == @[9'u8, 9, 9, 0]
+
+  test "WebP says what it cannot hold":
+    let webp = parseCodec("webp")
+    var message = ""
+    try: discard encode(webp, initRawImage(16384, 1, rgba8), nil)
+    except CodecError as e: message = e.msg
+    check "at most 16383" in message
+    let animated = "RIFF\x1e\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0ANIM"
+    message = ""
+    try: discard decode(webp, animated.toOpenArrayByte(0, animated.high))
+    except CodecError as e: message = e.msg
+    check message == "animated WebP is not supported"
+
   test "formats that cannot be read or written say so":
     for codec in allCodecs():
       if not canEncode(codec):
