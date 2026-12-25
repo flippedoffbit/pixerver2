@@ -147,6 +147,26 @@ proc bodyObject(ctx: Context): JsonNode =
   if result.kind != JObject:
     return nil
 
+proc forUser(view: JsonNode): JsonNode =
+  ## What an upload token reads of its job: whether each file was stored and
+  ## where, without what belongs to the tenant: a query in the address of a
+  ## storage, what a storage answered, and how the callback went wrong.
+  result = view.copy()
+  proc tidy(entry: JsonNode) =
+    if entry.kind != JObject:
+      return
+    if entry.hasKey("location"):
+      entry["location"] = %entry["location"].getStr().split('?', 1)[0]
+    if entry.hasKey("error"):
+      entry["error"] = %"could not be stored"
+  for name in ["original", "passed", "failed"]:
+    for entry in result{name}.getElems(): tidy(entry)
+  for output in result{"outputs"}.getElems():
+    for entry in output{"destinations"}.getElems(): tidy(entry)
+  if result{"callback"} != nil and result["callback"].kind == JObject and
+      result["callback"].hasKey("error"):
+    result["callback"].delete("error")
+
 proc mountApi*(s: Server; app: App) =
   ## Registers the tenant and admin routes on `s`.
 
@@ -403,7 +423,7 @@ proc mountApi*(s: Server; app: App) =
         # right away.
         if ctx.responseHeaders == nil: ctx.responseHeaders = newHttpHeaders()
         ctx.responseHeaders["Retry-After"] = "1"
-    await ctx.json(rec.toJson())
+    await ctx.json(if ctx.has("uploadToken"): rec.toJson().forUser() else: rec.toJson())
 
   proc ownJob(ctx: Context): Future[JobRecord] {.async.} =
     ## The job that a tenant token names, by job id or upload id. Answers

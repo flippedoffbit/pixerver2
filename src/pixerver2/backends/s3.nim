@@ -76,13 +76,19 @@ proc parseS3*(target: BackendTarget): S3Config =
 
 proc objectLocation*(cfg: S3Config; key: string): tuple[url, host, canonicalUri: string] =
   let endpoint = parseUri(cfg.endpoint)
-  let port = if endpoint.port.len > 0: ":" & endpoint.port else: ""
+  # The host as the HTTP client sends it, which is what the server signs
+  # against: without the port that the scheme implies, and an IPv6 address in
+  # brackets.
+  let implied = (endpoint.scheme == "https" and endpoint.port == "443") or
+                (endpoint.scheme == "http" and endpoint.port == "80")
+  let port = if endpoint.port.len > 0 and not implied: ":" & endpoint.port else: ""
+  let hostname = if ':' in endpoint.hostname: "[" & endpoint.hostname & "]" else: endpoint.hostname
   let encodedKey = uriEncode(key, keepSlash = true)
   if cfg.pathStyle:
-    result.host = endpoint.hostname & port
+    result.host = hostname & port
     result.canonicalUri = "/" & uriEncode(cfg.bucket) & "/" & encodedKey
   else:
-    result.host = cfg.bucket & "." & endpoint.hostname & port
+    result.host = cfg.bucket & "." & hostname & port
     result.canonicalUri = "/" & encodedKey
   result.url = endpoint.scheme & "://" & result.host & result.canonicalUri
 

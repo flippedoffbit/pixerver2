@@ -35,6 +35,9 @@ const
 
 var
   CURLOPT_URL* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_NOBODY* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_LOW_SPEED_LIMIT* {.importc, header: "<curl/curl.h>".}: CurlOption
+  CURLOPT_LOW_SPEED_TIME* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_ERRORBUFFER* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_WRITEFUNCTION* {.importc, header: "<curl/curl.h>".}: CurlOption
   CURLOPT_WRITEDATA* {.importc, header: "<curl/curl.h>".}: CurlOption

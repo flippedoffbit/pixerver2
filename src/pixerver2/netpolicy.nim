@@ -51,10 +51,15 @@ proc isPublicAddress*(ip: IpAddress): bool =
       return isPublicV4(b.toOpenArray(12, 15))
     if leadingZero and b[10] == 0 and b[11] == 0:        # ::, ::1, ::a.b.c.d
       return false
-    if b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B: # 64:ff9b::/96
-      return isPublicV4(b.toOpenArray(12, 15))
+    if b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B:
+      for i in 4 .. 11:
+        if b[i] != 0: return false # 64:ff9b:1::/48, translation inside one network
+      return isPublicV4(b.toOpenArray(12, 15)) # 64:ff9b::/96
+    if b[0] == 0x20 and b[1] == 0x02:                           # 2002::/16, 6to4
+      return isPublicV4(b.toOpenArray(2, 5))
+    if b[0] == 0x20 and b[1] == 0x01 and b[2] == 0 and b[3] == 0: return false # 2001::/32 Teredo
     if (b[0] and 0xFE) == 0xFC: return false                    # fc00::/7 ULA
-    if b[0] == 0xFE and (b[1] and 0xC0) == 0x80: return false   # fe80::/10
+    if b[0] == 0xFE and (b[1] and 0x80) == 0x80: return false   # fe80::/10 and fec0::/10
     if b[0] == 0xFF: return false                               # multicast
     if b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0D and b[3] == 0xB8: return false
     true

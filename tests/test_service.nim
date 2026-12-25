@@ -1295,6 +1295,33 @@ suite "service end to end":
     check mine["uploadId"].getStr() == other
     check mine["jobId"].getStr() != other
 
+  test "an upload token reads its report without what belongs to the tenant":
+    for (key, value) in [("store-query", %*{"url": StoreBase & "/upload/{key}?signature=tenant-only"}),
+                         ("store-dead", %*{"url": "http://127.0.0.1:9/upload/"})]:
+      check call(HttpPut, "/admin/v1/tenants/acme/keys/" & key, AdminToken, $(%*{"value": value}))[0] == 204
+    let spec = %*{"backends": {"http:ok": {"configKey": "store-query"}, "http:down": {"configKey": "store-dead"}},
+                  "keepOriginal": false, "resolutions": {"small": {"width": 8}},
+                  "callbackUrl": HookBase & "/fail",
+                  "conversionJobs": [{"type": "webp", "resolutions": ["small"],
+                                      "destinationBackends": ["http:ok", "http:down"]}]}
+    let token = mint(AcmeToken, spec, id = "viewed-1")
+    check upload("acme", token, gradientJpeg(16, 16))[0] == 202
+    let whole = waitForCallback("viewed-1", AcmeToken)
+    check "signature=tenant-only" in $whole
+    check "127.0.0.1:9" in $whole or "request failed" in $whole
+    check whole["callback"].hasKey("error")
+    let (code, mine) = ask("acme", token, "/v1/jobs/viewed-1")
+    check code == 200
+    checkpoint($mine)
+    check mine["status"] == whole["status"]
+    check mine["passed"].len == 1 and mine["failed"].len == 1
+    check mine["passed"][0]["location"].getStr().endsWith("/upload/viewed-1/webp/small.webp")
+    check mine["failed"][0]["error"].getStr() == "could not be stored"
+    check "signature" notin $mine
+    check "request failed" notin $mine
+    check not mine["callback"].hasKey("error")
+    check mine["callback"]["status"] == whole["callback"]["status"]
+
   test "the operator lists and suspends tenants, and sees the state of the service":
     let token = onboard("paused")
     check call(HttpPut, "/v1/keys/dir-config", token, $(%*{"value": {"path": "p"}}))[0] == 204

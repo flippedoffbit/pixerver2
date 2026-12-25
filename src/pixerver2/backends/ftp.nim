@@ -160,49 +160,66 @@ proc putFtp*(policy: NetPolicy; target: BackendTarget; key: string;
       if cfg.sftp:
         let dir = (if cfg.absolute: "/" else: "") &
                   (if dirParts.len > 0: dirParts.join("/") & "/" else: "")
-        @["rename \"" & dir & tmpName & "\" \"" & dir & name & "\""]
+        # Most servers refuse to rename onto a file that is there, as after an
+        # attempt whose answer was lost or a job that runs again: it goes first.
+        @["*rm \"" & dir & name & "\"",
+          "rename \"" & dir & tmpName & "\" \"" & dir & name & "\""]
       else:
         @["RNFR " & tmpName, "RNTO " & name]
-    var e: Easy
-    proc run(e: var Easy; keyPath: string) =
-      if keyPath.len > 0:
-        e.setStr(CURLOPT_SSH_PRIVATE_KEYFILE, keyPath)
-        e.setStr(CURLOPT_SSH_PUBLIC_KEYFILE, "") # derive it from the private key
-        if cfg.passphrase.len > 0:
-          e.setStr(CURLOPT_KEYPASSWD, cfg.passphrase)
-      e.perform()
-    try:
-      e.init()
-      e.setStr(CURLOPT_URL, url)
-      e.setStr(CURLOPT_PROTOCOLS_STR, cfg.scheme())
-      e.setList(CURLOPT_RESOLVE, pins)
-      e.setLong(CURLOPT_TIMEOUT_MS, cfg.timeoutMs)
-      e.setLong(CURLOPT_CONNECTTIMEOUT_MS, min(cfg.timeoutMs, 15_000))
-      e.setStr(CURLOPT_USERNAME, cfg.username)
-      e.setStr(CURLOPT_PASSWORD, cfg.password)
-      e.setLong(CURLOPT_FTP_CREATE_MISSING_DIRS, CURLFTP_CREATE_DIR_RETRY.int)
+    let removeTmp =
       if cfg.sftp:
-        e.setStr(CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256, cfg.hostKeySha256)
-        e.setLong(CURLOPT_SSH_AUTH_TYPES,
-          if cfg.privateKey.len > 0: CURLSSH_AUTH_PUBLICKEY.int
-          else: int(CURLSSH_AUTH_PASSWORD or CURLSSH_AUTH_KEYBOARD))
+        let dir = (if cfg.absolute: "/" else: "") &
+                  (if dirParts.len > 0: dirParts.join("/") & "/" else: "")
+        "*rm \"" & dir & tmpName & "\""
       else:
-        e.setLong(CURLOPT_FTP_SKIP_PASV_IP, 1)
-        if cfg.tls != ftpTlsNone:
-          e.useTrustStore()
-          if cfg.tls == ftpTlsExplicit:
-            e.setLong(CURLOPT_USE_SSL, CURLUSESSL_ALL.int)
-            e.setLong(CURLOPT_FTPSSLAUTH, CURLFTPAUTH_TLS.int) # RFC 4217 "AUTH TLS"
-      e.setList(CURLOPT_POSTQUOTE, rename)
-      if data.len > 0:
-        e.setUpload(cast[ptr UncheckedArray[char]](unsafeAddr data[0]).toOpenArray(0, data.high))
-      else:
-        e.setUpload(newString(0).toOpenArray(0, -1))
-      if cfg.privateKey.len > 0:
-        withSecretFile(cfg.privateKey, keyPath):
-          e.run(keyPath)
-      else:
-        e.run("")
+        "*DELE " & tmpName
+    proc transfer(url: string; quote: seq[string]; bytes: pointer; len: int; upload: bool) =
+      var e: Easy
+      proc run(e: var Easy; keyPath: string) =
+        if keyPath.len > 0:
+          e.setStr(CURLOPT_SSH_PRIVATE_KEYFILE, keyPath)
+          e.setStr(CURLOPT_SSH_PUBLIC_KEYFILE, "") # derive it from the private key
+          if cfg.passphrase.len > 0:
+            e.setStr(CURLOPT_KEYPASSWD, cfg.passphrase)
+        e.perform()
+      try:
+        e.init()
+        e.setStr(CURLOPT_URL, url)
+        e.setStr(CURLOPT_PROTOCOLS_STR, cfg.scheme())
+        e.setList(CURLOPT_RESOLVE, pins)
+        e.setLong(CURLOPT_TIMEOUT_MS, cfg.timeoutMs)
+        e.setLong(CURLOPT_CONNECTTIMEOUT_MS, min(cfg.timeoutMs, 15_000))
+        e.setStr(CURLOPT_USERNAME, cfg.username)
+        e.setStr(CURLOPT_PASSWORD, cfg.password)
+        e.setLong(CURLOPT_FTP_CREATE_MISSING_DIRS, CURLFTP_CREATE_DIR_RETRY.int)
+        if cfg.sftp:
+          e.setStr(CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256, cfg.hostKeySha256)
+          e.setLong(CURLOPT_SSH_AUTH_TYPES,
+            if cfg.privateKey.len > 0: CURLSSH_AUTH_PUBLICKEY.int
+            else: int(CURLSSH_AUTH_PASSWORD or CURLSSH_AUTH_KEYBOARD))
+        else:
+          e.setLong(CURLOPT_FTP_SKIP_PASV_IP, 1)
+          if cfg.tls != ftpTlsNone:
+            e.useTrustStore()
+            if cfg.tls == ftpTlsExplicit:
+              e.setLong(CURLOPT_USE_SSL, CURLUSESSL_ALL.int)
+              e.setLong(CURLOPT_FTPSSLAUTH, CURLFTPAUTH_TLS.int) # RFC 4217 "AUTH TLS"
+        e.setList(CURLOPT_POSTQUOTE, quote)
+        if not upload:
+          e.setLong(CURLOPT_NOBODY, 1)
+        elif len > 0:
+          e.setUpload(cast[ptr UncheckedArray[char]](bytes).toOpenArray(0, len - 1))
+        else:
+          e.setUpload(newString(0).toOpenArray(0, -1))
+        if cfg.privateKey.len > 0:
+          withSecretFile(cfg.privateKey, keyPath):
+            e.run(keyPath)
+        else:
+          e.run("")
+      finally:
+        e.close()
+    try:
+      transfer(url, rename, (if data.len > 0: unsafeAddr data[0] else: nil), data.len, true)
       let location =
         if cfg.publicBaseUrl.len > 0:
           cfg.publicBaseUrl & "/" & encodePath(parts[cfg.path.len .. ^1])
@@ -213,8 +230,11 @@ proc putFtp*(policy: NetPolicy; target: BackendTarget; key: string;
     except CurlError as err:
       lastError = what & " upload failed: " & err.msg
       # Login, TLS and host key failures will not fix themselves.
-      if err.code in [9, 35, 51, 60, 64, 67]:
+      let hopeless = err.code in [9, 35, 51, 60, 64, 67]
+      if not hopeless and err.code notin [6, 7]: # the server was reached
+        # What arrived under the temporary name is of no use to anyone.
+        try: transfer(cfg.scheme() & "://" & cfg.hostPart() & dirUrl & "/", @[removeTmp], nil, 0, false)
+        except CurlError: discard
+      if hopeless:
         break
-    finally:
-      e.close()
   raise newException(StorageError, lastError)

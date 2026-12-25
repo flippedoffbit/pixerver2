@@ -82,6 +82,19 @@ suite "sftp backend":
     for f in walkDirRec(outDir):
       check ".part-" notin f
 
+  test "a file that is already there is replaced, and a failed rename leaves nothing":
+    let plan = planFor(goodConfig, goodCreds)
+    for data in ["first", "the second one"]:
+      discard store(plan, "sftp", "01again/png/small.png", data.toOpenArrayByte(0, data.high), "image/png")
+      check readFile(outDir / "media" / "01again" / "png" / "small.png") == data
+    # A directory in the way: the upload arrives, the rename cannot work.
+    createDir(outDir / "media" / "01blocked" / "small.png")
+    let data = "x"
+    expect StorageError:
+      discard store(plan, "sftp", "01blocked/small.png", data.toOpenArrayByte(0, 0), "image/png")
+    for f in walkDirRec(outDir):
+      check ".part-" notin f
+
   test "a wrong host key is refused before authenticating":
     var cfg = goodConfig.copy()
     cfg["hostKeySha256"] = %keyFingerprint(dir / "other.pub")
