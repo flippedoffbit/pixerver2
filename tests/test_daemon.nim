@@ -871,6 +871,51 @@ suite "plug and play":
     discard p.waitForExit(10_000)
     p.close()
 
+  test "the installer installs, updates and removes, and touches only what it says":
+    # A release archive of this very program, as scripts/package.sh makes it.
+    let pack = work / "pack"
+    createDir(pack / "pixerver2")
+    copyFileWithPermissions(binary, pack / "pixerver2" / "pixerver2")
+    let archive = work / "pixerver2-test.tar.gz"
+    check execCmdEx("tar -czf " & quoteShell(archive) & " -C " & quoteShell(pack) & " pixerver2").exitCode == 0
+    removeDir(pack)
+    let home = work / "home"
+    createDir(home)
+    writeFile(home / ".bashrc", "alias ll='ls -l'\n")
+    proc installer(args: string; extra: openArray[(string, string)] = []): tuple[output: string, exitCode: int] =
+      var env = newStringTable({"HOME": home, "SHELL": "/bin/bash", "PATH": getEnv("PATH"),
+                                "PIXERVER_INSTALL_FROM": archive})
+      for (name, value) in extra: env[name] = value
+      execCmdEx("sh " & quoteShell(root / "docs" / "install.sh") & " " & args, env = env)
+    let first = installer("")
+    checkpoint(first.output)
+    check first.exitCode == 0
+    let installed = home / ".local" / "bin" / "pixerver2"
+    check "Installed pixerver2 e2e-test as " & installed in first.output
+    check fileExists(installed)
+    check "alias ll='ls -l'" in readFile(home / ".bashrc")       # what was there stays
+    check (home / ".local" / "bin") in readFile(home / ".bashrc")
+    check (home / ".local" / "bin") in readFile(home / ".profile")
+    let again = installer("")
+    check again.exitCode == 0 and "is installed again" in again.output
+    check readFile(home / ".profile").count("pixerver2 installer") == 1  # one line, however often
+    # The program updates itself with the installer it carries.
+    let p = startProcess(installed, args = ["update", "--from", archive], env = cleanEnv(),
+                         options = {poStdErrToStdOut})
+    let updated = p.outputStream.readAll()
+    check p.waitForExit(60_000) == 0
+    p.close()
+    checkpoint(updated)
+    check "is installed again as " & installed in updated
+    check run(work, "update", "--from", archive).code == 2       # not one the installer put there
+    check installer("", {"PIXERVER_INSTALL_FROM": root / "LICENSE"}).exitCode == 1
+    check installer("--frobnicate").exitCode == 1
+    let removed = installer("--uninstall")
+    checkpoint(removed.output)
+    check removed.exitCode == 0
+    check not fileExists(installed)
+    check readFile(home / ".bashrc") == "alias ll='ls -l'\n"
+
   test "systemd prints the unit that deploy/ has":
     let unit = run(work, "systemd", "--bin", "/usr/local/bin/pixerver2")
     check unit.code == 0

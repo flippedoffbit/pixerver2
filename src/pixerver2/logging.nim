@@ -1,7 +1,7 @@
 ## What the service prints. One line per event: plain text, or with
 ## PIXERVER_LOG_FORMAT=json one JSON object, for collectors that parse logs.
 
-import std/[json, os, strutils, times]
+import std/[json, strutils, times]
 
 var jsonLines = false ## set once, before any thread starts
 

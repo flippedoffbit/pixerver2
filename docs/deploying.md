@@ -61,8 +61,9 @@ curl -X PUT http://127.0.0.1:8080/admin/v1/tenants/acme -H "Authorization: Beare
 1. Install the service: a user of its own, the admin token in
    `/etc/pixerver2.env`, data in `/var/lib/pixerver2`, listening on
    `127.0.0.1:8080`. Three ways lead there:
-   - [`scripts/install.sh`](https://github.com/flippedoffbit/pixerver2/blob/main/scripts/install.sh),
-     run as root, downloads the release, checks it and does all of it;
+   - the installer, run as root, downloads the release, checks it and does all of
+     it: `curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh`.
+     Run again, it updates the program and restarts the service;
    - the Debian package of a release, `dpkg -i pixerver2_*.deb`, does the same;
    - by hand: `pixerver2 systemd > /etc/systemd/system/pixerver2.service` prints
      the unit, with the remaining commands in its first lines. `--socket` and

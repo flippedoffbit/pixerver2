@@ -60,12 +60,22 @@ curl -fsSL https://github.com/flippedoffbit/pixerver2/releases/latest/download/p
 pixerver2/pixerver2 convert photo.jpg photo.avif
 ```
 
-Or let the installer pick the download and check it. As root on a Linux machine
-with systemd it also sets the service up, with a user of its own and a new admin
-token; otherwise it only installs the program:
+**Or install it** with one command. It picks the download for your machine, checks
+it, puts it in `~/.local/bin` and adds that to your PATH:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/flippedoffbit/pixerver2/main/scripts/install.sh | sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh
+```
+
+Run again, it updates; so does `pixerver2 update`. As root on a Linux machine with
+systemd it also sets the service up, with a user of its own and a new admin token.
+`... | sh -s -- --uninstall` removes the program and the PATH line.
+
+With Homebrew, on macOS or Linux:
+
+```sh
+brew tap flippedoffbit/pixerver2 https://github.com/flippedoffbit/pixerver2
+brew install pixerver2
 ```
 
 Releases newer than 0.1.3 also have Debian packages and a container image,

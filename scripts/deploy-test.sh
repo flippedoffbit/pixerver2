@@ -75,6 +75,7 @@ mkdir "$WORK/nginx" "$WORK/certs" "$WORK/client" "$WORK/caddy"
 # The files from deploy/, with test names instead of the example ones
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pixerver-deploy-test" \
+  -addext "subjectAltName=DNS:uploads.test,DNS:uploads-fcgi.test,DNS:img.test" \
   -keyout "$WORK/certs/key.pem" -out "$WORK/certs/cert.pem" >/dev/null 2>&1 ||
   { echo "could not make a certificate" >&2; exit 2; }
 chmod 644 "$WORK/certs/key.pem"
@@ -275,5 +276,20 @@ is prefix "a job below /uploads" \
   "$(code -H @/client/nginx-fcgi-tenant.hdr https://uploads-fcgi.test/uploads/v1/jobs/photo-nginx-fcgi)" 200
 is prefix "the admin API below /uploads" \
   "$(code $LOCAL -X PUT -H @/client/admin.hdr https://uploads-fcgi.test/uploads/admin/v1/tenants/x)" 404
+
+# The program's own look through the web server, as its operator would run it.
+doctor() { # NAME URL
+  local out line
+  out=$(docker run --rm --pull never --network "$NET" --memory 256m --cpus 1 \
+    -e SSL_CERT_FILE=/certs/cert.pem -v "$WORK/certs:/certs:ro" "$IMAGE" doctor --url "$2" 2>&1)
+  for line in "/health answers" "a header of 12 KB gets through" "/admin/ is closed from here"; do
+    case $out in
+      *"$line"*) pass "$1" "doctor: $line" ;;
+      *) fail "$1" "doctor does not say '$line': $out" ;;
+    esac
+  done
+}
+doctor nginx https://uploads.test
+doctor caddy http://uploads-caddy.test
 
 finish

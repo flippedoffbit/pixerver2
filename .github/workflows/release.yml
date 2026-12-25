@@ -152,7 +152,7 @@ jobs:
           | `pixerver2_*_amd64.deb`, `pixerver2_*_arm64.deb` | Debian and Ubuntu: installs the program and its systemd service |
           | `ghcr.io/flippedoffbit/pixerver2` | the container image, for both processors |
 
-          Unpack and run `./pixerver2`, or let the [installer](https://github.com/flippedoffbit/pixerver2/blob/main/scripts/install.sh) do it. HEIC input (iPhone photos) is not included; [build it yourself](https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md#heic) for that. `SHA256SUMS` has the checksums.
+          Unpack and run `./pixerver2`, or let the [installer](https://flippedoffbit.github.io/pixerver2/install.sh) do it. HEIC input (iPhone photos) is not included; [build it yourself](https://github.com/flippedoffbit/pixerver2/blob/main/docs/building.md#heic) for that. `SHA256SUMS` has the checksums.
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "pixerver2 ${GITHUB_REF_NAME#v}" --notes-file ../notes.md --generate-notes \

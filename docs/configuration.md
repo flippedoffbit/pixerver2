@@ -184,6 +184,7 @@ each.
 | `token` | signing secret | signs an upload token, as a tenant's backend does |
 | `doctor [--url URL]` | admin token, if set | looks at this setup and says what is wrong |
 | `backup FILE` | none; reads the database | a consistent copy of the state database |
+| `update [--version X.Y.Z] [--from ARCHIVE]` | none | replaces this program with the latest release, checked against its checksums, through the installer it carries. For a program that the installer put there; a running service keeps the old one until restarted |
 | `healthcheck`, `version`, `formats`, `hardware`, `convert` | none | |
 
 ## Metrics, logs and backups

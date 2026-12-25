@@ -50,6 +50,8 @@ ARG HEIC=0
 ARG JOBS=
 COPY pixerver2.nimble config.nims ./
 COPY src ./src
+# the installer, which the program carries for "pixerver2 update"
+COPY docs/install.sh ./docs/install.sh
 COPY extensions ./extensions
 # deps: only what extensions add; the rest is up to date.
 RUN export HEIC JOBS && ./build.sh deps && ./build.sh static \

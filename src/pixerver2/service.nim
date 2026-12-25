@@ -90,6 +90,7 @@ Running
   healthcheck           exit 0 when the service of this machine is healthy
   doctor                look at this setup and say what is wrong, in words
   backup FILE           copy the state database while the service runs
+  update                replace this program with the latest release
   status                version, queue and limits of the running service
   tenant, key           the operator's: onboard tenants, set their storage keys
   secret, jobs, check   a tenant's: signing secrets, its jobs, check a request
@@ -212,6 +213,8 @@ proc runService*() =
       quit(runDoctor(rest, settings))
     of "backup":
       quit(runBackup(rest))
+    of "update":
+      quit(runUpdate(rest))
     of "serve", "dev":
       if command == "serve" and rest.len > 0:
         quit("pixerver2 serve takes no arguments; settings are PIXERVER_* variables\n" & Usage, 2)

@@ -114,6 +114,29 @@ done
 The exit code is 0 when every output was written, 1 when a conversion failed and
 2 when the command itself was wrong.
 
+## Install it
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh
+# Downloading https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-macos-arm64.tar.gz
+# Installed pixerver2 0.1.3 as /Users/you/.local/bin/pixerver2
+# Added /Users/you/.local/bin to the PATH in: /Users/you/.profile /Users/you/.zshenv
+# It holds in new terminals. For this one:  export PATH="/Users/you/.local/bin:$PATH"
+```
+
+The download is checked against the release's checksums before anything is
+installed. Running it again updates, and so does `pixerver2 update`. To remove the
+program and the PATH line, and leave settings and data:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh -s -- --uninstall
+```
+
+`PIXERVER_PREFIX=/opt/px` puts it elsewhere, `PIXERVER_VERSION=0.1.3` picks a
+release, and `PIXERVER_NO_MODIFY_PATH=1` leaves your shell profiles alone. With
+Homebrew: `brew tap flippedoffbit/pixerver2 https://github.com/flippedoffbit/pixerver2`,
+then `brew install pixerver2`.
+
 ## As a service
 
 Three kinds of people talk to the service, each with its own credential:
@@ -551,6 +574,19 @@ export async function upload(api, tenant, token, file) {
 
 Keep the tenant token and the signing secret on your server; a browser gets
 upload tokens only.
+
+[`examples/browser/upload.js`](https://github.com/flippedoffbit/pixerver2/tree/main/examples/browser)
+is the same as a module to copy, with upload progress, a way to stop, and errors that
+carry the HTTP status. The page beside it uploads what you drop on it:
+
+```js
+import { upload } from "./upload.js";
+
+const job = await upload({ api: "https://uploads.example.com", tenant: "acme", token, file,
+                           onProgress: (sent, total) => bar.value = sent / total });
+// job.status: "succeeded"; job.passed: [{key: "avatar-42/webp/thumb.webp", location: ...}]
+// a token used twice: UploadError, status 409, "this upload token was already used"
+```
 
 ### Get a callback
 

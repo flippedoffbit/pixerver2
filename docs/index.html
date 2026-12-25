@@ -314,8 +314,8 @@ legend { font-weight: 650; padding: 0; margin-bottom: 10px; }
     <a class="btn" href="examples.html">Read the examples</a>
     <a class="btn" href="https://github.com/flippedoffbit/pixerver2"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.1c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>GitHub</a>
   </div>
-  <div class="oneline"><code id="one">curl -fsSL https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-linux-x64.tar.gz | tar -xz</code><button type="button" class="copy" data-copy="one">Copy</button></div>
-  <small>Linux on Intel or ARM, and macOS on Apple silicon. <a href="#get">Other systems and builds</a></small>
+  <div class="oneline"><code id="one">curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh</code><button type="button" class="copy" data-copy="one">Copy</button></div>
+  <small>Installs or updates the program for Linux on Intel or ARM and macOS on Apple silicon, and adds it to your PATH. <a href="#get">Other ways and builds</a></small>
 </div>
 <div class="card" role="img" aria-label="One upload, photo.jpg, becomes four AVIF and WebP files in a CDN bucket and the original in an archive bucket, then a callback reports success">
   <div class="card-head"><span class="dots"><i></i><i></i><i></i></span><b>POST</b> /v1/jobs<span class="badge">202 Accepted</span></div>
@@ -685,13 +685,16 @@ function buildSteps(options) {
   const o = { ...options };
   for (const name in CHECKS) if (problem(name, o[name])) o[name] = "";
   const image = o.goal === "image", download = o.goal === "download";
-  const program = download ? "./pixerver2" : "build/pixerver2";
+  const program = download ? "pixerver2" : "build/pixerver2";
   const steps = [];
 
   if (download) {
-    steps.push({ title: "Download", note: o.platform === "macos-arm64"
-      ? "Needs macOS 13 or newer." : "Works on any distribution.",
-      code: "curl -fsSL " + RELEASE + "pixerver2-" + o.platform + ".tar.gz | tar -xz\ncd pixerver2" });
+    steps.push({ title: "Install", note: "Picks the download for the machine it runs on, checks it, puts it in ~/.local/bin and adds that to your PATH. " +
+      "Open a new terminal afterwards. Run again, it updates. " + (o.platform === "macos-arm64"
+      ? "Needs macOS 13 or newer." : "Works on any distribution."),
+      code: INSTALL });
+    steps.push({ title: "Or only download and unpack", note: "Then call it as pixerver2/pixerver2.",
+      code: "curl -fsSL " + RELEASE + "pixerver2-" + o.platform + ".tar.gz | tar -xz" });
   } else if (o.clone) {
     if (image) {
       steps.push({ title: "Get the source", note: "Needs Git and Docker.", code: clone });
@@ -747,6 +750,7 @@ function buildSteps(options) {
   return steps;
 }
 const RELEASE = "https://github.com/flippedoffbit/pixerver2/releases/latest/download/";
+const INSTALL = "curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh";
 const clone = "git clone https://github.com/flippedoffbit/pixerver2\ncd pixerver2";
 
 /* ---- page ---- */

@@ -1,7 +1,7 @@
 ## Getting a service going without reading the API first: a settings file,
 ## `pixerver2 init`, `pixerver2 dev` and `pixerver2 systemd`.
 
-import std/[json, os, strutils, times]
+import std/[json, os, osproc, strutils, times]
 
 import pixerver2/ids
 import pixerver2/statedb
@@ -269,6 +269,54 @@ proc prepareDev*(): string =
     "pixerver2 --config " & quoteShell(dir / SettingsName) & " jobs show") &
   "\nThe files appear in " & dir / "data" / "tenants" / tenant / "images" / id & "/.\n" &
   "Another token: cd " & quoteShell(dir) & " && pixerver2 token request.json\n"
+
+# ---------------------------------------------------------------------------
+# update
+
+const
+  Installer = staticRead("../../docs/install.sh")
+  UpdateUsage* = """
+usage: pixerver2 update [--version X.Y.Z] [--from ARCHIVE]
+
+Replaces this program with the latest release: downloads it for this machine,
+checks it against the release's checksums and puts it where this one is. It
+runs the installer that this program carries, so it needs sh, curl and tar.
+A service that runs keeps the old program until it is restarted.
+
+  --version X.Y.Z   that release, not the latest
+  --from ARCHIVE    a release archive that is on this machine already
+"""
+
+proc runUpdate*(args: seq[string]): int =
+  var version, archive: string
+  var i = 0
+  while i < args.len:
+    if args[i] in ["--version", "--from"] and i + 1 < args.len:
+      if args[i] == "--version": version = args[i + 1] else: archive = args[i + 1]
+      inc i, 2
+    else:
+      stdout.write UpdateUsage
+      return if args[i] in ["--help", "-h"]: 0 else: 2
+  let program = getAppFilename()
+  let (dir, _, _) = splitFile(program)
+  if lastPathPart(dir) != "bin" or extractFilename(program) != "pixerver2":
+    stderr.writeLine "pixerver2 update: this program is " & program & ", not in a folder named bin " &
+      "under the name pixerver2, so it was not installed by the installer. Replace it the way you got it."
+    return 2
+  let shell = findExe("sh")
+  if shell.len == 0:
+    stderr.writeLine "pixerver2 update: there is no sh on this machine; download the release yourself: " &
+      "https://github.com/flippedoffbit/pixerver2/releases/latest"
+    return 2
+  putEnv("PIXERVER_PREFIX", parentDir(dir))
+  putEnv("PIXERVER_NO_SERVICE", "1")
+  putEnv("PIXERVER_NO_MODIFY_PATH", "1")
+  if version.len > 0: putEnv("PIXERVER_VERSION", version)
+  if archive.len > 0: putEnv("PIXERVER_INSTALL_FROM", absolutePath(archive))
+  # The script travels as an argument, so the terminal stays the installer's.
+  let p = startProcess(shell, args = ["-c", Installer, "pixerver2-update"], options = {poParentStreams})
+  result = p.waitForExit()
+  p.close()
 
 # ---------------------------------------------------------------------------
 # backup
