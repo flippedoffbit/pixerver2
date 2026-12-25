@@ -56,7 +56,7 @@ import pixerver2/api
 import pixerver2/cli
 import pixerver2/fastcgi
 from pixerver2/imagecodecs/avif import tryHardware
-from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit
+from pixerver2/imagecodecs/common import MaxDecodePixels, decodePixelLimit, decodeLimitNote
 from pixerver2/imagecodecs import checkCodecSettings
 import pixerver2/imagecodecs/hardware
 from pixerver2/imagecodecs/heif import HeicSupported
@@ -83,7 +83,7 @@ proc envInt(name: string; default: int): int =
   try:
     parseInt(raw)
   except ValueError:
-    quit("invalid integer in " & name & ": " & raw, 2)
+    quit(name & " must be a whole number, not '" & raw & "'", 2)
 
 proc envIntIn(name: string; default: int; allowed: Slice[int]): int =
   result = envInt(name, default)
@@ -207,9 +207,11 @@ proc runService*() =
   if megapixels notin 1 .. MaxDecodePixels div 1_000_000:
     quit("PIXERVER_MAX_IMAGE_MEGAPIXELS must be between 1 and " & $(MaxDecodePixels div 1_000_000), 2)
   decodePixelLimit = megapixels * 1_000_000
+  decodeLimitNote = "; the operator can set PIXERVER_MAX_IMAGE_MEGAPIXELS, up to " &
+    $(MaxDecodePixels div 1_000_000)
   let manager = newJobManager(workers, retention, maxPending)
-  manager.maxPendingPerTenant = max(1, envInt("PIXERVER_MAX_PENDING_PER_TENANT",
-                                              manager.maxPendingPerTenant))
+  manager.maxPendingPerTenant = envIntIn("PIXERVER_MAX_PENDING_PER_TENANT",
+    max(1, manager.maxPendingPerTenant), 1 .. 10_000_000)
   manager.retryDelays = retryDelays
   let app = newApp(manager, dataDir, adminToken, maxUpload, allowPrivate)
   app.version = Version
@@ -249,6 +251,7 @@ proc runService*() =
   # Leave room for multipart framing and the JSON spec on top of the file.
   let s = newServer(port = port, host = host, maxBodySize = maxUpload + 2 * 1024 * 1024,
                     unixPath = getEnv("PIXERVER_SOCKET").strip())
+  s.bodyLimitNote = " (PIXERVER_MAX_UPLOAD_MB)"
   let protocol = protocolSetting()
   s.fastcgi = protocol == "fastcgi"
   if listeningSocket(0):

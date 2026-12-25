@@ -138,4 +138,4 @@ proc checkTimes*(token: UploadToken; now: int64; maxSeconds: int) =
   if token.notBefore > now + ClockLeewaySeconds:
     fail("the token is not valid yet")
   if token.expiresAt - now > maxSeconds + ClockLeewaySeconds:
-    fail("the token is valid for longer than the " & $maxSeconds & " seconds this tenant allows")
+    fail("the token is valid for longer than the " & $maxSeconds & " seconds this tenant allows (limits.maxTokenSeconds, set with PUT /v1/limits)")

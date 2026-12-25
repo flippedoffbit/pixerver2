@@ -123,6 +123,21 @@ proc uploadLimit*(app: App; tenant: Tenant; token: UploadToken): int =
   if token != nil and token.maxBytes > 0 and token.maxBytes < result:
     result = token.maxBytes.int
 
+proc tooLargeMessage(app: App; tenant: Tenant; token: UploadToken): string =
+  ## Names the limit that was the smallest, and so where to raise it.
+  let limit = app.uploadLimit(tenant, token)
+  let source =
+    if token != nil and token.maxBytes > 0 and token.maxBytes.int == limit and
+        limit < app.maxUploadBytes and
+        (tenant.limits.maxUploadBytes <= 0 or limit < tenant.limits.maxUploadBytes):
+      "this upload token (its maxBytes claim)"
+    elif tenant.limits.maxUploadBytes > 0 and tenant.limits.maxUploadBytes == limit and
+        limit < app.maxUploadBytes:
+      "this tenant (limits.maxUploadBytes, set with PUT /v1/limits)"
+    else:
+      "the service (PIXERVER_MAX_UPLOAD_MB)"
+  "the upload is larger than the " & $limit & " bytes allowed by " & source
+
 proc bearerToken(ctx: Context): string =
   let value = ctx.header("authorization").strip()
   if value.len > 7 and value[0 .. 6].toLowerAscii() == "bearer ":
@@ -275,8 +290,7 @@ proc mountApi*(s: Server; app: App) =
       await ctx.json(answer, Http409)
       return
     if ctx.contentLength() > app.uploadLimit(tenant, token) + 1024 * 1024:
-      await ctx.fail(Http413, "the upload is larger than the " & $app.uploadLimit(tenant, token) &
-                     " bytes allowed")
+      await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
       return
     # Also for a body that does not say its length.
     ctx.bodyLimit = app.uploadLimit(tenant, token) + 1024 * 1024
@@ -285,7 +299,7 @@ proc mountApi*(s: Server; app: App) =
     let token = ctx.get("uploadToken", UploadToken)
     let limit = app.uploadLimit(tenant, token)
     if ctx.req.body.len > limit + 1024 * 1024:
-      await ctx.fail(Http413, "the upload is larger than the " & $limit & " bytes allowed")
+      await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
       return
     # From here on the id is taken, also against a second request that arrives
     # while this one is being saved.
@@ -305,7 +319,7 @@ proc mountApi*(s: Server; app: App) =
         await ctx.fail(Http400, "uploaded file is empty")
         return
       if upload.data.len > limit:
-        await ctx.fail(Http413, "the upload is larger than the " & $limit & " bytes allowed")
+        await ctx.fail(Http413, app.tooLargeMessage(tenant, token))
         return
       let hint =
         if upload.contentType.len > 0 and upload.contentType != "application/octet-stream":
@@ -339,7 +353,7 @@ proc mountApi*(s: Server; app: App) =
           await ctx.fail(Http503, e.msg)
         elif e of StateDbError:
           echo "pixerver2: could not queue a job: ", e.msg
-          await ctx.fail(Http503, "the job could not be saved; retry later")
+          await ctx.fail(Http503, "the service could not save the upload (its disk or database refused it); retry later")
         else:
           raise e
         return
@@ -751,7 +765,8 @@ proc mountApi*(s: Server; app: App) =
     if uploadId.len == 0:
       uploadId = "{uploadId}"
     elif not isUploadId(uploadId):
-      await ctx.fail(Http400, "uploadId is not a name that an upload token can have")
+      await ctx.fail(Http400, "uploadId is not a name that an upload token can have: 1 to 128 characters of " &
+                     "A-Z a-z 0-9 _ . -, starting with a letter or digit")
       return
     var plan: JobPlan
     var callback: CallbackPlan

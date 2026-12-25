@@ -471,6 +471,7 @@ suite "image codec raw round trips":
     try: discard decode(codecJpeg, progressive)
     except CodecError as e: message = e.msg
     check "scans" in message
+    check "PIXERVER_MAX_JPEG_SCANS, 2" in message
     putEnv("PIXERVER_MAX_JPEG_SCANS", "0") # any number
     discard decode(codecJpeg, progressive)
     delEnv("PIXERVER_MAX_JPEG_SCANS")

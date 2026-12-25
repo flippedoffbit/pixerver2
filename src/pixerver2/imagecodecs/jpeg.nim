@@ -207,7 +207,7 @@ proc jpegScanLimit*(): int =
   if result notin 0 .. 65535:
     raise newException(ValueError, ScanLimitSetting & " must be between 0 and 65535, not '" & text & "'")
 
-proc decodeJpeg*(data: openArray[uint8]): RawImage =
+proc decodeJpegChecked(data: openArray[uint8]): RawImage =
   ## Decodes an 8-bit JPEG to opaque RGBA8 `RawImage`, keeping the embedded
   ## ICC profile and EXIF orientation. CMYK/YCCK and 12/16-bit JPEGs are
   ## rejected with `UnsupportedCodecError`.
@@ -268,6 +268,16 @@ proc decodeJpeg*(data: openArray[uint8]): RawImage =
     result.orientation = jpegExifOrientation(data)
   finally:
     tj3Destroy(handle)
+
+proc decodeJpeg*(data: openArray[uint8]): RawImage =
+  try:
+    result = decodeJpegChecked(data)
+  except CodecError as e:
+    # libjpeg's own words for the scan limit; say where the number comes from.
+    if "scans" in e.msg and jpegScanLimit() > 0:
+      raise newException(CodecError, e.msg & " (the limit is " & ScanLimitSetting & ", " &
+        $jpegScanLimit() & "; 0 allows any number)")
+    raise
 
 proc sniffJpeg(data: openArray[uint8]): bool =
   hasBytes(data, 0, [0xFF'u8, 0xD8, 0xFF])

@@ -16,7 +16,11 @@
    crops and rotates, resizes, draws watermarks and encodes.
 6. **`storage`** hands each file to its backends. A failed write affects only
    that destination.
-7. **`jobs`** records the result and sends the callback, with retries.
+7. **`jobs`** records the result and sends the callback, with retries. A job
+   leaves the queue, and its upload is deleted, only once the result is in the
+   database; when the database refuses it, saving is tried again every second.
+   At most two callbacks of one tenant are under way at a time, so an address
+   that never answers holds up nobody else's.
 
 `pixerver2 convert` uses step 5 directly.
 

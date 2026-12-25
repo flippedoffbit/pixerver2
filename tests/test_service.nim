@@ -645,6 +645,7 @@ suite "service end to end":
     let (code1, body1) = submit(GammaToken, gradientJpeg(8, 8), baseSpec())
     check code1 == 400
     check "allowed hosts" in body1["error"].getStr()
+    check "PUT /admin/v1/tenants/:id" in body1["error"].getStr()
 
     var spec = baseSpec()
     spec["callbackUrl"] = %"https://hooks.example.com/done"
@@ -669,6 +670,7 @@ suite "service end to end":
       check settled["status"].getStr() == "partial"
       check settled["callback"]["status"].getStr() == "failed"
       check "non-public" in settled["callback"]["error"].getStr()
+      check "PIXERVER_ALLOW_PRIVATE_NETWORKS" in settled["callback"]["error"].getStr()
       for d in settled["outputs"][0]["destinations"]:
         if d["backend"].getStr() == "http":
           check "non-public" in d["error"].getStr()
@@ -972,12 +974,14 @@ suite "service end to end":
     let image = gradientJpeg(64, 64)
     let (code, body) = upload("acme", mint(AcmeToken, baseSpec(), extra = %*{"maxBytes": 200}), image)
     check code == 413
-    check "200 bytes" in body["error"].getStr()
+    check "200 bytes allowed by this upload token (its maxBytes claim)" in body["error"].getStr()
     check call(HttpPut, "/v1/limits", AcmeToken, $(%*{"maxUploadBytes": 300, "maxTokenSeconds": 60}))[0] == 200
-    check "300 bytes" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 30), image)[1]["error"].getStr()
+    check "300 bytes allowed by this tenant (limits.maxUploadBytes" in
+      upload("acme", mint(AcmeToken, baseSpec(), seconds = 30), image)[1]["error"].getStr()
     check "300 bytes" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 30,
                                               extra = %*{"maxBytes": 1_000_000}), image)[1]["error"].getStr()
-    check "valid for longer" in upload("acme", mint(AcmeToken, baseSpec(), seconds = 300), image)[1]["error"].getStr()
+    let long = upload("acme", mint(AcmeToken, baseSpec(), seconds = 300), image)[1]["error"].getStr()
+    check "valid for longer" in long and "limits.maxTokenSeconds" in long
     check call(HttpPut, "/v1/limits", AcmeToken, $(%*{"maxUploadBytes": 0, "maxTokenSeconds": 3600}))[0] == 200
     check upload("acme", mint(AcmeToken, baseSpec(), extra = %*{"maxBytes": image.len}), image)[0] == 202
 

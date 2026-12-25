@@ -6,30 +6,65 @@ secrets and storage settings.
 
 ## Environment variables
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `PIXERVER_HOST` | `0.0.0.0` | listen address |
-| `PIXERVER_PORT` | `8080` | listen port |
-| `PIXERVER_SOCKET` | unset | listen on this Unix socket instead, for a web server on the same machine |
-| `PIXERVER_SOCKET_MODE` | `600` | permissions of that socket; `660` lets the group of the web server connect |
-| `PIXERVER_PROTOCOL` | `http` | `fastcgi` to speak [FastCGI](deploying.md#fastcgi) to a web server instead |
-| `FCGI_WEB_SERVER_ADDRS` | unset | with FastCGI over TCP: the only addresses that may connect, separated by commas |
-| `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | root of the directory backend |
-| `PIXERVER_ADMIN_TOKEN` | unset | your token as the operator: enables `/admin/v1`, where [tenants](#tenants) are onboarded (at least 24 characters) |
-| `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | SQLite database for tenants, keys, jobs and the queue; `off` keeps everything in memory, and a restart loses it |
-| `PIXERVER_TENANTS_FILE` | unset | JSON file that seeds an empty state database (or the in-memory store) |
-| `PIXERVER_WORKERS` | CPU count | processing threads |
-| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, also for chunked requests; a tenant and an upload token can only lower it |
-| `PIXERVER_MAX_PENDING_JOBS` | `1000` | queued and running jobs before 503 |
-| `PIXERVER_MAX_PENDING_PER_TENANT` | half of the above | the same for one tenant, so that nobody can fill the queue; with a single tenant, set it to the same number |
-| `PIXERVER_MAX_IMAGE_MEGAPIXELS` | `128` | largest image that is read, up to 268. Decoding takes about 4 MB of memory per megapixel and worker, more for some formats. Raise it for photos from 200-megapixel phones |
-| `PIXERVER_JOB_RETENTION_DAYS` | `1` | days until the report of a finished job is deleted |
-| `PIXERVER_KEEP_ORIGINALS` | `true` | keep every upload in a private folder; `false` keeps them only when a request asks for it |
-| `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored or a callback was not delivered; `off` for none |
-| `PIXERVER_MAX_JPEG_SCANS` | `500` | most scans a progressive JPEG may have, `0` for any number. A small file can make the decoder go over the whole picture once per scan; cameras and editors write about ten |
-| `PIXERVER_HARDWARE_ENCODER` | `off` | [experimental](#hardware-encoding-experimental): `nvenc`, `qsv`, `vaapi` or `amf` |
-| `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | let callbacks and network backends reach loopback and private addresses |
-| `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | trust store for outbound HTTPS |
+Every setting is an environment variable, and none is required to start. A number
+that cannot be read or is outside its range is refused when the service starts,
+with a message that names the variable, instead of being replaced silently.
+
+### Where it listens
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_HOST` | `0.0.0.0` | address to listen on | set `127.0.0.1` when the web server runs on the same machine, so nothing else reaches the service; keep the default inside a container |
+| `PIXERVER_PORT` | `8080` | port to listen on, 1 to 65535 | another program has 8080 |
+| `PIXERVER_SOCKET` | unset | path of a Unix socket to listen on instead of host and port | a web server on the same machine: no port to protect, and file permissions decide who connects |
+| `PIXERVER_SOCKET_MODE` | `600` | permissions of that socket | `660` when the web server runs as another user that shares a group with the service |
+| `PIXERVER_PROTOCOL` | `http` | `fastcgi` speaks [FastCGI](deploying.md#fastcgi) instead of HTTP | your web server is set up for FastCGI programs; both end in the same routes |
+| `FCGI_WEB_SERVER_ADDRS` | unset | with FastCGI over TCP: the only addresses that may connect, separated by commas | FastCGI has no login of its own, so name the web server when it is on another machine |
+
+### Where it keeps things
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_DATA_DIR` | `./data` (`/data` in the image) | folder of the directory backend (`tenants/`), kept originals (`originals/`), the state database and uploads that wait | put it on the disk with room for your files, and mount it as a volume in a container: everything that must survive a restart is here |
+| `PIXERVER_STATE_DB` | `<data dir>/pixerver.db` | path of the SQLite database with tenants, keys, jobs and the queue; `off` keeps all of it in memory | another path to keep it on a faster or backed-up disk. `off` only for trying things out: a restart then loses tenants and waiting jobs |
+| `PIXERVER_TENANTS_FILE` | unset | JSON file with [tenants](#tenants) that fills an empty state database, or the in-memory store, at the start | set a deployment up from files instead of calls to `/admin/v1`. It is not read again once the database has tenants |
+| `PIXERVER_KEEP_ORIGINALS` | `true` | keeps every upload in the private `originals/` folder; `false` keeps one only when its request asks | turn it off when disk space matters more than being able to convert again later, or when uploads must not be retained |
+| `PIXERVER_JOB_RETENTION_DAYS` | `1` | days until the report of a finished job is deleted, 0 to 36500 | raise it when your backend polls late or you want a longer record of what failed; the reports are small |
+| `PIXERVER_JOB_RETENTION_MIN` | unset | the same in minutes; when set it is used instead of the days | the older name of the setting, still read; useful for a retention under a day |
+
+### Who may use it
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_ADMIN_TOKEN` | unset | your token as the operator, at least 24 characters. Without it `/admin/v1` does not exist | needed to onboard [tenants](#tenants) over the API. Leave it unset when tenants come from `PIXERVER_TENANTS_FILE` and nobody should change them while it runs |
+| `PIXERVER_ALLOW_PRIVATE_NETWORKS` | `false` | lets callbacks and network backends reach loopback and private addresses | only when your storage or callback endpoint is inside your own network, such as MinIO beside the service. It also lets any tenant aim requests at your internal services, so leave it off when tenants are not yourself |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | the image's CA bundle | certificate authorities trusted for outbound HTTPS and FTPS | a storage or callback endpoint with a certificate from your own authority |
+
+### How much it takes on
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_WORKERS` | CPU count | threads that convert images, 1 to 1024 | lower it to leave processors and memory for other programs: each worker can hold one decoded image |
+| `PIXERVER_MAX_UPLOAD_MB` | `100` | largest accepted upload, 1 to 65536, also for chunked requests. A tenant and an upload token can only lower it | match what your users send, and set the web server's body limit to the same |
+| `PIXERVER_MAX_IMAGE_MEGAPIXELS` | `128` | largest image that is decoded, 1 to 268 | decoding takes about 4 MB of memory per megapixel and worker, more for some formats. Lower it on a small machine; raise it for photos from 200-megapixel phones |
+| `PIXERVER_MAX_JPEG_SCANS` | `500` | most scans a progressive JPEG may have, 0 to 65535; `0` allows any number | a small file can make the decoder go over the whole picture once per scan, which ties up a worker. Cameras and editors write about ten, so raise it only if real files of yours are refused |
+| `PIXERVER_MAX_PENDING_JOBS` | `1000` | jobs that may wait or run at once, 1 to 10000000; the next upload gets 503 | each waiting job keeps its upload on the disk, so this bounds disk use: leave room for twice this many uploads |
+| `PIXERVER_MAX_PENDING_PER_TENANT` | half of the above | the same for one tenant, 1 to 10000000 | stops one tenant from filling the queue for all. With a single tenant, set it to the same number |
+| `PIXERVER_JOB_RETRY_MIN` | `1,5,30` | minutes to wait before each new attempt when an output could not be stored or a callback was not delivered, each 0 to 10080; `off` for none | more or longer waits when your storage has long outages; `off` when your backend would rather hear of a failure at once and send the upload again |
+
+### Hardware encoding and the token command
+
+| Variable | Default | What it does | Why you would change it |
+|---|---|---|---|
+| `PIXERVER_HARDWARE_ENCODER` | `off` | [experimental](#hardware-encoding-experimental): `nvenc`, `qsv`, `vaapi` or `amf` encode AVIF on a graphics card through ffmpeg | to try AVIF encoding on a graphics card; untested on real hardware |
+| `PIXERVER_FFMPEG` | `ffmpeg` | the ffmpeg program that the hardware encoder starts | your ffmpeg with the encoder is not the first one on the path |
+| `PIXERVER_VAAPI_DEVICE` | `/dev/dri/renderD128` | the device for `vaapi` | a machine with more than one graphics device |
+| `PIXERVER_SIGNING_SECRET` | unset | read by `pixerver2 token` only: the tenant's signing secret for the upload token it prints | keeps the secret out of the command line and the shell history. The service itself never reads it |
+
+The files in [`deploy/`](deploying.md) use three names of their own, which the
+service does not read: `PIXERVER_IMAGE` (the image that `compose.yaml` runs),
+`PIXERVER_ADMIN_PORT` (the port on 127.0.0.1 where it publishes the service for
+your admin calls) and `PIXERVER_UPSTREAM` (where the Caddyfile finds the service).
 
 Upload tokens are checked before an upload is read. A connection is closed when a
 request's headers take longer than 15 seconds or its body pauses for 30.
@@ -55,7 +90,9 @@ as SHA-256 only.
 - When an output could not be stored, the job is tried again after
   `PIXERVER_JOB_RETRY_MIN`, for the missing writes only. The retry queue is in the
   database with the number of attempts and the last and next time, so a restart
-  neither loses nor hurries a retry. A broken image or a
+  neither loses nor hurries a retry. When no further attempt can follow, writes
+  that were only put off because an earlier one failed are tried once before the
+  job is final. A broken image or a
   refused address is not tried again. This needs the state database.
 - The report stays in the database for `PIXERVER_JOB_RETENTION_DAYS`, readable
   with the tenant token or the upload token of that job, also when its callback
@@ -109,7 +146,9 @@ PIXERVER_HARDWARE_ENCODER=vaapi pixerver2 convert photo.jpg photo.avif
 
 - **Used for** opaque 8-bit images with even sides of 256 to 8192 pixels, and
   the default `pixelFormat`. Everything else, and every failure, goes to the
-  built-in encoder. The first failure is printed.
+  built-in encoder. The first failure is printed. After three failures in a row
+  the encoder is left alone for five minutes, so a device that hangs does not
+  cost every image the full wait.
 - **Quality:** `quality` works, but the files differ from the built-in encoder's
   and are usually larger. `speed` and `effort` have no effect.
 - **Not in the container image,** which has no ffmpeg. Run the program directly

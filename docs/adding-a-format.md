@@ -90,6 +90,9 @@ compiler rejects procs that use global strings, sequences or objects.
 - **Rows:** row `y` starts at `image.rowOffset(y)`. Rows can be longer than
   `width * 4`, so never treat `data` as one block when encoding.
 - **`alphaMode`:** set `alphaNone` for opaque files, `alphaStraight` otherwise.
+  A decoder whose file stores colors multiplied by their transparency may return
+  them so with `alphaPremultiplied`: they are made plain right after `decode`, so
+  `encode` never sees that mode for 8- and 16-bit images and needs no case for it.
 - **`iccProfile`:** set it when the file has a color profile. When encoding,
   `profileToEmbed(image, settings)` returns the one to write, or "". A format
   that cannot store profiles changes the look of wide-gamut photos; say so in

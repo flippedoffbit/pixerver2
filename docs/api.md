@@ -91,6 +91,11 @@ What the answers mean:
 | 413 | the upload is larger than allowed |
 | 503 | too many jobs are waiting, or the upload could not be saved. The token can be used again |
 
+An error that comes from a limit says whose limit it is and where it is set: the
+token's `maxBytes`, the tenant's `limits`, or the name of the operator's
+[setting](configuration.md#environment-variables), as in `the upload is larger than the
+104857600 bytes allowed by the service (PIXERVER_MAX_UPLOAD_MB)`.
+
 Keep tenant tokens and signing secrets on your server. A stolen upload token is
 worth one upload, to where you said, until it expires.
 
@@ -220,7 +225,8 @@ originals or outputs. Files that cannot be read as an image are not kept.
 ### Status and callbacks
 
 `status` is `queued`, `running`, `succeeded`, `partial` or `failed`.
-A callback is a POST with the tenant's `callbackCredentialsKey` value as a
+Callbacks of one tenant are sent two at a time, so a slow endpoint delays its own
+tenant's callbacks only. A callback is a POST with the tenant's `callbackCredentialsKey` value as a
 bearer token and an `X-Pixerver-Job` header. When it cannot be
 delivered, it is tried 3 times within seconds and then again after 1, 5 and 30 minutes, the
 same [delays](configuration.md#environment-variables) as for failed writes. Its delivery

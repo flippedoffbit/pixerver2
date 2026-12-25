@@ -365,7 +365,8 @@ suite "daemon end to end":
     for (name, value) in [("PIXERVER_PORT", "70000"), ("PIXERVER_PORT", "0"),
                           ("PIXERVER_MAX_UPLOAD_MB", "0"), ("PIXERVER_MAX_PENDING_JOBS", "-1"),
                           ("PIXERVER_JOB_RETENTION_DAYS", "-1"), ("PIXERVER_WORKERS", "0"),
-                          ("PIXERVER_MAX_JPEG_SCANS", "-1"), ("PIXERVER_MAX_JPEG_SCANS", "many")]:
+                          ("PIXERVER_MAX_JPEG_SCANS", "-1"), ("PIXERVER_MAX_JPEG_SCANS", "many"),
+                          ("PIXERVER_MAX_PENDING_PER_TENANT", "0")]:
       checkpoint(name & "=" & value)
       let env = daemonEnv(false)
       env["PIXERVER_PORT"] = $(StorePort + 50)
@@ -390,6 +391,7 @@ suite "daemon end to end":
     checkpoint($large)
     check large["status"].getStr() == "failed"
     check "at most 1 megapixels" in large["error"].getStr()
+    check "PIXERVER_MAX_IMAGE_MEGAPIXELS" in large["error"].getStr()
 
     let slow = submit(gradientJpeg(1000, 900), spec)[1]
     let id = slow["uploadId"].getStr()
@@ -450,7 +452,7 @@ suite "daemon end to end":
     let (code, body) = submit(gradientJpeg(20, 20), fullSpec())
     checkpoint($body)
     check code == 503
-    check "could not be saved" in $body
+    check "could not save the upload" in $body
     removeFile(uploads)
     check submit(gradientJpeg(20, 20), fullSpec())[0] == 202
 

@@ -110,7 +110,8 @@ proc checkUrlShape*(policy: NetPolicy; url, what: string;
         break
     if not ok:
       raise newException(NetPolicyError, what & " host '" & host &
-        "' is not in this tenant's allowed hosts")
+        "' is not in this tenant's allowed hosts (allowedHosts, which the operator sets with " &
+        "PUT /admin/v1/tenants/:id)")
 
 proc resolveAll(host: string): seq[IpAddress] =
   if isIpAddress(host):
@@ -147,7 +148,8 @@ proc resolveDestination*(policy: NetPolicy; url, what: string;
   for ip in addrs:
     if not isPublicAddress(ip):
       raise newException(NetPolicyError, what & " host '" & host &
-        "' resolves to a non-public address (" & $ip & ")")
+        "' resolves to a non-public address (" & $ip & "); the operator can allow private " &
+        "networks with PIXERVER_ALLOW_PRIVATE_NETWORKS=true")
   addrs
 
 proc checkDestination*(policy: NetPolicy; url, what: string;

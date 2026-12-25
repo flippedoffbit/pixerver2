@@ -919,9 +919,11 @@ proc submitUpload(m: JobManager; plan: JobPlan; callback: CallbackPlan;
                   reference: JsonNode): Future[JobRecord] {.async.} =
   m.prune()
   if m.pending >= m.maxPending:
-    raise newException(QueueFullError, "too many jobs are queued; retry later")
+    raise newException(QueueFullError, "too many jobs are queued (PIXERVER_MAX_PENDING_JOBS is " &
+      $m.maxPending & "); retry later")
   if m.pendingBy[plan.tenantId] >= m.maxPendingPerTenant:
-    raise newException(QueueFullError, "this tenant has too many jobs queued; retry later")
+    raise newException(QueueFullError, "this tenant has too many jobs queued (PIXERVER_MAX_PENDING_PER_TENANT is " &
+      $m.maxPendingPerTenant & "); retry later")
   result = JobRecord(id: plan.jobId, tenantId: plan.tenantId, status: statusQueued,
                      uploadId: uploadId, reference: reference,
                      createdAt: getTime(), callback: callback)

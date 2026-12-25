@@ -52,6 +52,7 @@ type
     ## Largest request body, declared or chunked (0 = unlimited). Larger
     ## ones get 413. Use parseMultipartForm(maxMemory) for per-route limits.
     maxBodySize*: int
+    bodyLimitNote*: string ## added to "too large" answers for that limit: where it is set
     maxConnections*: int
     headerTimeoutMs*: int ## time to receive a complete request head
     idleTimeoutMs*: int   ## time a kept connection may wait for its next request
@@ -237,7 +238,8 @@ proc readBody(s: Server; c: Connection; framing: BodyFraming;
               limit: int): Future[ref string] {.async.} =
   let body = new(string)
   template tooLarge() =
-    raise newException(BodyTooLargeError, "request body exceeds " & $limit & " bytes")
+    raise newException(BodyTooLargeError, "request body exceeds " & $limit & " bytes" &
+      (if limit >= s.maxBodySize: s.bodyLimitNote else: ""))
   if not framing.chunked:
     if framing.length > limit:
       tooLarge()
@@ -504,7 +506,8 @@ proc serveFastcgiOne(s: Server; c: Connection): Future[bool] {.async.} =
     c.limited = false
     if tooLarge:
       ctx.responded = true
-      await respond(Http413, $(%*{"error": "request body exceeds " & $limit & " bytes"}),
+      await respond(Http413, $(%*{"error": "request body exceeds " & $limit & " bytes" &
+                                   (if limit >= s.maxBodySize: s.bodyLimitNote else: "")}),
                     jsonHeader)
       return false
     return true

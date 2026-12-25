@@ -203,7 +203,8 @@ proc resize*(image: RawImage; width, height: int;
   # source that is made much wider would need many times what decoding did.
   if width > (decodePixelLimit * 2) div srcH:
     raise newException(ValueError, "resizing " & $srcW & "x" & $srcH & " to " & $width & "x" &
-      $height & " needs too much memory")
+      $height & " needs more memory than twice the largest image allowed (" &
+      $(decodePixelLimit div 1_000_000) & " megapixels" & limitNote() & ")")
   var tmp = newSeq[float32](width * srcH * 4)
   var rowBuf = newSeq[float32](srcW * 4)
   for y in 0 ..< srcH:
