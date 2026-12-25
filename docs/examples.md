@@ -119,7 +119,7 @@ The exit code is 0 when every output was written, 1 when a conversion failed and
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://flippedoffbit.github.io/pixerver2/install.sh | sh
 # Downloading https://github.com/flippedoffbit/pixerver2/releases/latest/download/pixerver2-macos-arm64.tar.gz
-# Installed pixerver2 0.1.3 as /Users/you/.local/bin/pixerver2
+# Installed pixerver2 0.2.0 as /Users/you/.local/bin/pixerver2
 # Added /Users/you/.local/bin to the PATH in: /Users/you/.profile /Users/you/.zshenv
 # It holds in new terminals. For this one:  export PATH="/Users/you/.local/bin:$PATH"
 ```
@@ -343,7 +343,7 @@ You, with the admin token:
 curl -s $API/admin/v1/tenants -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
 # {"tenants":[{"tenant":"acme","suspended":false,"tokens":1,"secrets":1,"keys":1,"pendingJobs":0}]}
 curl -s $API/admin/v1/status -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN"
-# {"version":"0.1.3","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
+# {"version":"0.2.0","outputTypes":["webp","avif","jxl","jpeg","png","qoi"],"workers":8,"tenants":1,"jobs":{"pending":0,...},...}
 ```
 
 The same without curl, in the folder with the settings file or with
@@ -364,7 +364,7 @@ pixerver2 doctor
 # ok   the state database /home/you/pixerver/data/pixerver.db is there, readable by its owner only
 # ok   certificates for outbound HTTPS: /etc/ssl/certs/ca-certificates.crt
 # ok   the service answers on 127.0.0.1:8080
-# ok   version 0.1.3, 2 tenants, 0 jobs pending of 1000, 0 waiting for a retry
+# ok   version 0.2.0, 2 tenants, 0 jobs pending of 1000, 0 waiting for a retry
 #
 # Nothing is wrong that doctor can see.
 pixerver2 backup /var/backups/pixerver-$(date +%F).db
@@ -375,7 +375,7 @@ Numbers for Prometheus, or for a look:
 
 ```sh
 curl -s $API/admin/v1/metrics -H "Authorization: Bearer $PIXERVER_ADMIN_TOKEN" | grep -v "^#"
-# pixerver2_build_info{version="0.1.3"} 1
+# pixerver2_build_info{version="0.2.0"} 1
 # pixerver2_jobs_pending 0
 # pixerver2_jobs_waiting_for_retry 0
 # pixerver2_jobs_pending_limit 1000

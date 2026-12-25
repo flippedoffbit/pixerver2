@@ -71,7 +71,7 @@ Run again, it updates; so does `pixerver2 update`. As root on a Linux machine wi
 systemd it also sets the service up, with a user of its own and a new admin token.
 `... | sh -s -- --uninstall` removes the program and the PATH line.
 
-Releases newer than 0.1.3 also have Debian packages and a container image,
+Each release also has Debian packages and a container image,
 `ghcr.io/flippedoffbit/pixerver2`.
 
 > [!NOTE]
